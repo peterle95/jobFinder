@@ -1,0 +1,50 @@
+// One dependency-free self-check for the nontrivial, memory-only lifecycle.
+import { readFileSync } from 'node:fs';
+import { Script, runInNewContext } from 'node:vm';
+import assert from 'node:assert/strict';
+
+const html = readFileSync(new URL('./prototype.html', import.meta.url), 'utf8');
+const model = html.match(/<script id="prototype-model">([\s\S]*?)<\/script>/)[1];
+const ui = html.match(/<script id="prototype-ui">([\s\S]*?)<\/script>/)[1];
+new Script(ui); // Syntax check only; the DOM still needs browser verification.
+runInNewContext(model + `
+  state.draft.files = [];
+  assert.throws(() => createEvaluation(), /at least one/);
+  state.draft.files = [files[0].id];
+  const first = createEvaluation();
+  const frozen = JSON.stringify(first.inputs);
+  assert.throws(() => createEvaluation(), /active run/);
+  state.draft.posting = 'Different posting';
+  state.draft.vault = 'Different path';
+  state.draft.files.push(files[1].id);
+  finishRun(first, first.runs[0], 'cancel');
+  assert.equal(first.runs[0].status, 'incomplete');
+  assert.equal(first.report, null);
+  assert.throws(() => generateDocument(first, 'cv'), /completed report/);
+  finishRun(first, first.runs[0], 'success');
+  assert.equal(first.report, null, 'late completion after cancel is ignored');
+  const retry = startRun(first);
+  assert.equal(retry.priorRunId, first.runs[0].id);
+  finishRun(first, retry, 'failure');
+  assert.equal(first.report, null);
+  const success = startRun(first);
+  finishRun(first, success, 'success');
+  assert.equal(first.report.score, 78);
+  assert.equal(first.report.breakdown.reduce((a,b) => a+b), 78);
+  assert.equal(JSON.stringify(first.inputs), frozen);
+  generateDocument(first, 'cv');
+  first.documents.cv = 'My edited Markdown';
+  generateDocument(first, 'cv');
+  assert.equal(first.documents.cv, 'My edited Markdown');
+  assert.throws(() => startRun(first), /incomplete evaluation/);
+  const second = createEvaluation();
+  assert.equal(selectedEvaluation(), second);
+  assert.equal(second.report, null);
+  assert.equal(Object.keys(second.documents).length, 0);
+  finishRun(second, second.runs[0], 'success');
+  generateDocument(second, 'cover_letter');
+  assert.equal(first.documents.cover_letter, undefined);
+  state.selected = first.id;
+  assert.equal(selectedEvaluation().documents.cv, 'My edited Markdown');
+`, { assert });
+console.log('PASS: model lifecycle, frozen retries, document isolation, score total, and UI syntax.');
