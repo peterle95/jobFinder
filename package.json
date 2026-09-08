@@ -1,0 +1,8 @@
+{
+  "name": "jobfinder-throwaway-prototype",
+  "private": true,
+  "scripts": {
+    "prototype": "python -m http.server 4173 --bind 127.0.0.1",
+    "prototype:check": "node prototype-check.mjs"
+  }
+}
