@@ -1,0 +1,315 @@
+use serde::{Deserialize, Serialize};
+use sqlx::{postgres::PgConnectOptions, Connection, Executor, PgConnection};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Mutex,
+    time::Duration,
+};
+use tokio::process::Command;
+
+#[cfg(windows)]
+mod local_directory;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub repository: String,
+    pub working_directory: String,
+    pub db_host: String,
+    pub db_port: u16,
+    pub db_name: String,
+    pub db_user: String,
+    pub password_env: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Diagnostic {
+    pub id: &'static str,
+    pub status: &'static str,
+    pub message: &'static str,
+}
+
+fn diagnostic(id: &'static str, status: &'static str, message: &'static str) -> Diagnostic {
+    Diagnostic {
+        id,
+        status,
+        message,
+    }
+}
+
+#[derive(Serialize)]
+pub struct Loaded {
+    pub config: Option<Config>,
+    pub diagnostic: Diagnostic,
+}
+
+pub struct Store {
+    directory: PathBuf,
+    webview_directory: PathBuf,
+    lock: Mutex<()>,
+}
+
+fn config_error(status: &'static str, message: &'static str) -> Diagnostic {
+    diagnostic("configuration", status, message)
+}
+
+/// Unsupported WebView2 profile overrides must fail closed before any window
+/// starts. Returns true when the override variable carries a value.
+pub fn webview_override_present(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
+}
+
+// Resolve existing ancestors before any mkdir, including junctions/symlinks.
+fn resolved_destination(path: &Path) -> std::io::Result<PathBuf> {
+    if path.exists() {
+        return path.canonicalize();
+    }
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok(resolved_destination(parent)?
+        .join(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?))
+}
+
+fn directory(value: &str) -> Result<PathBuf, Diagnostic> {
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err(config_error("invalid", "Choose absolute, existing repository and working directories. No source files will be opened."));
+    }
+    #[cfg(windows)]
+    return local_directory::resolve(path);
+    #[cfg(not(windows))]
+    {
+        match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(config_error("invalid", "A configured path is a file, not a directory. Choose existing directories.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(config_error("missing", "A configured directory is missing. Restore it or choose an existing directory and save again.")),
+        Err(_) => return Err(config_error("unavailable", "A configured directory cannot be accessed. Check folder permissions and drive availability.")),
+    }
+        path.canonicalize().map_err(|_| config_error("unavailable", "Cannot resolve a configured directory. Check folder access and reconnect any local drive."))
+    }
+}
+
+fn validate(config: &Config, storage: &Path, webview_storage: &Path) -> Result<(), Diagnostic> {
+    let repository = directory(&config.repository)?;
+    let working = directory(&config.working_directory)?;
+    for storage in [storage, webview_storage] {
+        let destination = resolved_destination(storage).map_err(|_| config_error("unavailable", "Cannot resolve an app persistence folder. Check configuration and WebView2 folder permissions and restart jobFinder."))?;
+        if [&repository, &working]
+            .iter()
+            .any(|source| destination.starts_with(source) || source.starts_with(&destination))
+        {
+            return Err(config_error("invalid", "Configured directories must not overlap the app configuration or WebView2 data folders. Choose separate source and working directories; settings were not saved."));
+        }
+    }
+    validate_database(config)?;
+    Ok(())
+}
+
+fn validate_database(config: &Config) -> Result<(), Diagnostic> {
+    if !matches!(config.db_host.as_str(), "127.0.0.1" | "::1" | "localhost") || config.db_port == 0
+    {
+        return Err(config_error("invalid", "Use a loopback database host (127.0.0.1, ::1, localhost) and port 1-65535. Remote databases and connection URLs are rejected."));
+    }
+    if [&config.db_name, &config.db_user].iter().any(|value| {
+        value.is_empty()
+            || value.len() > 63
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) {
+        return Err(config_error("invalid", "Database and user names must be 1-63 ASCII letters, digits, underscores, or hyphens. Do not enter credentials or URLs."));
+    }
+    let env = &config.password_env;
+    if !env.is_empty()
+        && (env.len() > 128
+            || !env.bytes().enumerate().all(|(i, b)| {
+                b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+            }))
+    {
+        return Err(config_error("invalid", "Enter only a password environment-variable name (letters, digits, underscores; no leading digit), or leave it empty. Never enter the password itself."));
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {
+        Self {
+            directory,
+            webview_directory,
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn load(&self) -> Loaded {
+        let result = self
+            .lock
+            .lock()
+            .map_err(|_| {
+                config_error(
+                    "unavailable",
+                    "Configuration is busy after an internal failure. Restart jobFinder.",
+                )
+            })
+            .and_then(|_guard| self.read());
+        match result {
+            Ok(config) => Loaded { config: Some(config), diagnostic: config_error("ready", "Saved nonsecret settings and directory boundaries are valid. Source contents have not been read.") },
+            Err(diagnostic) => Loaded { config: None, diagnostic },
+        }
+    }
+
+    fn read(&self) -> Result<Config, Diagnostic> {
+        let path = self.directory.join("config.json");
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                config_error("missing", "No saved configuration. Fill in local setup and select Save & check setup.")
+            } else { config_error("unavailable", "Cannot read app configuration. Check folder permissions and restart jobFinder.") }
+        })?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 16_384 {
+            return Err(config_error("invalid", "Configuration must be a regular JSON file smaller than 16 KiB, not a link. Move the invalid file out of the app configuration folder and save again."));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(16_385).read_to_end(&mut bytes))
+            .map_err(|_| {
+                config_error(
+                    "unavailable",
+                    "Cannot read saved settings. Check app configuration folder permissions.",
+                )
+            })?;
+        let config = serde_json::from_slice(&bytes).map_err(|_| config_error("invalid", "Saved configuration is malformed or unsupported. Correct config.json in the app configuration folder, or replace it by saving valid setup settings."))?;
+        validate(&config, &self.directory, &self.webview_directory)?;
+        Ok(config)
+    }
+
+    pub fn save(&self, config: &Config) -> Diagnostic {
+        let Ok(_guard) = self.lock.lock() else {
+            return config_error(
+                "unavailable",
+                "Configuration is busy after an internal failure. Restart jobFinder.",
+            );
+        };
+        if let Err(error) = validate(config, &self.directory, &self.webview_directory) {
+            return error;
+        }
+        let result = (|| -> std::io::Result<()> {
+            let bytes = serde_json::to_vec_pretty(config)?;
+            if bytes.len() > 16_384 {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            fs::create_dir_all(&self.directory)?;
+            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            file.persist(self.directory.join("config.json"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => config_error("ready", "Settings saved atomically outside configured directories. Checks use these saved settings."),
+            Err(_) => config_error("unavailable", "Settings could not be replaced. Previous settings were not truncated. Check app configuration folder permissions, available disk space, and file locks."),
+        }
+    }
+}
+
+pub fn migrations() -> Diagnostic {
+    diagnostic("migrations", "pending", "Domain schema and migrations are not delivered yet (#10). No schema was checked or changed; a reachable database does not mean Evaluation storage is ready.")
+}
+
+pub async fn postgres(config: Option<&Config>) -> Diagnostic {
+    let Some(config) = config else {
+        return diagnostic("postgres", "missing", "Save valid local settings before checking PostgreSQL. Install/start a local PostgreSQL service and create the configured database and user yourself.");
+    };
+    if validate_database(config).is_err() {
+        return diagnostic("postgres", "invalid", "Database settings were rejected before connecting. Use a loopback host, valid port, and nonsecret database/user names.");
+    }
+    let password = if config.password_env.is_empty() {
+        String::new()
+    } else {
+        match std::env::var(&config.password_env) {
+            Ok(value) if !value.is_empty() => value,
+            _ => return diagnostic("postgres", "missing", "The named password environment variable is missing or empty. Set it outside jobFinder, then restart the app so it inherits the value."),
+        }
+    };
+    if std::env::var_os("PGOPTIONS").is_some() {
+        return diagnostic("postgres", "invalid", "Inherited PGOPTIONS is not supported by this bounded setup check. Launch jobFinder without PGOPTIONS; only the saved connection settings are supported.");
+    }
+    // Pin the numeric host; never accept a user URL, use pgpass, or resolve localhost via DNS.
+    let host = if config.db_host == "::1" {
+        "::1"
+    } else {
+        "127.0.0.1"
+    };
+    let options = PgConnectOptions::new_without_pgpass()
+        .host(host)
+        .port(config.db_port)
+        .database(&config.db_name)
+        .username(&config.db_user)
+        .password(&password)
+        .application_name("jobFinder setup")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    check_postgres(&options).await
+}
+
+async fn check_postgres(options: &PgConnectOptions) -> Diagnostic {
+    let result = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut connection = PgConnection::connect_with(options).await?;
+        connection.execute("SELECT 1").await?;
+        connection.close().await
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => diagnostic("postgres", "ready", "Local PostgreSQL connected and answered SELECT 1. No domain tables were read or written; migrations remain pending."),
+        Ok(Err(sqlx::Error::Database(error))) if error.code().is_some_and(|code| code.starts_with("08") || code.starts_with("53") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03")) => diagnostic("postgres", "unavailable", "PostgreSQL is starting, recovering, shutting down, or unable to accept connections with current resources. Check the local service and available resources, then retry when it is ready. Server details are withheld."),
+        Ok(Err(sqlx::Error::Database(_))) => diagnostic("postgres", "invalid", "PostgreSQL rejected the connection or check. Verify the database/user, password environment variable, and local authentication rules. Server details and credentials are not displayed."),
+        _ => diagnostic("postgres", "unavailable", "Local PostgreSQL could not complete the check within four seconds or the connection failed. Start the service and verify the loopback port and local firewall, then retry."),
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+pub async fn opencode() -> Diagnostic {
+    let name = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    let executable = std::env::var_os("PATH").and_then(|value| {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(name))
+            .find(|path| path.is_file())
+    });
+    let Some(executable) = executable else {
+        return diagnostic("opencode", "missing", "OpenCode executable was not found on an absolute PATH entry. Install OpenCode and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed. Adapter compatibility is deferred to #11.");
+    };
+    probe(&executable, &["--version"], Duration::from_secs(3)).await
+}
+
+async fn probe(executable: &Path, args: &[&str], deadline: Duration) -> Diagnostic {
+    let mut command = Command::new(executable);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Do not probe from a configured source or working directory.
+    if let Some(parent) = executable.parent() {
+        command.current_dir(parent);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let Ok(mut child) = command.spawn() else {
+        return diagnostic("opencode", "unavailable", "OpenCode was found but could not start. Check executable permissions and reinstall the native executable. Compatibility remains unverified (#11).");
+    };
+    match tokio::time::timeout(deadline, child.wait()).await {
+        Ok(Ok(status)) if status.success() => diagnostic("opencode", "ready", "OpenCode answered --version successfully. Availability only: the pinned adapter and compatibility check are not delivered (#11). Model/provider configuration remains external."),
+        Ok(Ok(_)) => diagnostic("opencode", "invalid", "OpenCode --version exited unsuccessfully. Repair the installation and retry. Output is withheld; adapter compatibility remains unverified (#11)."),
+        _ => {
+            let _ = child.kill().await;
+            diagnostic("opencode", "unavailable", "OpenCode did not complete the bounded version probe. The probe was stopped. Check the installation and retry; adapter compatibility remains unverified (#11).")
+        }
+    }
+}

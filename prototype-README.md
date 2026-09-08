@@ -6,14 +6,14 @@ Run from the repository root (Python 3 and npm; no installation step):
 npm run prototype
 ```
 
-Open **http://127.0.0.1:4173/prototype.html?variant=A**. Stop with Ctrl+C.
+Open **http://127.0.0.1:4173/prototypes/glass/prototype-glass.html?variant=A**. Stop with Ctrl+C.
 The Python static server serves the repository directory locally; do not expose it to a network.
 
 - **A — Split workspace:** draft and selected sources beside run activity and report.
 - **B — Guided evaluation:** posting → evidence → review / Markdown.
 - **C — Report-first desk:** history rail, primary report, expandable new brief.
 
-Use `?variant=B` / `?variant=C`, the floating arrows, or keyboard left/right outside controls. Switching layouts retains in-memory edits; reloading clears all state. There is no production build or app scaffolding. The switcher is always visible because this file is exclusively a prototype; do not deploy it as an application.
+Use `?variant=B` / `?variant=C`, the floating arrows, or keyboard left/right outside controls. Switching layouts retains in-memory edits; reloading clears all state. The switcher is always visible because this file is exclusively a prototype; do not deploy it as an application. The separate production foundation is documented in [README.md](README.md).
 
 ## Try it
 

@@ -1,0 +1,283 @@
+use super::*;
+
+pub(crate) fn fixture(root: &Path) -> Config {
+    let repository = root.join("sources");
+    let working = root.join("working");
+    fs::create_dir_all(&repository).unwrap();
+    fs::create_dir_all(&working).unwrap();
+    Config {
+        repository: repository.to_string_lossy().into_owned(),
+        working_directory: working.to_string_lossy().into_owned(),
+        db_host: "127.0.0.1".into(),
+        db_port: 5432,
+        db_name: "disposable".into(),
+        db_user: "test_user".into(),
+        password_env: String::new(),
+    }
+}
+
+#[test]
+fn config_roundtrip_replacement_and_rejected_write_preserve_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    assert_eq!(store.load().diagnostic.status, "missing");
+    assert!(!store.directory.exists(), "Loading must not create storage");
+    assert_eq!(store.save(&config).status, "ready");
+    config.db_name = "replacement".into();
+    assert_eq!(store.save(&config).status, "ready");
+    assert_eq!(
+        Store::new(store.directory.clone(), store.webview_directory.clone())
+            .load()
+            .config,
+        Some(config.clone())
+    );
+    let saved = fs::read(store.directory.join("config.json")).unwrap();
+    config.repository = temp.path().to_string_lossy().into_owned();
+    assert_eq!(store.save(&config).status, "invalid");
+    assert_eq!(
+        saved,
+        fs::read(store.directory.join("config.json")).unwrap()
+    );
+    for name in ["sources", "working"] {
+        assert_eq!(fs::read_dir(temp.path().join(name)).unwrap().count(), 0);
+    }
+    let unsafe_store = Store::new(
+        temp.path().join("sources").join("nested").join("app"),
+        temp.path().join("webview"),
+    );
+    assert_eq!(unsafe_store.save(&fixture(temp.path())).status, "invalid");
+    assert!(!unsafe_store.directory.exists());
+}
+
+#[test]
+fn malformed_unknown_secret_fields_and_unsupported_paths_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    assert_eq!(store.save(&config).status, "ready");
+    fs::write(store.directory.join("config.json"), b"{broken SECRET").unwrap();
+    let loaded = store.load();
+    assert!(loaded.config.is_none());
+    assert_eq!(loaded.diagnostic.status, "invalid");
+    assert!(!serde_json::to_string(&loaded).unwrap().contains("SECRET"));
+    let mut json = serde_json::to_value(&config).unwrap();
+    json["password"] = "SECRET".into();
+    fs::write(
+        store.directory.join("config.json"),
+        serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.load().diagnostic.status, "invalid");
+    config.repository = "relative".into();
+    assert_eq!(store.save(&config).status, "invalid");
+    config.repository = temp.path().join("absent").to_string_lossy().into_owned();
+    assert_eq!(store.save(&config).status, "missing");
+    config.repository = store
+        .directory
+        .join("config.json")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(store.save(&config).status, "invalid");
+    #[cfg(windows)]
+    {
+        config.repository = r"\\server\share".into();
+        assert_eq!(store.save(&config).status, "invalid");
+    }
+}
+
+#[test]
+fn write_failure_does_not_truncate_or_leave_temporary_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let config = fixture(temp.path());
+    fs::create_dir_all(store.directory.join("config.json")).unwrap();
+    fs::write(store.directory.join("config.json").join("sentinel"), "keep").unwrap();
+    assert_eq!(store.save(&config).status, "unavailable");
+    assert_eq!(
+        fs::read_to_string(store.directory.join("config.json").join("sentinel")).unwrap(),
+        "keep"
+    );
+    assert_eq!(fs::read_dir(&store.directory).unwrap().count(), 1);
+}
+
+#[test]
+fn webview_profile_override_is_rejected_without_reading_its_value() {
+    assert!(!webview_override_present(None));
+    assert!(!webview_override_present(Some(std::ffi::OsStr::new(""))));
+    assert!(webview_override_present(Some(std::ffi::OsStr::new(
+        "C:\\career-materials"
+    ))));
+}
+
+#[tokio::test]
+async fn database_rejects_remote_urls_and_missing_secrets_before_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    assert_eq!(postgres(None).await.status, "missing");
+    for host in [
+        "example.com",
+        "127.0.0.2",
+        "localhost.evil",
+        "postgres://user:SECRET@remote/db",
+    ] {
+        config.db_host = host.into();
+        let result = postgres(Some(&config)).await;
+        assert_eq!(result.status, "invalid");
+        assert!(!serde_json::to_string(&result).unwrap().contains("SECRET"));
+    }
+    config.db_host = "localhost".into();
+    config.password_env = format!("JOBFINDER_MISSING_{}", std::process::id());
+    assert_eq!(postgres(Some(&config)).await.status, "missing");
+    config.password_env = "not a variable:SECRET".into();
+    assert_eq!(postgres(Some(&config)).await.status, "invalid");
+    assert_eq!(migrations().status, "pending");
+    assert!(migrations().message.contains("#10"));
+}
+
+#[tokio::test]
+async fn disposable_non_postgres_listener_reports_unavailable_without_raw_errors() {
+    let result = fake_postgres(b"SECRET-not-postgres").await;
+    assert_eq!(result.status, "unavailable");
+    assert!(!serde_json::to_string(&result).unwrap().contains("SECRET"));
+}
+
+async fn fake_postgres(response: &[u8]) -> Diagnostic {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(listener.local_addr().unwrap().port())
+        .username("disposable")
+        .database("disposable")
+        .password("")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let length = socket.read_u32().await.unwrap();
+        assert!((8..=16384).contains(&length));
+        let mut startup = vec![0; length as usize - 4];
+        socket.read_exact(&mut startup).await.unwrap();
+        socket.write_all(response).await.unwrap();
+    };
+    // Exercise the same sqlx connection/error seam without production's PGOPTIONS guard.
+    // Both futures are bounded and dropped together, even if no connection is attempted.
+    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, check_postgres(&options))
+    })
+    .await
+    .expect("Disposable PostgreSQL fixture timed out");
+    result
+}
+
+#[tokio::test]
+async fn postgres_error_responses_distinguish_availability_from_invalid_authentication() {
+    for (code, expected) in [
+        ("57P03", "unavailable"),
+        ("57P01", "unavailable"),
+        ("57P02", "unavailable"),
+        ("08006", "unavailable"),
+        ("53300", "unavailable"),
+        ("28P01", "invalid"),
+        ("28000", "invalid"),
+    ] {
+        let body = format!("SFATAL\0C{code}\0MSECRET server details\0\0");
+        let mut response = vec![b'E'];
+        response.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+        response.extend_from_slice(body.as_bytes());
+        let result = fake_postgres(&response).await;
+        assert_eq!(result.status, expected, "SQLSTATE {code}");
+        assert!(!serde_json::to_string(&result).unwrap().contains("SECRET"));
+    }
+}
+
+#[test]
+fn config_rejects_webview_folder_ancestors_and_descendants_on_save_and_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let webview = temp.path().join("local-data").join("app");
+    fs::create_dir_all(webview.join("profile")).unwrap();
+    let store = Store::new(temp.path().join("config"), webview.clone());
+    let config = fixture(temp.path());
+    assert_eq!(store.save(&config).status, "ready");
+    let original = fs::read(store.directory.join("config.json")).unwrap();
+    for path in [
+        &webview,
+        &temp.path().join("local-data"),
+        &webview.join("profile"),
+    ] {
+        for repository in [true, false] {
+            let mut invalid = config.clone();
+            if repository {
+                invalid.repository = path.to_string_lossy().into_owned();
+            } else {
+                invalid.working_directory = path.to_string_lossy().into_owned();
+            }
+            assert_eq!(store.save(&invalid).status, "invalid");
+            assert_eq!(
+                fs::read(store.directory.join("config.json")).unwrap(),
+                original
+            );
+            fs::write(
+                store.directory.join("config.json"),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(store.load().diagnostic.status, "invalid");
+            assert!(store.load().config.is_none());
+            fs::write(store.directory.join("config.json"), &original).unwrap();
+        }
+    }
+    let missing_webview = Store::new(
+        temp.path().join("config"),
+        temp.path().join("sources").join("not-created"),
+    );
+    assert_eq!(missing_webview.save(&config).status, "invalid");
+    assert!(!missing_webview.webview_directory.exists());
+}
+
+#[tokio::test]
+async fn executable_probe_success_failure_spawn_error_and_timeout() {
+    let executable = std::env::current_exe().unwrap();
+    let result = probe(&executable, &["--list"], Duration::from_secs(3)).await;
+    assert_eq!(result.status, "ready");
+    assert!(result.message.contains("#11"));
+    assert_eq!(
+        probe(
+            &executable,
+            &["--not-a-test-argument"],
+            Duration::from_secs(3)
+        )
+        .await
+        .status,
+        "invalid"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        probe(&temp.path().join("absent.exe"), &[], Duration::from_secs(3))
+            .await
+            .status,
+        "unavailable"
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        probe(
+            &executable,
+            &[
+                "--exact",
+                "setup::tests::sleeping_probe_fixture",
+                "--ignored"
+            ],
+            Duration::from_millis(100)
+        )
+        .await
+        .status,
+        "unavailable"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+#[ignore = "Subprocess fixture, invoked only by the bounded probe test"]
+fn sleeping_probe_fixture() {
+    std::thread::sleep(Duration::from_secs(30));
+}
