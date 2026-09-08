@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jobFinder · A clearer next move</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+  <style>
+    :root {
+      --bg: #eef6ff;
+      --surface: rgba(255, 255, 255, 0.74);
+      --surface-warm: rgba(238, 246, 255, 0.72);
+      --fg: #102033;
+      --fg-2: #34465f;
+      --muted: #60708a;
+      --meta: #4f8cff;
+      --border: rgba(255, 255, 255, 0.64);
+      --border-soft: rgba(255, 255, 255, 0.38);
+      --accent: #4f8cff;
+      --accent-on: #ffffff;
+      --accent-hover: color-mix(in oklab, var(--accent), black 8%);
+      --accent-active: color-mix(in oklab, var(--accent), black 14%);
+      --success: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --font-display: Inter, system-ui, sans-serif;
+      --font-body: Inter, system-ui, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+      --text-xs: 12px;
+      --text-sm: 14px;
+      --text-base: 16px;
+      --text-lg: 18px;
+      --text-xl: 24px;
+      --text-2xl: 36px;
+      --text-3xl: 54px;
+      --text-4xl: 76px;
+      --leading-body: 1.55;
+      --leading-tight: 1.04;
+      --tracking-display: -0.025em;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 20px;
+      --space-6: 24px;
+      --space-8: 32px;
+      --space-12: 48px;
+      --section-y-desktop: 104px;
+      --section-y-tablet: 72px;
+      --section-y-phone: 52px;
+      --radius-sm: 16px;
+      --radius-md: 24px;
+      --radius-lg: 36px;
+      --radius-pill: 9999px;
+      --elev-flat: none;
+      --elev-ring: 0 0 0 1px var(--border);
+      --elev-raised: 0 24px 80px rgba(79, 140, 255, 0.18);
+      --focus-ring: 0 0 0 4px rgba(79, 140, 255, 0.28);
+      --motion-fast: 180ms;
+      --motion-base: 280ms;
+      --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+      --container-max: 1180px;
+      --container-gutter-desktop: 36px;
+      --container-gutter-tablet: 24px;
+      --container-gutter-phone: 16px;
+    }
+    * { box-sizing: border-box; }
+    html { background: var(--bg); color: var(--fg); color-scheme: light; }
+    body { margin: 0; font: var(--text-base)/var(--leading-body) var(--font-body); overflow-wrap: anywhere; }
+    button, input, textarea, select { font: inherit; color: var(--fg); }
+    button, summary, input, select { min-height: 44px; }
+    button, summary { cursor: pointer; }
+    button { border: 1px solid color-mix(in oklch, var(--muted) 35%, var(--border)); border-radius: var(--radius-sm); background: var(--surface); padding: var(--space-3) var(--space-5); font-size: var(--text-sm); font-weight: 600; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard); }
+    button:hover { background: var(--surface-warm); border-color: var(--muted); }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: var(--fg); border: 2px solid var(--accent); }
+    button.primary:hover, button.primary:active { background: var(--accent); color: var(--fg); border-color: var(--fg-2); }
+    :focus-visible { outline: 2px solid var(--fg-2); outline-offset: 3px; box-shadow: var(--focus-ring); }
+    h1, h2, h3, p { margin-top: 0; }
+    h1, h2, h3 { font-family: var(--font-display); letter-spacing: var(--tracking-display); }
+    h1 { font-size: var(--text-3xl); line-height: var(--leading-tight); font-weight: 500; margin-bottom: var(--space-5); }
+    h2 { font-size: var(--text-xl); font-weight: 500; line-height: 1.25; margin-bottom: var(--space-2); }
+    h3 { font-size: var(--text-base); font-weight: 600; margin-bottom: var(--space-2); }
+    p { color: var(--fg-2); }
+    small, .helper { font-size: var(--text-xs); color: var(--muted); }
+    .eyebrow { font-size: var(--text-xs); letter-spacing: .13em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+    .shell { max-width: var(--container-max); margin: auto; padding-inline: var(--container-gutter-desktop); }
+    header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-4); padding-block: var(--space-6); border-bottom: 1px solid color-mix(in oklch, var(--muted) 18%, var(--border)); }
+    .brand { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-xl); font-weight: 600; letter-spacing: var(--tracking-display); }
+    .brand-mark { display: grid; place-items: center; width: 44px; height: 44px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--elev-ring); }
+    .header-note { text-align: right; font-size: var(--text-xs); color: var(--muted); }
+    .intro { display: flex; justify-content: space-between; align-items: end; gap: var(--space-8); padding-block: var(--space-12) var(--space-8); }
+    .intro p { max-width: 48ch; margin-bottom: 0; }
+    .intro .eyebrow { margin-bottom: var(--space-4); }
+    .session { flex-shrink: 0; padding-bottom: var(--space-1); font: var(--text-xs)/1.6 var(--font-mono); color: var(--muted); }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 304px; gap: var(--space-6); align-items: start; padding-bottom: var(--space-12); }
+    .layout > *, .workspace > *, .rail > * { min-width: 0; }
+    .glass { background: var(--surface); border: 1px solid var(--border); box-shadow: var(--elev-raised), inset 0 1px 0 var(--border); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border-radius: var(--radius-lg); }
+    .workspace { padding: var(--space-2); position: relative; isolation: isolate; }
+    .workspace::before { content: ""; position: absolute; inset: 64px 10px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg) var(--radius-lg) var(--radius-md) var(--radius-md); background: var(--surface-warm); z-index: -1; pointer-events: none; }
+    .tabs { display: flex; gap: var(--space-2); padding: var(--space-2); }
+    .tabs button { flex: 1; border-color: color-mix(in oklch, var(--muted) 0%, var(--border-soft)); background: var(--border-soft); color: var(--muted); }
+    .tabs button[aria-pressed="true"] { background: var(--surface); color: var(--fg); border-color: var(--border); box-shadow: var(--elev-ring); }
+    .editor { padding: var(--space-6); }
+    .section-top { display: flex; justify-content: space-between; gap: var(--space-4); align-items: center; margin-bottom: var(--space-6); }
+    .section-top p { font-size: var(--text-sm); margin-bottom: 0; }
+    .badge { display: inline-block; font-size: var(--text-xs); color: var(--fg-2); padding: var(--space-2) var(--space-3); border: 1px solid color-mix(in oklch, var(--muted) 25%, var(--border)); border-radius: var(--radius-sm); background: var(--surface); }
+    label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: var(--space-2); }
+    input[type="text"], textarea, select { width: 100%; max-width: 100%; border: 1px solid color-mix(in oklch, var(--muted) 55%, var(--border)); background: var(--surface); border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); }
+    textarea { display: block; min-height: 290px; resize: vertical; line-height: 1.75; font-size: var(--text-sm); }
+    textarea::placeholder, input::placeholder { color: var(--muted); }
+    .helper { margin-top: var(--space-2); }
+    .paths { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); margin-top: var(--space-6); }
+    .paths input { font-size: var(--text-xs); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-top: var(--space-5); }
+    .editor-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-3); border-top: 1px solid color-mix(in oklch, var(--muted) 20%, var(--border)); margin-top: var(--space-6); padding-top: var(--space-5); }
+    .rail { display: grid; gap: var(--space-5); }
+    .context { padding: var(--space-6); border-radius: var(--radius-md); }
+    .context > p { font-size: var(--text-sm); }
+    fieldset { border: 0; padding: 0; margin: var(--space-5) 0 0; min-width: 0; }
+    legend { font-size: var(--text-xs); color: var(--muted); margin-bottom: var(--space-2); }
+    .file { display: flex; align-items: center; gap: var(--space-3); min-height: 64px; padding: var(--space-3); border: 1px solid color-mix(in oklch, var(--muted) 24%, var(--border)); border-radius: var(--radius-sm); background: var(--surface); cursor: pointer; }
+    .file input { flex-shrink: 0; width: 20px; margin: 0; accent-color: var(--fg-2); }
+    .file small { display: block; font-size: 11px; }
+    .source-copy { margin-top: var(--space-4); }
+    .settings { display: flex; justify-content: space-between; gap: var(--space-3); font-size: var(--text-xs); padding-top: var(--space-4); border-top: 1px solid color-mix(in oklch, var(--muted) 20%, var(--border)); }
+    .settings strong { display: block; font-weight: 500; color: var(--fg-2); }
+    details { margin-top: var(--space-4); }
+    summary { padding: var(--space-3) var(--space-2); font-size: var(--text-sm); border-radius: var(--radius-sm); }
+    details p { font-size: var(--text-xs); }
+    .history { padding: var(--space-3) var(--space-5); border-radius: var(--radius-md); margin: 0; }
+    .history-list { display: grid; gap: var(--space-2); margin-block: var(--space-3); }
+    .history-list button { text-align: left; width: 100%; overflow-wrap: anywhere; }
+    .history-list small { display: block; }
+    .history-list button[aria-pressed="true"] { border-color: var(--fg-2); background: var(--surface-warm); }
+    .rail-note { padding-inline: var(--space-5); font-size: var(--text-xs); color: var(--muted); }
+    #live { font-size: var(--text-sm); color: var(--fg-2); }
+    #live:not(:empty) { padding-bottom: var(--space-5); }
+    .empty { padding-block: var(--space-12); }
+    .empty .glyph { font-size: var(--text-3xl); font-weight: 400; margin-bottom: var(--space-6); }
+    .activity { padding: var(--space-5); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); }
+    .activity ol { padding-left: var(--space-5); font: var(--text-xs)/1.8 var(--font-mono); color: var(--fg-2); }
+    .score-block { display: flex; align-items: center; gap: var(--space-6); margin-block: var(--space-8) var(--space-5); }
+    .score { font-size: var(--text-4xl); line-height: 1; letter-spacing: var(--tracking-display); }
+    .score small { font-size: var(--text-sm); letter-spacing: 0; }
+    .criterion { padding: var(--space-5) 0; border-top: 1px solid color-mix(in oklch, var(--muted) 22%, var(--border)); }
+    .criterion .badge { float: right; margin-left: var(--space-2); }
+    .criterion p, blockquote { font-size: var(--text-sm); margin-bottom: var(--space-2); }
+    blockquote { margin-left: 0; padding-left: var(--space-4); border-left: 2px solid color-mix(in oklch, var(--muted) 40%, var(--border)); color: var(--fg-2); }
+    .document { margin-top: var(--space-6); padding: var(--space-5); border-radius: var(--radius-md); background: var(--surface); border: 1px solid var(--border); }
+    .document label { margin-top: var(--space-5); }
+    .document textarea { font-family: var(--font-mono); min-height: 260px; }
+    .document button[data-copy] { margin-top: var(--space-3); }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; font: var(--text-xs)/1.6 var(--font-mono); background: var(--surface); padding: var(--space-4); border-radius: var(--radius-sm); max-height: 360px; overflow: auto; }
+    [hidden] { display: none !important; }
+    @media (max-width: 900px) {
+      .shell { padding-inline: var(--container-gutter-tablet); }
+      .layout { grid-template-columns: minmax(0, 1fr) 270px; gap: var(--space-4); }
+      .editor, .context { padding: var(--space-5); }
+      .paths { grid-template-columns: 1fr; }
+      .session { display: none; }
+    }
+    @media (max-width: 700px) {
+      .shell { padding-inline: var(--container-gutter-phone); }
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .intro { padding-top: var(--space-8); }
+      h1 { font-size: var(--text-2xl); }
+      .header-note { max-width: 130px; }
+      .section-top { flex-wrap: wrap; }
+      .score-block { flex-wrap: wrap; }
+      .editor-foot .primary { width: 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header data-od-id="site-header">
+      <div class="brand" data-od-id="brand"><span class="brand-mark" aria-hidden="true">↗</span>jobFinder</div>
+      <div class="header-note" data-od-id="simulation-notice">Application workspace<br>Memory only · simulated</div>
+    </header>
+    <main data-od-id="main-workspace">
+      <section class="intro" data-od-id="workspace-intro">
+        <div><div class="eyebrow">A little context. A clearer direction.</div><h1 data-od-id="workspace-heading">Your next move,<br>in clearer focus.</h1><p>Bring the opportunity. Choose your evidence.<br>Make room for a more considered application.</p></div>
+        <div class="session" data-od-id="session-note">YOUR PRIVATE SCRATCHPAD<br>No disk access. No model calls.</div>
+      </section>
+      <div id="live" role="status" aria-live="polite" aria-atomic="true" data-od-id="live-status"></div>
+      <div id="app" class="layout" data-od-id="application-desk"></div>
+      <noscript><p>Enable JavaScript to edit a brief and run this memory-only simulation. No files or APIs are accessed.</p></noscript>
+    </main>
+  </div>
+  <script id="prototype-model">
+    // Original memory-only model, without the obsolete A/B/C layout state.
+    const files = [
+      { id: "career/profile.md", title: "Career profile", text: "FICTIONAL Alex Example: builds TypeScript and React interfaces; pairs with designers." },
+      { id: "projects/atlas.md", title: "Atlas project notes", text: "FICTIONAL exercise: owned an accessible component library. Impact was described, not measured." },
+      { id: "career/preferences.md", title: "Working preferences", text: "FICTIONAL Alex Example: remote only; no people-management experience; no degree information supplied." },
+    ];
+    const state = {
+      selected: null, evaluations: [],
+      draft: {
+        posting: "Senior Frontend Engineer · Northstar (fictional)\n\nBuild accessible React / TypeScript products with design partners. Own delivery and demonstrate measurable customer impact.\n\nRequired: production frontend experience, accessibility practice, and people management. Preferred: a relevant degree. Three days per week in the office.",
+        vault: "C:\\Demo\\Obsidian\\Career", cwd: "C:\\Demo\\jobFinder",
+        files: files.map(f => f.id), outcome: "success",
+      },
+    };
+    function selectedEvaluation() { return state.evaluations.find(e => e.id === state.selected); }
+    function activeRun() { return state.evaluations.flatMap(e => e.runs).find(r => r.status === "running"); }
+    function createEvaluation() {
+      if (activeRun()) throw Error("Finish or cancel the active run first.");
+      if (!state.draft.posting.trim() || !state.draft.vault.trim() || !state.draft.cwd.trim() || !state.draft.files.length)
+        throw Error("Add a posting, both simulated paths, and at least one supporting file.");
+      if (state.draft.files.some(id => !files.some(f => f.id === id))) throw Error("Choose only the listed fictional sources.");
+      const inputs = JSON.parse(JSON.stringify(state.draft));
+      delete inputs.outcome;
+      inputs.sources = files.filter(f => inputs.files.includes(f.id)).map(f => Object.freeze({ ...f }));
+      Object.freeze(inputs.files); Object.freeze(inputs.sources); Object.freeze(inputs);
+      const e = { id: `E${state.evaluations.length + 1}`, inputs, runs: [], report: null, documents: {} };
+      state.evaluations.push(e); state.selected = e.id; startRun(e);
+      return e;
+    }
+    function startRun(e) {
+      if (activeRun() || e.report) throw Error("Only an incomplete evaluation can be retried, with no other active run.");
+      const prior = e.runs.at(-1);
+      const r = {
+        id: `${e.id}-R${e.runs.length + 1}`, priorRunId: prior?.id ?? null,
+        status: "running", outcome: state.draft.outcome, model: "openai / illustrative-model", effort: "high",
+        contract: "jobfinder.run.v1 (mock)", promptVersion: "prototype-1", startedAt: new Date().toISOString(),
+        events: ["run.started · mock model and effort resolved by OpenCode"],
+      };
+      e.runs.push(r); return r;
+    }
+    function finishRun(e, r, outcome) {
+      if (r.status !== "running") return;
+      r.status = outcome === "success" ? "completed" : "incomplete";
+      r.endedAt = new Date().toISOString();
+      r.reason = outcome === "success" ? null : outcome === "cancel" ? "USER_CANCELLED" : "SIMULATED_INVALID_FINAL_PAYLOAD";
+      r.events.push(outcome === "success" ? "run.completed · simulated accepted final payload" : outcome === "cancel" ? "Cancelled · no accepted final payload" : "run.failed · simulated invalid final payload");
+      if (outcome === "success") e.report = { score: 78, band: "Strong match", breakdown: [32, 28, 10, 8], illustrative: true };
+    }
+    function generateDocument(e, kind) {
+      if (!e?.report) throw Error("A completed report is required.");
+      if (!["cv", "cover_letter"].includes(kind)) throw Error("Unknown document type.");
+      if (e.documents[kind] !== undefined) return;
+      e.documents[kind] = kind === "cv"
+        ? "# Alex Example — fictional persona\n\n> SIMULATED CV. Not your biography. Replace every sample claim before use.\n\n## Profile\nFrontend engineer in a fictional design exercise.\n\n## Selected experience\n- [Add a verified achievement from your selected materials.]\n- [Add a measured outcome only if supported by evidence.]\n\n## Skills\n[Confirm your skills; no personal facts were inferred.]"
+        : "# Cover letter — fictional sample\n\n> SIMULATED DRAFT. Alex Example is not a real applicant.\n\nDear hiring team,\n\nI am interested in [role] at [company]. [Insert a verified example that connects your experience to the role.]\n\nI would welcome a conversation about the location expectations and the scope of people management.\n\nBest,\n[Your name]";
+    }
+    function editDocument(e, kind, text) {
+      if (!e?.report || !Object.hasOwn(e.documents, kind)) throw Error("Generate the document before editing.");
+      e.documents[kind] = text;
+    }
+    function criteriaFor(e) {
+      return [
+        ["met", "Frontend delivery", "career/profile.md", "Builds TypeScript and React interfaces; pairs with designers.", "The fictional profile supports the core frontend requirement."],
+        ["partial", "Measured impact", "projects/atlas.md", "Impact was described, not measured.", "Ownership is present; measurable customer outcomes need stronger evidence."],
+        ["missing", "People management", "career/preferences.md", "No people-management experience.", "Explicit absence in the fictional source, not merely a silent résumé."],
+        ["unknown", "Relevant degree", null, null, "No degree information supplied. Unknown is not missing; ask rather than infer."],
+        ["conflicting", "Office attendance", "career/preferences.md", "Remote only.", "The fictional posting asks for three office days. Conflicting evidence is not favorable."],
+      ].map(([status, title, id, quote, why]) => {
+        const available = id && e.inputs.sources.some(f => f.id === id);
+        return { status: available ? status : "unknown", title, id, quote: available ? quote : null,
+          why: id && !available ? "Source not selected: this criterion is unknown, not missing or favorable." : why };
+      });
+    }
+  </script>
+  <script id="prototype-ui">
+    const app = document.getElementById("app");
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    let view = "brief";
+    function announce(text) { document.getElementById("live").textContent = text; }
+    function brief() {
+      return `<div class="section-top"><div><h2 data-od-id="brief-heading">The opportunity</h2><p>A posting, not a URL. Nothing is fetched.</p></div><span class="badge">01 / Brief</span></div>
+        <label for="posting">Manual job posting</label><textarea id="posting" data-draft="posting" data-od-id="posting-field" aria-describedby="posting-help">${esc(state.draft.posting)}</textarea>
+        <p class="helper" id="posting-help">Fictional Northstar sample · replace with your own text. Results remain simulated.</p>
+        <div class="paths" data-od-id="simulated-paths"><div><label for="vault">Obsidian repository</label><input type="text" id="vault" data-draft="vault" data-od-id="vault-field" value="${esc(state.draft.vault)}"></div><div><label for="cwd">OpenCode working directory</label><input type="text" id="cwd" data-draft="cwd" data-od-id="cwd-field" value="${esc(state.draft.cwd)}"></div></div>
+        <p class="helper">Simulated path labels only. No path is opened or checked against your disk.</p>
+        <div class="editor-foot" data-od-id="brief-actions"><small>Inputs freeze when you start.<br>Draft edits apply to your next evaluation.</small><button id="start" class="primary" data-action="start" data-od-id="start-evaluation" ${activeRun() ? "disabled" : ""}>Start evaluation ↗</button></div>`;
+    }
+    function context() {
+      return `<section class="glass context" data-od-id="context-card"><div class="eyebrow">The context rail</div><h2 data-od-id="sources-heading">Your evidence</h2><p>A deliberate selection.<br>Only what you choose goes in.</p>
+        <fieldset data-od-id="supporting-files"><legend>Fictional supporting files</legend>${files.map((f, i) => `<label class="file" data-od-id="source-card-${i}"><input id="file-${i}" type="checkbox" data-file="${f.id}" data-od-id="source-control-${i}" ${state.draft.files.includes(f.id) ? "checked" : ""}><span>${f.title}<small>${f.id}</small></span></label>`).join("")}</fieldset>
+        <p class="helper source-copy">Mock snapshots, not your files. No uploads, recursive scan, or external research.</p>
+        <details id="source-details" data-od-id="source-details"><summary data-od-id="inspect-sources">Read fictional source text</summary>${files.map((f, i) => `<article data-od-id="source-text-${i}"><h3 data-od-id="source-title-${i}">${f.title}</h3><p>${esc(f.text)}</p></article>`).join("")}</details>
+        <div class="settings" data-od-id="run-settings"><div>Resolved model<strong>illustrative-model</strong></div><div>Effort<strong>High</strong></div></div>
+        <details id="simulation" data-od-id="simulation-control"><summary data-od-id="simulation-summary">Simulation settings</summary><p>Functional test control. Applies to the next start or retry; model and effort are simulated read-only values.</p><label for="outcome">Next-run outcome</label><select id="outcome" data-draft="outcome" data-od-id="outcome-field"><option value="success" ${state.draft.outcome === "success" ? "selected" : ""}>Success · accepted report</option><option value="failure" ${state.draft.outcome === "failure" ? "selected" : ""}>Failure · invalid payload</option></select></details></section>`;
+    }
+    function historyPanel() {
+      return `<details class="glass history" id="history" data-od-id="evaluation-history"><summary data-od-id="history-summary">Evaluation history (${state.evaluations.length})</summary><p>Memory only. Reload clears everything.</p><div class="history-list">${state.evaluations.length ? state.evaluations.map(e => `<button id="history-${e.id}" data-select="${e.id}" data-od-id="history-${e.id}" aria-pressed="${state.selected === e.id}">${e.id} · ${esc(e.inputs.posting.split("\n")[0].slice(0, 60))}<small>${e.runs.at(-1).status} · ${e.runs.length} run${e.runs.length === 1 ? "" : "s"}</small></button>`).join("") : '<p>No evaluations yet. Start with your brief.</p>'}</div></details>`;
+    }
+    function runPanel(e) {
+      if (!e) return "";
+      const r = e.runs.at(-1);
+      return `<section class="activity" data-od-id="run-activity"><h3 id="run-heading" tabindex="-1" data-od-id="run-heading">${e.id} / ${r.id} <span class="badge">${r.status}</span></h3><small>${r.priorRunId ? `Retry linked to ${r.priorRunId}` : "First run"} · all activity simulated</small><ol id="events">${r.events.map(x => `<li>${esc(x)}</li>`).join("")}</ol>${r.status === "running" ? '<button id="cancel" data-action="cancel" data-od-id="cancel-run">Cancel run</button>' : r.status === "incomplete" ? `<p>${r.reason === "USER_CANCELLED" ? "You cancelled this run." : "Simulated final payload failed validation."} No report accepted.</p><button id="retry" class="primary" data-action="retry" data-od-id="retry-run" ${activeRun() ? "disabled" : ""}>Retry frozen inputs ↗</button><p class="helper">New linked run. Uses the next-run outcome, not your edited brief.</p>` : '<small>Simulated completion accepted. Your sample report is below.</small>'}</section>
+        <details id="snapshot-${e.id}" data-od-id="frozen-snapshot"><summary data-od-id="snapshot-summary">Frozen inputs & run chain</summary><pre>${esc(JSON.stringify({ inputs: e.inputs, runs: e.runs }, null, 2))}</pre></details>`;
+    }
+    function report(e) {
+      if (!e?.report) return `<div class="empty" data-od-id="empty-evaluation"><div class="glyph" aria-hidden="true">↗</div><h2 data-od-id="empty-heading">${e ? "Clarity waits for a complete run." : "Your next perspective starts here."}</h2><p>${e ? "Partial activity is not an evaluation result. Only a successful run unlocks the fictional report and documents." : "Add the opportunity in Brief, choose your fictional sources, then start a simulated evaluation."}</p><small>No hiring decision. No real analysis.</small></div>`;
+      return `<section data-od-id="accepted-report"><div class="score-block"><div class="score" data-od-id="fictional-score">78<small>/100</small></div><div><div class="eyebrow">Fixed fictional score</div><h2 data-od-id="report-heading">Strong match</h2><small>Illustrative specimen · ${e.id}</small></div></div><p class="helper"><strong>Not analysis of your text.</strong> This fictional specimen always scores 78; it is not recalculated. Unselected sources remain unknown below. Decision support, never a hiring decision.</p><h3 data-od-id="criteria-heading">Criteria & traceable evidence</h3>${criteriaFor(e).map((c, i) => `<article class="criterion" data-od-id="criterion-${i}"><span class="badge">${c.status}</span><h3 data-od-id="criterion-heading-${i}">${c.title}</h3><p>${c.why}</p>${c.quote ? `<blockquote>“${esc(c.quote)}”</blockquote><small>LOCAL MOCK · ${c.id}</small>` : '<small>No selected supporting excerpt available.</small>'}</article>`).join("")}</section>
+        <section class="document" data-od-id="application-documents"><div class="eyebrow">From reflection to application</div><h2 data-od-id="documents-heading">Make it yours. Then verify.</h2><p class="helper">Fictional Alex Example only. Replace every sample claim before use. Generation and edits stay with ${e.id}.</p><div class="actions">${["cv", "cover_letter"].map(kind => `<button id="generate-${kind}" data-generate="${kind}" data-od-id="generate-${kind}">${e.documents[kind] !== undefined ? "Open" : "Generate"} sample ${kind === "cv" ? "CV" : "cover letter"}</button>`).join("")}</div>${Object.entries(e.documents).map(([kind, text]) => `<label for="doc-${kind}">${kind === "cv" ? "CV" : "Cover letter"} · editable Markdown</label><textarea id="doc-${kind}" data-document="${kind}" data-od-id="document-${kind}">${esc(text)}</textarea><button id="copy-${kind}" data-copy="${kind}" data-od-id="copy-${kind}">Copy ${kind === "cv" ? "CV" : "cover letter"} Markdown</button>`).join("")}<p class="helper">Copy requires your click. If unavailable, select the text and use Ctrl/Cmd+C. Nothing is saved to disk.</p></section>`;
+    }
+    function render(focusId) {
+      const focused = document.activeElement;
+      const hadWorkspaceFocus = app.contains(focused);
+      const previousId = focused?.id;
+      const selection = focused?.tagName === "TEXTAREA" ? [focused.selectionStart, focused.selectionEnd] : null;
+      const open = [...app.querySelectorAll("details[open]")].map(el => el.id);
+      const e = selectedEvaluation();
+      app.innerHTML = `<section class="workspace glass" data-od-id="workspace-editor"><nav class="tabs" aria-label="Workspace views" data-od-id="workspace-tabs"><button id="tab-brief" data-view="brief" data-od-id="brief-tab" aria-pressed="${view === "brief"}" aria-controls="brief-panel">01 &nbsp; Brief</button><button id="tab-evaluation" data-view="evaluation" data-od-id="evaluation-tab" aria-pressed="${view === "evaluation"}" aria-controls="evaluation-panel">02 &nbsp; Evaluation</button></nav><section id="brief-panel" class="editor" aria-label="Brief" data-od-id="brief-panel" ${view === "brief" ? "" : "hidden"}>${brief()}</section><section id="evaluation-panel" class="editor" aria-label="Evaluation" data-od-id="evaluation-panel" ${view === "evaluation" ? "" : "hidden"}>${runPanel(e)}${report(e)}</section></section><aside class="rail" aria-label="Evidence and history" data-od-id="context-rail">${context()}${historyPanel()}<p class="rail-note" data-od-id="privacy-note">A space to think, not a place to store.<br>Your brief, runs and documents live only in this tab. Reloading clears them.</p></aside>`;
+      open.forEach(id => { const el = document.getElementById(id); if (el) el.open = true; });
+      let target = document.getElementById(focusId || previousId);
+      if (target?.closest("[hidden]")) target = null;
+      if (!target && hadWorkspaceFocus) target = document.getElementById(view === "evaluation" && e ? "run-heading" : `tab-${view}`);
+      target?.focus({ preventScroll: true });
+      if (!focusId && selection && target?.tagName === "TEXTAREA") target.setSelectionRange(...selection);
+    }
+    function stream(e, r) {
+      const messages = ["run.progress · reading selected mock snapshots (no disk access)", "run.progress · comparing fictional criteria and evidence", "run.progress · checking simulated final payload"];
+      let i = 0;
+      const timer = setInterval(() => {
+        if (r.status !== "running") { clearInterval(timer); return; }
+        if (i < messages.length) {
+          r.events.push(messages[i++]);
+          if (state.selected === e.id) {
+            const list = document.getElementById("events");
+            if (list) list.innerHTML = r.events.map(x => `<li>${esc(x)}</li>`).join("");
+          }
+        } else { finishRun(e, r, r.outcome); clearInterval(timer); render(); }
+        announce(`${r.id}: ${r.events.at(-1)}`);
+      }, 1200);
+    }
+    app.addEventListener("input", event => {
+      const el = event.target;
+      if (el.dataset.draft) state.draft[el.dataset.draft] = el.value;
+      if (el.dataset.file) state.draft.files = el.checked ? [...new Set([...state.draft.files, el.dataset.file])] : state.draft.files.filter(id => id !== el.dataset.file);
+      if (el.dataset.document) editDocument(selectedEvaluation(), el.dataset.document, el.value);
+    });
+    app.addEventListener("click", async event => {
+      const button = event.target.closest("button");
+      if (!button || button.disabled) return;
+      try {
+        if (button.dataset.view) { view = button.dataset.view; render(`tab-${view}`); return; }
+        if (button.dataset.select) { state.selected = button.dataset.select; view = "evaluation"; render("run-heading"); announce(`Selected ${state.selected}. Showing its frozen inputs and documents.`); return; }
+        const e = selectedEvaluation();
+        if (button.dataset.generate) { generateDocument(e, button.dataset.generate); render(`doc-${button.dataset.generate}`); announce(`Sample document ready for ${e.id}; existing edits preserved.`); return; }
+        if (button.dataset.copy) {
+          const kind = button.dataset.copy;
+          try { await navigator.clipboard.writeText(e.documents[kind]); announce(`Copied ${kind} from ${e.id}.`); }
+          catch {
+            if (state.selected === e.id && view === "evaluation") { const area = document.getElementById(`doc-${kind}`); area?.focus(); area?.select(); }
+            announce("Clipboard unavailable. Select the desired Markdown and press Ctrl+C (Windows) or Cmd+C (Mac).");
+          }
+          return;
+        }
+        if (button.dataset.action === "start") { const created = createEvaluation(); view = "evaluation"; render("run-heading"); announce(`${created.id} started. About 5 seconds; entirely simulated.`); stream(created, created.runs.at(-1)); }
+        if (button.dataset.action === "cancel") { finishRun(e, e.runs.at(-1), "cancel"); render("run-heading"); announce("Run cancelled and incomplete. No report or documents accepted."); }
+        if (button.dataset.action === "retry") { const r = startRun(e); render("run-heading"); announce(`${r.id} retries ${r.priorRunId} using frozen inputs.`); stream(e, r); }
+      } catch (error) { announce(error.message); }
+    });
+    render();
+  </script>
+</body>
+</html>

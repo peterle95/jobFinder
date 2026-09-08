@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "kind": "html",
+  "title": "prototype-glass.html",
+  "entry": "prototype-glass.html",
+  "renderer": "html",
+  "status": "complete",
+  "exports": [
+    "html",
+    "pdf",
+    "zip"
+  ],
+  "createdAt": "2026-09-08T17:47:35.006Z",
+  "updatedAt": "2026-09-08T17:47:35.006Z",
+  "metadata": {
+    "inferred": true,
+    "reconciled": true
+  }
+}
