@@ -18,6 +18,8 @@ mod local_directory;
 pub struct Config {
     pub repository: String,
     pub working_directory: String,
+    #[serde(default)]
+    pub career_material_paths: Vec<String>,
     pub db_host: String,
     pub db_port: u16,
     pub db_name: String,
@@ -91,20 +93,122 @@ fn directory(value: &str) -> Result<PathBuf, Diagnostic> {
     }
 }
 
-fn validate(config: &Config, storage: &Path, webview_storage: &Path) -> Result<(), Diagnostic> {
+pub(crate) fn source_file(value: &str) -> Result<PathBuf, Diagnostic> {
+    let path = Path::new(value);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(config_error("invalid", "Choose absolute, existing source files without parent traversal. No source content was read."));
+    }
+    #[cfg(windows)]
+    return local_directory::resolve_file(path);
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::symlink_metadata(path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => config_error("missing", "A selected source file is missing. Restore it or update the saved source boundary."),
+            _ => config_error("unavailable", "A selected source file cannot be accessed. Check file permissions and drive availability."),
+        })?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return Err(config_error(
+                "invalid",
+                "A selected source path is not a regular file.",
+            ));
+        }
+        let canonical = path.canonicalize().map_err(|_| config_error("unavailable", "Cannot resolve a selected source file. Check file access and reconnect any local drive."))?;
+        if !fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(config_error(
+                "invalid",
+                "A selected source path is not a regular file.",
+            ));
+        }
+        Ok(canonical)
+    }
+}
+
+fn normalize(
+    config: &Config,
+    storage: &Path,
+    webview_storage: &Path,
+    saving: bool,
+) -> Result<Config, Diagnostic> {
     let repository = directory(&config.repository)?;
     let working = directory(&config.working_directory)?;
+    if !saving
+        && (!same_path(Path::new(&config.repository), &repository)
+            || !same_path(Path::new(&config.working_directory), &working))
+    {
+        return Err(config_error("invalid", "A saved directory now resolves to a different target. Review and save the source boundary again."));
+    }
+    if path_within(&repository, &working) || path_within(&working, &repository) {
+        return Err(config_error(
+            "invalid",
+            "The read-only repository and writable OpenCode working directory must not overlap.",
+        ));
+    }
+    if config.career_material_paths.len() > 64 {
+        return Err(config_error(
+            "invalid",
+            "Select at most 64 career-material files.",
+        ));
+    }
+    let mut sources: Vec<PathBuf> = Vec::with_capacity(config.career_material_paths.len());
+    for value in &config.career_material_paths {
+        let source = source_file(value)?;
+        if !saving && !same_path(Path::new(value), &source) {
+            return Err(config_error("invalid", "A selected source now resolves to a different target. Review and save the source boundary again."));
+        }
+        if path_within(&source, &working) {
+            return Err(config_error(
+                "invalid",
+                "Selected source files must stay outside the writable OpenCode working directory.",
+            ));
+        }
+        if !sources.iter().any(|saved| same_path(saved, &source)) {
+            sources.push(source);
+        }
+    }
     for storage in [storage, webview_storage] {
         let destination = resolved_destination(storage).map_err(|_| config_error("unavailable", "Cannot resolve an app persistence folder. Check configuration and WebView2 folder permissions and restart jobFinder."))?;
         if [&repository, &working]
             .iter()
-            .any(|source| destination.starts_with(source) || source.starts_with(&destination))
+            .any(|source| path_within(&destination, source) || path_within(source, &destination))
+            || sources
+                .iter()
+                .any(|source| path_within(source, &destination))
         {
             return Err(config_error("invalid", "Configured directories must not overlap the app configuration or WebView2 data folders. Choose separate source and working directories; settings were not saved."));
         }
     }
     validate_database(config)?;
-    Ok(())
+    let mut normalized = config.clone();
+    normalized.repository = display_path(&repository);
+    normalized.working_directory = display_path(&working);
+    normalized.career_material_paths = sources
+        .into_iter()
+        .map(|path| display_path(&path))
+        .collect();
+    Ok(normalized)
+}
+
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    comparable_path(left) == comparable_path(right)
+}
+
+pub(crate) fn path_within(path: &Path, root: &Path) -> bool {
+    path.ancestors().any(|ancestor| same_path(ancestor, root))
+}
+
+fn comparable_path(path: &Path) -> &str {
+    path.to_str()
+        .unwrap_or("")
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path.to_str().unwrap_or(""))
+}
+
+pub(crate) fn display_path(path: &Path) -> String {
+    comparable_path(path).to_owned()
 }
 
 fn validate_database(config: &Config) -> Result<(), Diagnostic> {
@@ -179,8 +283,7 @@ impl Store {
                 )
             })?;
         let config = serde_json::from_slice(&bytes).map_err(|_| config_error("invalid", "Saved configuration is malformed or unsupported. Correct config.json in the app configuration folder, or replace it by saving valid setup settings."))?;
-        validate(&config, &self.directory, &self.webview_directory)?;
-        Ok(config)
+        normalize(&config, &self.directory, &self.webview_directory, false)
     }
 
     pub fn save(&self, config: &Config) -> Diagnostic {
@@ -190,11 +293,12 @@ impl Store {
                 "Configuration is busy after an internal failure. Restart jobFinder.",
             );
         };
-        if let Err(error) = validate(config, &self.directory, &self.webview_directory) {
-            return error;
-        }
+        let config = match normalize(config, &self.directory, &self.webview_directory, true) {
+            Ok(config) => config,
+            Err(error) => return error,
+        };
         let result = (|| -> std::io::Result<()> {
-            let bytes = serde_json::to_vec_pretty(config)?;
+            let bytes = serde_json::to_vec_pretty(&config)?;
             if bytes.len() > 16_384 {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
@@ -267,7 +371,7 @@ async fn check_postgres(options: &PgConnectOptions) -> Diagnostic {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub async fn opencode() -> Diagnostic {
     let name = if cfg!(windows) {

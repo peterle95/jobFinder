@@ -51,7 +51,7 @@ try {
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'Obsidian repository', 'OpenCode working directory')) {
+    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'Obsidian repository', 'OpenCode working directory', 'Career-material files')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
     foreach ($expected in @('No saved configuration', 'OpenCode executable was not found', 'Save valid local settings', 'Domain schema and migrations are not delivered')) {

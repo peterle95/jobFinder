@@ -8,12 +8,27 @@ pub(crate) fn fixture(root: &Path) -> Config {
     Config {
         repository: repository.to_string_lossy().into_owned(),
         working_directory: working.to_string_lossy().into_owned(),
+        career_material_paths: Vec::new(),
         db_host: "127.0.0.1".into(),
         db_port: 5432,
         db_name: "disposable".into(),
         db_user: "test_user".into(),
         password_env: String::new(),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    let status = std::process::Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:JOBFINDER_TEST_LINK -Target $env:JOBFINDER_TEST_TARGET | Out-Null"])
+        .env("JOBFINDER_TEST_LINK", link)
+        .env("JOBFINDER_TEST_TARGET", target)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "Creating disposable local junction failed"
+    );
 }
 
 #[test]
@@ -48,6 +63,61 @@ fn config_roundtrip_replacement_and_rejected_write_preserve_sources() {
     );
     assert_eq!(unsafe_store.save(&fixture(temp.path())).status, "invalid");
     assert!(!unsafe_store.directory.exists());
+}
+
+#[test]
+fn legacy_config_loads_with_an_empty_source_allowlist() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let config = fixture(temp.path());
+    fs::create_dir_all(&store.directory).unwrap();
+    let mut legacy = serde_json::to_value(&config).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("careerMaterialPaths");
+    fs::write(
+        store.directory.join("config.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.load().config.unwrap().career_material_paths,
+        Vec::<String>::new()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn saved_source_target_changes_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let selected = temp.path().join("selected");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&selected).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(selected.join("cv.md"), b"allowed").unwrap();
+    fs::write(outside.join("cv.md"), b"SECRET replacement").unwrap();
+    let mut config = fixture(temp.path());
+    config.career_material_paths = vec![selected.join("cv.md").to_string_lossy().into_owned()];
+    assert_eq!(store.save(&config).status, "ready");
+    fs::remove_file(selected.join("cv.md")).unwrap();
+    fs::remove_dir(&selected).unwrap();
+    junction(&selected, &outside);
+    let loaded = store.load();
+    assert!(loaded.config.is_none());
+    assert_eq!(loaded.diagnostic.status, "invalid");
+    assert!(!serde_json::to_string(&loaded).unwrap().contains("SECRET"));
+}
+
+#[cfg(windows)]
+#[test]
+fn canonical_path_comparison_does_not_broaden_case_sensitive_boundaries() {
+    assert!(!same_path(Path::new(r"C:\Career"), Path::new(r"C:\career")));
+    assert!(same_path(
+        Path::new(r"\\?\C:\Career"),
+        Path::new(r"C:\Career")
+    ));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod setup;
+mod sources;
 
 use setup::{Config, Diagnostic, Loaded, Store};
 use tauri::Manager;
@@ -28,6 +29,24 @@ async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnosti
     ])
 }
 
+#[tauri::command]
+fn snapshot_sources(
+    paths: Vec<String>,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<sources::SourceSnapshot>, sources::SourceError> {
+    let config = store.load().config.ok_or(sources::SourceError {
+        code: "configuration",
+        message: "Save a valid source boundary before creating snapshots.",
+    })?;
+    sources::snapshot(
+        &config,
+        &paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -47,7 +66,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
-            run_diagnostics
+            run_diagnostics,
+            snapshot_sources
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -73,14 +93,15 @@ mod tests {
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
-                run_diagnostics
+                run_diagnostics,
+                snapshot_sources
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let call = |cmd: &str, body: Value| -> Value {
+        let call = |cmd: &str, body: Value| -> Result<Value, Value> {
             tauri::test::get_ipc_response(
                 &webview,
                 tauri::webview::InvokeRequest {
@@ -93,16 +114,14 @@ mod tests {
                     invoke_key: tauri::test::INVOKE_KEY.into(),
                 },
             )
-            .unwrap()
-            .deserialize()
-            .unwrap()
+            .map(|response| response.deserialize().unwrap())
         };
         assert_eq!(
-            call("load_config", json!({}))["diagnostic"]["status"],
+            call("load_config", json!({})).unwrap()["diagnostic"]["status"],
             "missing"
         );
         // With no saved configuration this cannot connect to any database.
-        let checks = call("run_diagnostics", json!({}));
+        let checks = call("run_diagnostics", json!({})).unwrap();
         assert_eq!(checks[0]["status"], "missing");
         assert_eq!(checks[1]["id"], "opencode");
         assert!(checks[1]["message"].as_str().unwrap().contains("#11"));
@@ -110,13 +129,62 @@ mod tests {
         assert_eq!(checks[3]["status"], "pending");
         let config = json!({
             "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
-            "dbPort": 5432, "dbName": "disposable", "dbUser": "test_user", "passwordEnv": ""
+            "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
+            "dbUser": "test_user", "passwordEnv": ""
         });
+        std::fs::write(sources.join("cv.md"), b"frozen cv").unwrap();
+        let mut permissions = std::fs::metadata(sources.join("cv.md"))
+            .unwrap()
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(sources.join("cv.md"), permissions).unwrap();
         assert_eq!(
-            call("save_config", json!({ "config": config }))["status"],
+            call("save_config", json!({ "config": config })).unwrap()["status"],
             "ready"
         );
-        assert_eq!(call("load_config", json!({}))["config"], config);
+        assert_eq!(call("load_config", json!({})).unwrap()["config"], config);
+        let snapshots = call(
+            "snapshot_sources",
+            json!({ "paths": [sources.join("cv.md")] }),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshots[0]["content"],
+            json!([102, 114, 111, 122, 101, 110, 32, 99, 118])
+        );
+        assert_eq!(std::fs::read(sources.join("cv.md")).unwrap(), b"frozen cv");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), b"SECRET").unwrap();
+        assert_eq!(
+            call(
+                "snapshot_sources",
+                json!({ "paths": [outside.join("secret.md")] }),
+            )
+            .unwrap_err()["code"],
+            "denied"
+        );
+        assert_eq!(
+            call(
+                "snapshot_sources",
+                json!({ "paths": [sources.join("..\\outside\\secret.md")] }),
+            )
+            .unwrap_err()["code"],
+            "invalid"
+        );
+        #[cfg(windows)]
+        {
+            let link = sources.join("escape");
+            setup::tests::junction(&link, &outside);
+            assert_eq!(
+                call(
+                    "snapshot_sources",
+                    json!({ "paths": [link.join("secret.md")] }),
+                )
+                .unwrap_err()["code"],
+                "denied"
+            );
+        }
         assert_eq!(
             serde_json::to_value(
                 Store::new(temp.path().join("app"), temp.path().join("webview")).load()
@@ -126,9 +194,9 @@ mod tests {
         );
         let mut invalid = config.clone();
         invalid["dbHost"] = "postgres://user:SECRET@remote/db".into();
-        let rejected = call("save_config", json!({ "config": invalid }));
+        let rejected = call("save_config", json!({ "config": invalid })).unwrap();
         assert_eq!(rejected["status"], "invalid");
         assert!(!rejected.to_string().contains("SECRET"));
-        assert_eq!(call("load_config", json!({}))["config"], config);
+        assert_eq!(call("load_config", json!({})).unwrap()["config"], config);
     }
 }

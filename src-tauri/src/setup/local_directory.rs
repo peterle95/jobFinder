@@ -33,6 +33,14 @@ fn check_drive(path: &Path, drive_type: &impl Fn(u8) -> u32) -> Result<(), Diagn
 }
 
 pub(super) fn resolve(path: &Path) -> Result<PathBuf, Diagnostic> {
+    resolve_kind(path, true)
+}
+
+pub(super) fn resolve_file(path: &Path) -> Result<PathBuf, Diagnostic> {
+    resolve_kind(path, false)
+}
+
+fn resolve_kind(path: &Path, directory: bool) -> Result<PathBuf, Diagnostic> {
     resolve_with(
         path,
         &|drive| {
@@ -41,6 +49,7 @@ pub(super) fn resolve(path: &Path) -> Result<PathBuf, Diagnostic> {
             unsafe { GetDriveTypeW(root.as_ptr()) }
         },
         0,
+        directory,
     )
 }
 
@@ -48,6 +57,7 @@ fn resolve_with(
     path: &Path,
     drive_type: &impl Fn(u8) -> u32,
     links: usize,
+    directory: bool,
 ) -> Result<PathBuf, Diagnostic> {
     check_drive(path, drive_type)?;
     if !path.is_absolute() || links > 32 {
@@ -57,7 +67,8 @@ fn resolve_with(
         ));
     }
     let mut resolved = PathBuf::new();
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         match component {
             Component::Prefix(_) | Component::RootDir => {
                 resolved.push(component);
@@ -78,6 +89,7 @@ fn resolve_with(
             std::io::ErrorKind::NotFound => config_error("missing", "A configured directory is missing. Restore it or choose an existing directory and save again."),
             _ => config_error("unavailable", "A configured directory cannot be accessed. Check folder permissions and drive availability."),
         })?;
+        let expect_directory = directory || components.peek().is_some();
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             let target = fs::read_link(&resolved).map_err(|_| config_error("invalid", "A directory has an unsupported reparse point. Use ordinary local directories or local directory links."))?;
             let target = if target.is_absolute() {
@@ -85,11 +97,11 @@ fn resolve_with(
             } else {
                 resolved.parent().unwrap().join(target)
             };
-            resolved = resolve_with(&target, drive_type, links + 1)?;
-        } else if !metadata.is_dir() {
+            resolved = resolve_with(&target, drive_type, links + 1, expect_directory)?;
+        } else if metadata.is_dir() != expect_directory {
             return Err(config_error(
                 "invalid",
-                "A configured path is a file, not a directory. Choose existing directories.",
+                "A configured path has the wrong type. Choose existing directories and regular source files.",
             ));
         }
     }
@@ -107,7 +119,7 @@ mod tests {
     fn rejects_remote_unknown_drives_and_unc_without_metadata() {
         for kind in [DRIVE_REMOTE, 99] {
             assert_eq!(
-                resolve_with(Path::new(r"Z:\not-accessed"), &|_| kind, 0)
+                resolve_with(Path::new(r"Z:\not-accessed"), &|_| kind, 0, true)
                     .unwrap_err()
                     .status,
                 "invalid"
@@ -115,7 +127,7 @@ mod tests {
         }
         for kind in [DRIVE_NO_ROOT_DIR, DRIVE_UNKNOWN] {
             assert_eq!(
-                resolve_with(Path::new(r"Z:\not-accessed"), &|_| kind, 0)
+                resolve_with(Path::new(r"Z:\not-accessed"), &|_| kind, 0, true)
                     .unwrap_err()
                     .status,
                 "unavailable"
@@ -130,7 +142,8 @@ mod tests {
                 resolve_with(
                     Path::new(path),
                     &|_| panic!("UNC must not query drive type"),
-                    0
+                    0,
+                    true
                 )
                 .unwrap_err()
                 .status,
@@ -148,17 +161,7 @@ mod tests {
         let target = temp.path().join("webview");
         let link = temp.path().join("alias");
         fs::create_dir(&target).unwrap();
-        // Junctions need no developer mode/admin privilege. Paths are environment values,
-        // never interpolated into shell syntax; the fixture touches only this temp folder.
-        let status = std::process::Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:JOBFINDER_TEST_LINK -Target $env:JOBFINDER_TEST_TARGET | Out-Null"])
-            .env("JOBFINDER_TEST_LINK", &link)
-            .env("JOBFINDER_TEST_TARGET", &target)
-            .status().unwrap();
-        assert!(
-            status.success(),
-            "Creating disposable local junction failed"
-        );
+        super::super::tests::junction(&link, &target);
         assert_eq!(resolve(&link).unwrap(), target.canonicalize().unwrap());
         let calls = std::cell::Cell::new(0);
         let error = resolve_with(
@@ -172,6 +175,7 @@ mod tests {
                 }
             },
             0,
+            true,
         )
         .unwrap_err();
         assert_eq!(error.status, "invalid");
