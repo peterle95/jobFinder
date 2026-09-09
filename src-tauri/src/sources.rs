@@ -29,10 +29,10 @@ fn error(code: &'static str, message: &'static str) -> SourceError {
     SourceError { code, message }
 }
 
-pub fn snapshot(config: &Config, paths: &[PathBuf]) -> Result<Vec<SourceSnapshot>, SourceError> {
+pub(crate) fn authorize(config: &Config, paths: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
     let repository = Path::new(&config.repository);
     let selected: Vec<_> = config.career_material_paths.iter().map(Path::new).collect();
-    let mut snapshots = Vec::with_capacity(paths.len());
+    let mut authorized = Vec::with_capacity(paths.len());
     for requested in paths {
         let canonical = source_file(&requested.to_string_lossy()).map_err(|diagnostic| {
             error(diagnostic.status, "The requested source is missing, invalid, or unavailable. No snapshot was created.")
@@ -42,6 +42,15 @@ pub fn snapshot(config: &Config, paths: &[PathBuf]) -> Result<Vec<SourceSnapshot
         {
             return Err(error("denied", "The requested file is outside the saved source boundary. No source content was read."));
         }
+        authorized.push(canonical);
+    }
+    Ok(authorized)
+}
+
+pub fn snapshot(config: &Config, paths: &[PathBuf]) -> Result<Vec<SourceSnapshot>, SourceError> {
+    let authorized = authorize(config, paths)?;
+    let mut snapshots = Vec::with_capacity(authorized.len());
+    for canonical in authorized {
         let file = File::open(&canonical).map_err(|_| {
             error(
                 "unavailable",

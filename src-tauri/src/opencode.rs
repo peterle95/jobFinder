@@ -1,0 +1,1174 @@
+use crate::{setup::Config, setup::Diagnostic};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::mpsc,
+};
+
+pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
+pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
+const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+const MAX_DIAGNOSTICS: usize = 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+struct Invocation {
+    executable: PathBuf,
+    current_directory: PathBuf,
+    arguments: Vec<OsString>,
+}
+
+fn run_invocation(executable: &Path, working_directory: &Path) -> Invocation {
+    Invocation {
+        executable: executable.to_owned(),
+        current_directory: working_directory.to_owned(),
+        arguments: ["run", "--format", "json"]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    }
+}
+
+fn version_invocation(executable: &Path) -> Invocation {
+    Invocation {
+        executable: executable.to_owned(),
+        current_directory: executable.parent().unwrap_or(Path::new(".")).to_owned(),
+        arguments: vec!["--version".into()],
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRequest {
+    pub prompt: String,
+    pub source_paths: Vec<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDiagnostic {
+    pub stream: &'static str,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub contract_version: &'static str,
+    #[serde(flatten)]
+    pub detail: RunEventDetail,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RunEventDetail {
+    Started,
+    Activity {
+        timestamp: u64,
+        activity: &'static str,
+    },
+    Diagnostic {
+        stream: &'static str,
+        byte_length: usize,
+    },
+    Finished {
+        lifecycle: &'static str,
+        outcome: &'static str,
+        exit_code: Option<i32>,
+        resolved_model: Option<String>,
+        effort: Option<String>,
+        report: Option<Value>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOutput {
+    pub contract_version: &'static str,
+    pub lifecycle: &'static str,
+    pub outcome: &'static str,
+    pub exit_code: Option<i32>,
+    pub resolved_model: Option<String>,
+    pub effort: Option<String>,
+    pub report: Option<Value>,
+    #[serde(skip_serializing)]
+    pub diagnostics: Vec<RunDiagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdapterError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+fn adapter_error(code: &'static str, message: &'static str) -> AdapterError {
+    AdapterError { code, message }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FinalPayload {
+    contract_version: String,
+    resolved_model: String,
+    effort: String,
+    report: Report,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Report {
+    score: u8,
+    recommendation: String,
+    criteria: Vec<Criterion>,
+    strengths: Vec<String>,
+    gaps: Vec<String>,
+    uncertainty: Vec<String>,
+    conflicts: Vec<String>,
+    actions: Vec<String>,
+    sources: Vec<ReportSource>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Criterion {
+    title: String,
+    weight: u8,
+    status: CriterionStatus,
+    rationale: String,
+    evidence: Vec<Evidence>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CriterionStatus {
+    Meets,
+    PartiallyMeets,
+    Misses,
+    Unknown,
+    Conflicts,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Evidence {
+    kind: EvidenceKind,
+    source: String,
+    excerpt: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EvidenceKind {
+    Local,
+    External,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReportSource {
+    title: String,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    timestamp: u64,
+    #[serde(rename = "sessionID")]
+    session_id: String,
+    #[serde(default)]
+    part: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Default)]
+struct ContractState {
+    source_paths: Vec<String>,
+    session_id: Option<String>,
+    stdout_buffer: Vec<u8>,
+    final_payload: Option<FinalPayload>,
+    failure: Option<&'static str>,
+    step_active: bool,
+    saw_step_start: bool,
+    saw_step_finish: bool,
+}
+
+impl ContractState {
+    fn push_stdout<F>(&mut self, chunk: &[u8], publish: &mut F)
+    where
+        F: FnMut(RunEvent),
+    {
+        if self.stdout_buffer.len().saturating_add(chunk.len()) > MAX_LINE_BYTES {
+            self.failure.get_or_insert("malformed_output");
+            self.stdout_buffer.clear();
+            return;
+        }
+        self.stdout_buffer.extend_from_slice(chunk);
+        while let Some(newline) = self.stdout_buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.stdout_buffer.drain(..=newline).collect();
+            while line
+                .last()
+                .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
+            {
+                line.pop();
+            }
+            self.consume_line(&line, publish);
+        }
+    }
+
+    fn finish_stdout<F>(&mut self, publish: &mut F)
+    where
+        F: FnMut(RunEvent),
+    {
+        if !self.stdout_buffer.is_empty() {
+            let line = std::mem::take(&mut self.stdout_buffer);
+            self.consume_line(&line, publish);
+        }
+    }
+
+    fn consume_line<F>(&mut self, line: &[u8], publish: &mut F)
+    where
+        F: FnMut(RunEvent),
+    {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Ok(raw) = serde_json::from_slice::<RawEvent>(line) else {
+            self.failure.get_or_insert("malformed_output");
+            return;
+        };
+        if raw.session_id.trim().is_empty()
+            || self
+                .session_id
+                .as_ref()
+                .is_some_and(|session_id| session_id != &raw.session_id)
+        {
+            self.failure.get_or_insert("malformed_output");
+            return;
+        }
+        self.session_id.get_or_insert(raw.session_id.clone());
+
+        let activity = match raw.kind.as_str() {
+            "step_start" if valid_part(&raw, "step-start") && !self.step_active => {
+                self.step_active = true;
+                self.saw_step_start = true;
+                Some("stepStarted")
+            }
+            "step_finish" if valid_part(&raw, "step-finish") && self.step_active => {
+                self.step_active = false;
+                self.saw_step_finish = true;
+                Some("stepFinished")
+            }
+            "tool_use" if valid_tool(&raw) && self.step_active => Some("toolUsed"),
+            "reasoning" if valid_text_part(&raw, "reasoning") && self.step_active => {
+                Some("reasoning")
+            }
+            "text" if valid_text_part(&raw, "text") && self.step_active => {
+                self.consume_text(raw.part.as_ref().unwrap()["text"].as_str().unwrap());
+                Some("text")
+            }
+            "error" if raw.part.is_none() && raw.error.as_ref().is_some_and(Value::is_object) => {
+                self.failure.get_or_insert("provider_error");
+                Some("error")
+            }
+            "step_start" | "step_finish" | "tool_use" | "reasoning" | "text" | "error" => {
+                self.failure.get_or_insert("malformed_output");
+                None
+            }
+            _ => {
+                self.failure.get_or_insert("incompatible_output");
+                None
+            }
+        };
+        if let Some(activity) = activity {
+            publish(event(RunEventDetail::Activity {
+                timestamp: raw.timestamp,
+                activity,
+            }));
+        }
+    }
+
+    fn consume_text(&mut self, text: &str) {
+        let value = match serde_json::from_str::<Value>(text) {
+            Ok(value) => value,
+            Err(_) if text.contains("\"contractVersion\"") => {
+                self.failure.get_or_insert("malformed_output");
+                return;
+            }
+            Err(_) => return,
+        };
+        if !value
+            .as_object()
+            .is_some_and(|object| object.contains_key("contractVersion"))
+        {
+            return;
+        }
+        let Ok(payload) = serde_json::from_value::<FinalPayload>(value) else {
+            self.failure.get_or_insert("malformed_output");
+            return;
+        };
+        if payload.contract_version != CONTRACT_VERSION {
+            self.failure.get_or_insert("incompatible_output");
+        } else if payload.resolved_model.trim().is_empty()
+            || payload.resolved_model.len() > 256
+            || payload.effort.trim().is_empty()
+            || payload.effort.len() > 128
+            || !valid_report(&payload.report, &self.source_paths)
+            || self.final_payload.is_some()
+        {
+            self.failure.get_or_insert("malformed_output");
+        } else {
+            self.final_payload = Some(payload);
+        }
+    }
+}
+
+fn valid_report(report: &Report, source_paths: &[String]) -> bool {
+    let valid_text = |text: &str, limit: usize| !text.trim().is_empty() && text.len() <= limit;
+    let valid_list =
+        |items: &[String]| items.len() <= 64 && items.iter().all(|item| valid_text(item, 4096));
+    report.score <= 100
+        && valid_text(&report.recommendation, 256)
+        && !report.criteria.is_empty()
+        && report.criteria.len() <= 64
+        && report
+            .criteria
+            .iter()
+            .map(|criterion| usize::from(criterion.weight))
+            .sum::<usize>()
+            == 100
+        && report.criteria.iter().all(|criterion| {
+            valid_text(&criterion.title, 256)
+                && criterion.weight > 0
+                && valid_text(&criterion.rationale, 4096)
+                && criterion.evidence.len() <= 64
+                && (matches!(&criterion.status, CriterionStatus::Unknown)
+                    || !criterion.evidence.is_empty())
+                && criterion.evidence.iter().all(|evidence| {
+                    valid_text(&evidence.source, 32_768)
+                        && evidence
+                            .excerpt
+                            .as_deref()
+                            .is_none_or(|excerpt| valid_text(excerpt, 16_384))
+                        && evidence
+                            .url
+                            .as_deref()
+                            .is_none_or(|url| valid_url(url) && url.len() <= 4096)
+                        && match evidence.kind {
+                            EvidenceKind::Local => {
+                                evidence.excerpt.is_some()
+                                    && evidence.url.is_none()
+                                    && source_paths.contains(&evidence.source)
+                            }
+                            EvidenceKind::External => evidence.url.is_some(),
+                        }
+                })
+        })
+        && valid_list(&report.strengths)
+        && valid_list(&report.gaps)
+        && valid_list(&report.uncertainty)
+        && valid_list(&report.conflicts)
+        && valid_list(&report.actions)
+        && report.sources.len() <= 64
+        && report.sources.iter().all(|source| {
+            valid_text(&source.title, 512) && valid_url(&source.url) && source.url.len() <= 4096
+        })
+}
+
+fn valid_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+fn valid_part(event: &RawEvent, expected: &str) -> bool {
+    let Some(part) = event.part.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    event.error.is_none()
+        && part.get("type").and_then(Value::as_str) == Some(expected)
+        && part
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && part.get("sessionID").and_then(Value::as_str) == Some(event.session_id.as_str())
+        && part
+            .get("messageID")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+}
+
+fn valid_text_part(event: &RawEvent, expected: &str) -> bool {
+    valid_part(event, expected)
+        && event.part.as_ref().unwrap()["text"].is_string()
+        && event.part.as_ref().unwrap()["time"]["end"].is_number()
+}
+
+fn valid_tool(event: &RawEvent) -> bool {
+    valid_part(event, "tool")
+        && event.part.as_ref().unwrap()["tool"].is_string()
+        && matches!(
+            event.part.as_ref().unwrap()["state"]["status"].as_str(),
+            Some("completed" | "error")
+        )
+}
+
+fn event(detail: RunEventDetail) -> RunEvent {
+    RunEvent {
+        contract_version: CONTRACT_VERSION,
+        detail,
+    }
+}
+
+enum ProcessResult {
+    SpawnFailed,
+    Finished {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        io_failed: bool,
+        diagnostics_overflowed: bool,
+        diagnostics: Vec<RunDiagnostic>,
+    },
+}
+
+async fn drain(
+    mut reader: impl AsyncRead + Unpin,
+    stream: &'static str,
+    sender: mpsc::Sender<RunDiagnostic>,
+) -> bool {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => return false,
+            Err(_) => return true,
+            Ok(read) => {
+                if sender
+                    .send(RunDiagnostic {
+                        stream,
+                        content: buffer[..read].to_vec(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn execute<F>(
+    invocation: Invocation,
+    input: Option<&[u8]>,
+    timeout: Option<Duration>,
+    mut on_chunk: F,
+) -> ProcessResult
+where
+    F: FnMut(&RunDiagnostic),
+{
+    let mut command = Command::new(&invocation.executable);
+    command
+        .args(&invocation.arguments)
+        .current_dir(&invocation.current_directory)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let Ok(mut child) = command.spawn() else {
+        return ProcessResult::SpawnFailed;
+    };
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdin = child.stdin.take();
+    let (sender, mut receiver) = mpsc::channel(16);
+    let stdout_task = tokio::spawn(drain(stdout, "stdout", sender.clone()));
+    let stderr_task = tokio::spawn(drain(stderr, "stderr", sender.clone()));
+    drop(sender);
+    let owned_input = input.map(<[u8]>::to_vec);
+    let input_task = tokio::spawn(async move {
+        let Some(mut stdin) = stdin else {
+            return true;
+        };
+        let result = if let Some(input) = owned_input {
+            stdin.write_all(&input).await
+        } else {
+            Ok(())
+        };
+        result.is_err() || stdin.shutdown().await.is_err()
+    });
+    let status_task = tokio::spawn(async move {
+        if let Some(timeout) = timeout {
+            match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(status) => (status.ok().and_then(|status| status.code()), false),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    (None, true)
+                }
+            }
+        } else {
+            (
+                child.wait().await.ok().and_then(|status| status.code()),
+                false,
+            )
+        }
+    });
+
+    let mut diagnostics = Vec::new();
+    let mut diagnostic_bytes = 0_usize;
+    let mut overflow = false;
+    while let Some(diagnostic) = receiver.recv().await {
+        if diagnostics.len() >= MAX_DIAGNOSTICS
+            || diagnostic_bytes.saturating_add(diagnostic.content.len()) > MAX_DIAGNOSTIC_BYTES
+        {
+            overflow = true;
+            continue;
+        }
+        on_chunk(&diagnostic);
+        diagnostic_bytes += diagnostic.content.len();
+        diagnostics.push(diagnostic);
+    }
+    let (stdout_result, stderr_result) = tokio::join!(stdout_task, stderr_task);
+    let input_failed = input_task.await.unwrap_or(true);
+    let output_failed = stdout_result.unwrap_or(true) || stderr_result.unwrap_or(true);
+    let (exit_code, timed_out) = status_task.await.unwrap_or((None, false));
+    ProcessResult::Finished {
+        exit_code,
+        timed_out,
+        io_failed: input_failed || output_failed,
+        diagnostics_overflowed: overflow,
+        diagnostics,
+    }
+}
+
+fn executable() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    std::env::var_os("PATH").and_then(|value| {
+        std::env::split_paths(&value)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join(name))
+            .find(|path| path.is_file())
+    })
+}
+
+async fn compatibility(
+    executable: &Path,
+) -> Result<Vec<RunDiagnostic>, (&'static str, Vec<RunDiagnostic>)> {
+    match execute(
+        version_invocation(executable),
+        None,
+        Some(VERSION_TIMEOUT),
+        |_| {},
+    )
+    .await
+    {
+        ProcessResult::SpawnFailed => Err(("spawn_failed", Vec::new())),
+        ProcessResult::Finished {
+            exit_code,
+            timed_out,
+            io_failed,
+            diagnostics_overflowed,
+            diagnostics,
+        } => {
+            let version = diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.stream == "stdout")
+                .flat_map(|diagnostic| diagnostic.content.iter().copied())
+                .collect::<Vec<_>>();
+            if timed_out {
+                Err(("timed_out", diagnostics))
+            } else if io_failed || diagnostics_overflowed || exit_code != Some(0) {
+                Err(("process_failed", diagnostics))
+            } else if std::str::from_utf8(&version).map(str::trim) == Ok(SUPPORTED_OPENCODE_VERSION)
+            {
+                Ok(diagnostics)
+            } else {
+                Err(("incompatible_version", diagnostics))
+            }
+        }
+    }
+}
+
+pub async fn diagnostic() -> Diagnostic {
+    let Some(executable) = executable() else {
+        return Diagnostic {
+            id: "opencode",
+            status: "missing",
+            message: "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed.",
+        };
+    };
+    match compatibility(&executable).await {
+        Ok(_) => Diagnostic {
+            id: "opencode",
+            status: "ready",
+            message: "OpenCode 1.18.30 matches the pinned one-shot JSON adapter. Model/provider configuration remains external and is inherited when a Run starts.",
+        },
+        Err(("incompatible_version", _)) => Diagnostic {
+            id: "opencode",
+            status: "invalid",
+            message: "OpenCode is installed but its version is unsupported. Install OpenCode 1.18.30 and retry; jobFinder fails closed on other CLI contracts.",
+        },
+        Err(("process_failed", _)) => Diagnostic {
+            id: "opencode",
+            status: "invalid",
+            message: "OpenCode --version exited unsuccessfully. Repair or install OpenCode 1.18.30 and retry. Output is withheld.",
+        },
+        Err(_) => Diagnostic {
+            id: "opencode",
+            status: "unavailable",
+            message: "OpenCode could not complete the bounded compatibility check. Check executable permissions, install OpenCode 1.18.30, and retry.",
+        },
+    }
+}
+
+pub async fn run<F>(
+    config: &Config,
+    request: RunRequest,
+    mut publish: F,
+) -> Result<RunOutput, AdapterError>
+where
+    F: FnMut(RunEvent),
+{
+    if request.prompt.trim().is_empty()
+        || request.prompt.len() > MAX_PROMPT_BYTES
+        || request.source_paths.len() > 64
+        || request
+            .source_paths
+            .iter()
+            .any(|path| path.trim().is_empty() || path.len() > 32_768)
+        || request.timeout_ms == Some(0)
+    {
+        return Err(adapter_error(
+            "invalid",
+            "The OpenCode Run request is invalid. Provide a nonempty prompt up to 1 MiB, at most 64 source identities, and a positive optional timeout.",
+        ));
+    }
+    let source_paths = crate::sources::authorize(
+        config,
+        &request
+            .source_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|_| {
+        adapter_error(
+            "denied",
+            "A Run source identity is outside the saved source boundary or no longer valid. Review the selected sources and retry.",
+        )
+    })?
+    .iter()
+    .map(|path| crate::setup::display_path(path))
+    .collect();
+    publish(event(RunEventDetail::Started));
+    let Some(executable) = executable() else {
+        let output = failed_output("unavailable", None, Vec::new());
+        publish(finished_event(&output));
+        return Ok(output);
+    };
+    if let Err((outcome, diagnostics)) = compatibility(&executable).await {
+        let output = failed_output(outcome, None, diagnostics);
+        publish(finished_event(&output));
+        return Ok(output);
+    }
+    let mut state = ContractState {
+        source_paths,
+        ..Default::default()
+    };
+    let process = execute(
+        run_invocation(&executable, Path::new(&config.working_directory)),
+        Some(request.prompt.as_bytes()),
+        request.timeout_ms.map(Duration::from_millis),
+        |diagnostic| {
+            publish(event(RunEventDetail::Diagnostic {
+                stream: diagnostic.stream,
+                byte_length: diagnostic.content.len(),
+            }));
+            if diagnostic.stream == "stdout" {
+                state.push_stdout(&diagnostic.content, &mut publish);
+            }
+        },
+    )
+    .await;
+    state.finish_stdout(&mut publish);
+    let output = match process {
+        ProcessResult::SpawnFailed => failed_output("spawn_failed", None, Vec::new()),
+        ProcessResult::Finished {
+            exit_code,
+            timed_out,
+            io_failed,
+            diagnostics_overflowed,
+            diagnostics,
+        } => finish(
+            state,
+            exit_code,
+            timed_out,
+            io_failed,
+            diagnostics_overflowed,
+            diagnostics,
+        ),
+    };
+    publish(finished_event(&output));
+    Ok(output)
+}
+
+fn finished_event(output: &RunOutput) -> RunEvent {
+    event(RunEventDetail::Finished {
+        lifecycle: output.lifecycle,
+        outcome: output.outcome,
+        exit_code: output.exit_code,
+        resolved_model: output.resolved_model.clone(),
+        effort: output.effort.clone(),
+        report: output.report.clone(),
+    })
+}
+
+fn finish(
+    mut state: ContractState,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    io_failed: bool,
+    diagnostics_overflowed: bool,
+    diagnostics: Vec<RunDiagnostic>,
+) -> RunOutput {
+    let (lifecycle, outcome) = if timed_out {
+        ("failed", "timed_out")
+    } else if exit_code != Some(0) {
+        ("failed", "process_failed")
+    } else if io_failed {
+        ("failed", "io_failed")
+    } else if diagnostics_overflowed {
+        ("failed", "diagnostics_overflow")
+    } else if let Some(failure) = state.failure {
+        ("failed", failure)
+    } else if state.final_payload.is_none()
+        || !state.saw_step_start
+        || !state.saw_step_finish
+        || state.step_active
+    {
+        ("incomplete", "incomplete_output")
+    } else {
+        ("completed", "completed")
+    };
+    let payload = if outcome == "completed" {
+        state.final_payload.take()
+    } else {
+        None
+    };
+    RunOutput {
+        contract_version: CONTRACT_VERSION,
+        lifecycle,
+        outcome,
+        exit_code,
+        resolved_model: payload
+            .as_ref()
+            .map(|payload| payload.resolved_model.clone()),
+        effort: payload.as_ref().map(|payload| payload.effort.clone()),
+        report: payload.map(|payload| serde_json::to_value(payload.report).unwrap()),
+        diagnostics,
+    }
+}
+
+fn failed_output(
+    outcome: &'static str,
+    exit_code: Option<i32>,
+    diagnostics: Vec<RunDiagnostic>,
+) -> RunOutput {
+    RunOutput {
+        contract_version: CONTRACT_VERSION,
+        lifecycle: "failed",
+        outcome,
+        exit_code,
+        resolved_model: None,
+        effort: None,
+        report: None,
+        diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn text_event(text: String) -> Vec<u8> {
+        event_bytes(json!({
+            "type": "text",
+            "timestamp": 10,
+            "sessionID": "session-1",
+            "part": {
+                "id": "part-1",
+                "sessionID": "session-1",
+                "messageID": "message-1",
+                "type": "text",
+                "text": text,
+                "time": { "start": 1, "end": 2 }
+            }
+        }))
+    }
+
+    fn step_event(kind: &str, part_type: &str) -> Vec<u8> {
+        event_bytes(json!({
+            "type": kind,
+            "timestamp": 10,
+            "sessionID": "session-1",
+            "part": {
+                "id": format!("part-{kind}"),
+                "sessionID": "session-1",
+                "messageID": "message-1",
+                "type": part_type
+            }
+        }))
+    }
+
+    fn run_events(texts: &[String]) -> Vec<u8> {
+        let mut stream = step_event("step_start", "step-start");
+        for text in texts {
+            stream.extend(text_event(text.clone()));
+        }
+        stream.extend(step_event("step_finish", "step-finish"));
+        stream
+    }
+
+    fn event_bytes(value: Value) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn fixture_output(
+        stdout: &[Vec<u8>],
+        stderr: &[Vec<u8>],
+        exit_code: Option<i32>,
+        timed_out: bool,
+    ) -> RunOutput {
+        let mut state = ContractState {
+            source_paths: vec!["career/profile.md".into()],
+            ..Default::default()
+        };
+        for chunk in stdout {
+            state.push_stdout(chunk, &mut |_| {});
+        }
+        state.finish_stdout(&mut |_| {});
+        let diagnostics = stdout
+            .iter()
+            .map(|content| RunDiagnostic {
+                stream: "stdout",
+                content: content.clone(),
+            })
+            .chain(stderr.iter().map(|content| RunDiagnostic {
+                stream: "stderr",
+                content: content.clone(),
+            }))
+            .collect();
+        finish(state, exit_code, timed_out, false, false, diagnostics)
+    }
+
+    fn payload(version: &str) -> Value {
+        json!({
+            "contractVersion": version,
+            "resolvedModel": "provider/model",
+            "effort": "high",
+            "report": {
+                "score": 82,
+                "recommendation": "Strong match",
+                "criteria": [{
+                    "title": "Relevant delivery",
+                    "weight": 100,
+                    "status": "meets",
+                    "rationale": "The selected source supports the requirement.",
+                    "evidence": [{
+                        "kind": "local",
+                        "source": "career/profile.md",
+                        "excerpt": "Built and shipped the product.",
+                        "url": null
+                    }]
+                }],
+                "strengths": ["Relevant delivery experience"],
+                "gaps": [],
+                "uncertainty": [],
+                "conflicts": [],
+                "actions": ["Confirm scope in interview"],
+                "sources": [{ "title": "Role", "url": "https://example.test/role" }]
+            }
+        })
+    }
+
+    #[test]
+    fn invocation_is_pinned_uses_the_saved_directory_and_keeps_prompt_off_arguments() {
+        let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"));
+        assert_eq!(invocation.executable, Path::new(r"C:\bin\opencode.exe"));
+        assert_eq!(invocation.current_directory, Path::new(r"C:\work"));
+        assert_eq!(
+            invocation.arguments,
+            vec![
+                OsString::from("run"),
+                OsString::from("--format"),
+                OsString::from("json")
+            ]
+        );
+    }
+
+    #[test]
+    fn supported_fixture_produces_only_a_validated_completed_contract() {
+        let stream = run_events(&[
+            "I will prepare the report without exposing raw transport.".into(),
+            payload(CONTRACT_VERSION).to_string(),
+        ]);
+        let split = vec![stream[..17].to_vec(), stream[17..].to_vec()];
+        let output = fixture_output(&split, &[vec![0, 255]], Some(0), false);
+
+        assert_eq!(output.lifecycle, "completed");
+        assert_eq!(output.outcome, "completed");
+        assert_eq!(output.resolved_model.as_deref(), Some("provider/model"));
+        assert_eq!(output.effort.as_deref(), Some("high"));
+        assert_eq!(output.report.as_ref().unwrap()["score"], 82);
+        assert_eq!(output.diagnostics.len(), 3);
+        assert_eq!(output.diagnostics[2].content, vec![0, 255]);
+    }
+
+    #[test]
+    fn malformed_unsupported_incomplete_exit_and_timeout_results_fail_closed() {
+        let malformed = fixture_output(&[b"{broken\n".to_vec()], &[], Some(0), false);
+        assert_eq!(
+            (malformed.lifecycle, malformed.outcome),
+            ("failed", "malformed_output")
+        );
+
+        let unsupported = fixture_output(
+            &[run_events(&[payload("jobfinder.run.v2").to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(unsupported.outcome, "incompatible_output");
+
+        let unknown = fixture_output(
+            &[event_bytes(json!({
+                "type": "future_event", "timestamp": 1, "sessionID": "session-1"
+            }))],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(unknown.outcome, "incompatible_output");
+
+        let incomplete = fixture_output(&[], &[], Some(0), false);
+        assert_eq!(
+            (incomplete.lifecycle, incomplete.outcome),
+            ("incomplete", "incomplete_output")
+        );
+
+        let valid = run_events(&[payload(CONTRACT_VERSION).to_string()]);
+        let failed = fixture_output(&[valid.clone()], &[], Some(9), false);
+        assert_eq!(
+            (failed.outcome, failed.exit_code),
+            ("process_failed", Some(9))
+        );
+        assert!(failed.report.is_none());
+
+        let timed_out = fixture_output(&[valid], &[], None, true);
+        assert_eq!(timed_out.outcome, "timed_out");
+        assert!(timed_out.report.is_none());
+    }
+
+    #[test]
+    fn duplicate_or_incomplete_final_payload_is_rejected() {
+        let valid = payload(CONTRACT_VERSION).to_string();
+        let duplicate = fixture_output(&[run_events(&[valid.clone(), valid])], &[], Some(0), false);
+        assert_eq!(duplicate.outcome, "malformed_output");
+
+        let missing_model = run_events(&[json!({
+            "contractVersion": CONTRACT_VERSION,
+            "effort": "high",
+            "report": payload(CONTRACT_VERSION)["report"]
+        })
+        .to_string()]);
+        let incomplete = fixture_output(&[missing_model], &[], Some(0), false);
+        assert_eq!(incomplete.outcome, "malformed_output");
+    }
+
+    #[test]
+    fn invalid_lifecycle_and_report_schema_are_rejected() {
+        let invalid_lifecycle = fixture_output(
+            &[step_event("step_finish", "step-finish")],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(invalid_lifecycle.outcome, "malformed_output");
+
+        let mut invalid_report = payload(CONTRACT_VERSION);
+        invalid_report["report"]["score"] = json!(101);
+        let output = fixture_output(
+            &[run_events(&[invalid_report.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(output.outcome, "malformed_output");
+        assert!(output.report.is_none());
+
+        let mut untraceable = payload(CONTRACT_VERSION);
+        untraceable["report"]["criteria"][0]["evidence"][0]["source"] = json!("not-selected.md");
+        let output = fixture_output(
+            &[run_events(&[untraceable.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(output.outcome, "malformed_output");
+
+        let mut invalid_url = payload(CONTRACT_VERSION);
+        invalid_url["report"]["sources"][0]["url"] = json!("https://");
+        let output = fixture_output(
+            &[run_events(&[invalid_url.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(output.outcome, "malformed_output");
+    }
+
+    #[test]
+    fn normalized_lifecycle_events_carry_the_versioned_contract() {
+        let started = serde_json::to_value(event(RunEventDetail::Started)).unwrap();
+        assert_eq!(
+            started,
+            json!({ "contractVersion": CONTRACT_VERSION, "type": "started" })
+        );
+        let finished = serde_json::to_value(event(RunEventDetail::Finished {
+            lifecycle: "failed",
+            outcome: "timed_out",
+            exit_code: None,
+            resolved_model: None,
+            effort: None,
+            report: None,
+        }))
+        .unwrap();
+        assert_eq!(finished["contractVersion"], CONTRACT_VERSION);
+        assert_eq!(finished["type"], "finished");
+        assert_eq!(finished["outcome"], "timed_out");
+
+        let output = serde_json::to_value(failed_output(
+            "process_failed",
+            Some(1),
+            vec![RunDiagnostic {
+                stream: "stderr",
+                content: b"raw transport".to_vec(),
+            }],
+        ))
+        .unwrap();
+        assert!(output.get("diagnostics").is_none());
+        assert!(!output.to_string().contains("raw transport"));
+    }
+
+    #[tokio::test]
+    async fn process_fixture_proves_cwd_environment_exit_spawn_and_timeout_behavior() {
+        let temp = tempfile::tempdir().unwrap();
+        std::env::set_var("JOBFINDER_ADAPTER_FIXTURE_DIRECTORY", temp.path());
+        let executable = std::env::current_exe().unwrap();
+        let fixture = Invocation {
+            executable: executable.clone(),
+            current_directory: temp.path().to_owned(),
+            arguments: [
+                "--exact",
+                "opencode::tests::process_fixture",
+                "--ignored",
+                "--nocapture",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        };
+        let result = execute(fixture, None, Some(Duration::from_secs(3)), |_| {}).await;
+        std::env::remove_var("JOBFINDER_ADAPTER_FIXTURE_DIRECTORY");
+        assert!(matches!(
+            result,
+            ProcessResult::Finished {
+                exit_code: Some(0),
+                timed_out: false,
+                ..
+            }
+        ));
+
+        let absent = execute(
+            Invocation {
+                executable: temp.path().join("absent.exe"),
+                current_directory: temp.path().to_owned(),
+                arguments: Vec::new(),
+            },
+            None,
+            Some(Duration::from_secs(1)),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(absent, ProcessResult::SpawnFailed));
+
+        let sleeping = Invocation {
+            executable,
+            current_directory: temp.path().to_owned(),
+            arguments: [
+                "--exact",
+                "opencode::tests::sleeping_process_fixture",
+                "--ignored",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        };
+        let started = std::time::Instant::now();
+        let result = execute(sleeping, None, Some(Duration::from_millis(100)), |_| {}).await;
+        assert!(matches!(
+            result,
+            ProcessResult::Finished {
+                timed_out: true,
+                ..
+            }
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[ignore = "Subprocess fixture, invoked only by the adapter process test"]
+    fn process_fixture() {
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            Path::new(&std::env::var_os("JOBFINDER_ADAPTER_FIXTURE_DIRECTORY").unwrap())
+        );
+    }
+
+    #[test]
+    #[ignore = "Subprocess fixture, invoked only by the adapter process test"]
+    fn sleeping_process_fixture() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}

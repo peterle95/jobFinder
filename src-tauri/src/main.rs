@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod opencode;
 mod setup;
 mod sources;
 mod storage;
 
 use setup::{Config, Diagnostic, Loaded, Store};
+use tauri::ipc::Channel;
 use tauri::Manager;
 
 #[tauri::command]
@@ -21,11 +23,27 @@ fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
 async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
     let (opencode, postgres, migrations) = tokio::join!(
-        setup::opencode(),
+        opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
         setup::migrations(loaded.config.as_ref())
     );
     Ok(vec![loaded.diagnostic, opencode, postgres, migrations])
+}
+
+#[tauri::command]
+async fn run_opencode(
+    request: opencode::RunRequest,
+    on_event: Channel<opencode::RunEvent>,
+    store: tauri::State<'_, Store>,
+) -> Result<opencode::RunOutput, opencode::AdapterError> {
+    let config = store.load().config.ok_or(opencode::AdapterError {
+        code: "configuration",
+        message: "Save valid local settings before starting an OpenCode Run.",
+    })?;
+    opencode::run(&config, request, |event| {
+        let _ = on_event.send(event);
+    })
+    .await
 }
 
 #[tauri::command]
@@ -142,6 +160,7 @@ fn main() {
             load_config,
             save_config,
             run_diagnostics,
+            run_opencode,
             snapshot_sources,
             create_evaluation,
             persist_run,
@@ -173,6 +192,7 @@ mod tests {
                 load_config,
                 save_config,
                 run_diagnostics,
+                run_opencode,
                 snapshot_sources,
                 create_evaluation,
                 persist_run,
@@ -207,7 +227,7 @@ mod tests {
         let checks = call("run_diagnostics", json!({})).unwrap();
         assert_eq!(checks[0]["status"], "missing");
         assert_eq!(checks[1]["id"], "opencode");
-        assert!(checks[1]["message"].as_str().unwrap().contains("#11"));
+        assert!(checks[1]["message"].as_str().unwrap().contains("1.18.30"));
         assert_eq!(checks[2]["status"], "missing");
         assert_eq!(checks[3]["status"], "missing");
         assert!(checks[3]["message"]

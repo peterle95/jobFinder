@@ -4,11 +4,9 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Mutex,
     time::Duration,
 };
-use tokio::process::Command;
 
 #[cfg(windows)]
 mod local_directory;
@@ -391,48 +389,3 @@ async fn check_postgres(options: &PgConnectOptions) -> Diagnostic {
 
 #[cfg(test)]
 pub(crate) mod tests;
-
-pub async fn opencode() -> Diagnostic {
-    let name = if cfg!(windows) {
-        "opencode.exe"
-    } else {
-        "opencode"
-    };
-    let executable = std::env::var_os("PATH").and_then(|value| {
-        std::env::split_paths(&value)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(name))
-            .find(|path| path.is_file())
-    });
-    let Some(executable) = executable else {
-        return diagnostic("opencode", "missing", "OpenCode executable was not found on an absolute PATH entry. Install OpenCode and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed. Adapter compatibility is deferred to #11.");
-    };
-    probe(&executable, &["--version"], Duration::from_secs(3)).await
-}
-
-async fn probe(executable: &Path, args: &[&str], deadline: Duration) -> Diagnostic {
-    let mut command = Command::new(executable);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    // Do not probe from a configured source or working directory.
-    if let Some(parent) = executable.parent() {
-        command.current_dir(parent);
-    }
-    #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    let Ok(mut child) = command.spawn() else {
-        return diagnostic("opencode", "unavailable", "OpenCode was found but could not start. Check executable permissions and reinstall the native executable. Compatibility remains unverified (#11).");
-    };
-    match tokio::time::timeout(deadline, child.wait()).await {
-        Ok(Ok(status)) if status.success() => diagnostic("opencode", "ready", "OpenCode answered --version successfully. Availability only: the pinned adapter and compatibility check are not delivered (#11). Model/provider configuration remains external."),
-        Ok(Ok(_)) => diagnostic("opencode", "invalid", "OpenCode --version exited unsuccessfully. Repair the installation and retry. Output is withheld; adapter compatibility remains unverified (#11)."),
-        _ => {
-            let _ = child.kill().await;
-            diagnostic("opencode", "unavailable", "OpenCode did not complete the bounded version probe. The probe was stopped. Check the installation and retry; adapter compatibility remains unverified (#11).")
-        }
-    }
-}
