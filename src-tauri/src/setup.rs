@@ -316,27 +316,47 @@ impl Store {
     }
 }
 
-pub fn migrations() -> Diagnostic {
-    diagnostic("migrations", "pending", "Domain schema and migrations are not delivered yet (#10). No schema was checked or changed; a reachable database does not mean Evaluation storage is ready.")
+pub async fn migrations(config: Option<&Config>) -> Diagnostic {
+    let Some(config) = config else {
+        return diagnostic("migrations", "missing", "Save valid local settings before verifying Evaluation storage. Then start PostgreSQL and retry; embedded migrations apply automatically.");
+    };
+    match crate::storage::connect(config).await {
+        Ok(pool) => {
+            pool.close().await;
+            diagnostic("migrations", "ready", "Evaluation storage is current. Embedded forward-only migrations were verified and any unapplied migrations were applied automatically.")
+        }
+        Err(error) if error.code == "missing" => diagnostic("migrations", "missing", "Evaluation storage credentials are missing. Set the saved password environment variable outside jobFinder, restart the app, then retry."),
+        Err(error) if error.code == "invalid" => diagnostic("migrations", "invalid", "Evaluation storage settings were rejected before migration. Save valid loopback PostgreSQL settings, then retry."),
+        Err(error) if error.code == "migration" => diagnostic("migrations", "invalid", "The Evaluation schema could not be verified or migrated. Back up the local database, verify schema ownership and free disk space, then retry; migrations only move forward."),
+        Err(_) => diagnostic("migrations", "unavailable", "Evaluation storage is unavailable or recovery is still in progress. Start PostgreSQL, verify local resources, then retry; unapplied migrations will resume automatically."),
+    }
 }
 
 pub async fn postgres(config: Option<&Config>) -> Diagnostic {
     let Some(config) = config else {
         return diagnostic("postgres", "missing", "Save valid local settings before checking PostgreSQL. Install/start a local PostgreSQL service and create the configured database and user yourself.");
     };
+    let options = match postgres_options(config) {
+        Ok(options) => options,
+        Err(error) => return error,
+    };
+    check_postgres(&options).await
+}
+
+pub(crate) fn postgres_options(config: &Config) -> Result<PgConnectOptions, Diagnostic> {
     if validate_database(config).is_err() {
-        return diagnostic("postgres", "invalid", "Database settings were rejected before connecting. Use a loopback host, valid port, and nonsecret database/user names.");
+        return Err(diagnostic("postgres", "invalid", "Database settings were rejected before connecting. Use a loopback host, valid port, and nonsecret database/user names."));
     }
     let password = if config.password_env.is_empty() {
         String::new()
     } else {
         match std::env::var(&config.password_env) {
             Ok(value) if !value.is_empty() => value,
-            _ => return diagnostic("postgres", "missing", "The named password environment variable is missing or empty. Set it outside jobFinder, then restart the app so it inherits the value."),
+            _ => return Err(diagnostic("postgres", "missing", "The named password environment variable is missing or empty. Set it outside jobFinder, then restart the app so it inherits the value.")),
         }
     };
     if std::env::var_os("PGOPTIONS").is_some() {
-        return diagnostic("postgres", "invalid", "Inherited PGOPTIONS is not supported by this bounded setup check. Launch jobFinder without PGOPTIONS; only the saved connection settings are supported.");
+        return Err(diagnostic("postgres", "invalid", "Inherited PGOPTIONS is not supported by this bounded setup check. Launch jobFinder without PGOPTIONS; only the saved connection settings are supported."));
     }
     // Pin the numeric host; never accept a user URL, use pgpass, or resolve localhost via DNS.
     let host = if config.db_host == "::1" {
@@ -344,15 +364,14 @@ pub async fn postgres(config: Option<&Config>) -> Diagnostic {
     } else {
         "127.0.0.1"
     };
-    let options = PgConnectOptions::new_without_pgpass()
+    Ok(PgConnectOptions::new_without_pgpass()
         .host(host)
         .port(config.db_port)
         .database(&config.db_name)
         .username(&config.db_user)
         .password(&password)
-        .application_name("jobFinder setup")
-        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
-    check_postgres(&options).await
+        .application_name("jobFinder")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable))
 }
 
 async fn check_postgres(options: &PgConnectOptions) -> Diagnostic {
@@ -363,7 +382,7 @@ async fn check_postgres(options: &PgConnectOptions) -> Diagnostic {
     })
     .await;
     match result {
-        Ok(Ok(())) => diagnostic("postgres", "ready", "Local PostgreSQL connected and answered SELECT 1. No domain tables were read or written; migrations remain pending."),
+        Ok(Ok(())) => diagnostic("postgres", "ready", "Local PostgreSQL connected and answered SELECT 1. This is a reachability check; the separate migration check verifies Evaluation storage."),
         Ok(Err(sqlx::Error::Database(error))) if error.code().is_some_and(|code| code.starts_with("08") || code.starts_with("53") || matches!(code.as_ref(), "57P01" | "57P02" | "57P03")) => diagnostic("postgres", "unavailable", "PostgreSQL is starting, recovering, shutting down, or unable to accept connections with current resources. Check the local service and available resources, then retry when it is ready. Server details are withheld."),
         Ok(Err(sqlx::Error::Database(_))) => diagnostic("postgres", "invalid", "PostgreSQL rejected the connection or check. Verify the database/user, password environment variable, and local authentication rules. Server details and credentials are not displayed."),
         _ => diagnostic("postgres", "unavailable", "Local PostgreSQL could not complete the check within four seconds or the connection failed. Start the service and verify the loopback port and local firewall, then retry."),

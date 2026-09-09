@@ -106,10 +106,10 @@ export default function App() {
   }
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Phase 2</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Phase 3</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
-        <p>Connect your local tools first. Your career materials stay untouched; this phase checks setup, not job fit.</p></section>
+        <p>Connect your local tools first. Your career materials stay untouched; this phase checks setup and durable local storage, not job fit.</p></section>
       <div className="layout">
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
@@ -127,7 +127,7 @@ export default function App() {
                 {textField('dbName', 'Database')}{textField('dbUser', 'User')}
               </div>
               {textField('passwordEnv', 'Password environment variable (optional)', 'JOBFINDER_DB_PASSWORD')}
-              <p className="helper">Enter a variable name, never a password or connection URL. Only 127.0.0.1, ::1, or localhost is allowed. A check connects and runs SELECT 1; it does not create or migrate a database.</p>
+              <p className="helper">Enter a variable name, never a password or connection URL. Only 127.0.0.1, ::1, or localhost is allowed. Reachability runs SELECT 1; a separate check automatically verifies and applies embedded forward-only migrations.</p>
             </fieldset>
             <div className="actions"><button className="primary" disabled={busy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
           </form>
@@ -141,7 +141,7 @@ export default function App() {
             {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
             <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
             {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
-            <p className="helper">Checking reads exact bytes without changing source files. Snapshots are not persisted until Evaluation storage is delivered.</p>
+            <p className="helper">Checking reads exact bytes without changing source files. The backend persists snapshots only when its create Evaluation command succeeds; an Evaluation UI is not delivered yet.</p>
           </section>}
           <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
@@ -152,7 +152,7 @@ export default function App() {
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
-          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>Sources are ready.<br />Evaluations come next.</h2><p>Saved source paths can now produce immutable in-memory snapshots. Domain persistence, the OpenCode adapter, Evaluations, and Generated Documents are not delivered yet.</p><p>No sample scores. No simulated Runs.</p></section>
+          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>Storage is ready.<br />The Evaluation desk comes next.</h2><p>The backend command boundary now stores immutable submitted postings and snapshots, linked Runs, lifecycle metadata, and diagnostics. The Evaluation UI, OpenCode adapter, reports, and Generated Documents are not delivered yet.</p><p>No sample scores. No simulated Runs.</p></section>
         </aside>
       </div>
     </main>

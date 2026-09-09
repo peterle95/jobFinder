@@ -9,7 +9,7 @@ const missing: Diagnostic = { id: 'configuration', status: 'missing', message: '
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode. Adapter compatibility is deferred to #11.' },
   { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
-  { id: 'migrations', status: 'pending', message: 'Domain schema is not delivered (#10).' },
+  { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
 ];
 let persisted: Config | null;
 
@@ -29,7 +29,7 @@ afterEach(() => { cleanup(); vi.resetAllMocks(); });
 test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
   render(<App />);
   expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
-  expect(await screen.findByText('Domain schema is not delivered (#10).')).toBeTruthy();
+  expect(await screen.findByText(/migrations apply automatically/)).toBeTruthy();
   expect(screen.getByText('Install OpenCode. Adapter compatibility is deferred to #11.')).toBeTruthy();
   expect(screen.getByText('Start the local PostgreSQL service.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
@@ -37,7 +37,7 @@ test('launches the production setup shell and shows actionable first-run diagnos
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   const view = render(<App />);
-  await screen.findByText('Domain schema is not delivered (#10).');
+  await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
@@ -50,7 +50,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   vi.mocked(invoke).mockImplementation(async command => command === 'load_config' ? { config, diagnostic: { ...missing, status: 'ready' } } : checks);
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe(config.repository));
-  await screen.findByText('Domain schema is not delivered (#10).');
+  await screen.findByText(/migrations apply automatically/);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
 });
@@ -73,7 +73,7 @@ test('reviews the saved source boundary before creating snapshots through the de
 
 test('keeps invalid edits visible and never renders raw bridge errors', async () => {
   render(<App />);
-  await screen.findByText('Domain schema is not delivered (#10).');
+  await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: 'relative' } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'invalid', message: 'Choose absolute directories.' });
@@ -96,7 +96,7 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
   render(<App />);
-  await screen.findByText('Domain schema is not delivered (#10).');
+  await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'ready', message: 'Settings saved.' })

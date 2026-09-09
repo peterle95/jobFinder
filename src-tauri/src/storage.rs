@@ -1,0 +1,709 @@
+use crate::{
+    setup::{postgres_options, Config},
+    sources::SourceSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{
+    migrate::Migrator,
+    postgres::{PgConnectOptions, PgPoolOptions},
+    PgPool, Row,
+};
+use std::time::Duration;
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+const CONNECTION_MESSAGE: &str = "Local Evaluation storage is unavailable. Start or recover PostgreSQL, verify the saved loopback connection settings, then retry.";
+const MIGRATION_MESSAGE: &str = "The Evaluation schema could not be verified or migrated. Back up the local database, verify schema ownership and free disk space, then retry; migrations only move forward.";
+const OPERATION_MESSAGE: &str = "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.";
+const INVALID_MESSAGE: &str = "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.";
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct StorageError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+fn error(code: &'static str, message: &'static str) -> StorageError {
+    StorageError { code, message }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersistRunRequest {
+    pub evaluation_id: String,
+    pub prior_run_id: Option<String>,
+    pub prompt: String,
+    pub prompt_version: String,
+    pub contract_version: String,
+    pub model: String,
+    pub effort: String,
+    pub lifecycle: String,
+    #[serde(default)]
+    pub diagnostics: Vec<DiagnosticInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiagnosticInput {
+    pub kind: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct CreateEvaluationRequest {
+    pub posting: String,
+    pub snapshots: Vec<SnapshotInput>,
+}
+
+#[derive(Debug)]
+pub struct SnapshotInput {
+    pub source_path: String,
+    pub content: Vec<u8>,
+    pub modified_unix_ms: Option<u64>,
+}
+
+impl From<SourceSnapshot> for SnapshotInput {
+    fn from(value: SourceSnapshot) -> Self {
+        Self {
+            source_path: value.source_path,
+            content: value.content,
+            modified_unix_ms: value.modified_unix_ms,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Evaluation {
+    pub id: String,
+    pub posting: String,
+    pub lifecycle: String,
+    pub accepted_report: Option<serde_json::Value>,
+    pub created_at: String,
+    pub snapshots: Vec<Snapshot>,
+    pub runs: Vec<Run>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub position: i32,
+    pub source_path: String,
+    pub content: Vec<u8>,
+    pub byte_length: i64,
+    pub modified_unix_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub id: String,
+    pub prior_run_id: Option<String>,
+    pub prompt: String,
+    pub prompt_version: String,
+    pub contract_version: String,
+    pub model: String,
+    pub effort: String,
+    pub lifecycle: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub diagnostics: Vec<RunDiagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDiagnostic {
+    pub position: i32,
+    pub kind: String,
+    pub content: Vec<u8>,
+    pub recorded_at: String,
+}
+
+pub fn validate_submission(posting: &str, snapshot_count: usize) -> Result<(), StorageError> {
+    if posting.trim().is_empty() || posting.len() > 1024 * 1024 || snapshot_count > 64 {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok(())
+}
+
+fn id(value: &str) -> Result<i64, StorageError> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))
+}
+
+fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
+    validate_submission(&request.posting, request.snapshots.len())?;
+    let mut total = 0_usize;
+    for snapshot in &request.snapshots {
+        total = total
+            .checked_add(snapshot.content.len())
+            .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+        if snapshot.source_path.is_empty()
+            || snapshot.source_path.len() > 32_768
+            || snapshot.content.len() > 16 * 1024 * 1024
+            || snapshot
+                .modified_unix_ms
+                .is_some_and(|value| value > i64::MAX as u64)
+        {
+            return Err(error("invalid", INVALID_MESSAGE));
+        }
+    }
+    if total > 64 * 1024 * 1024 {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok(())
+}
+
+fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), StorageError> {
+    let evaluation_id = id(&request.evaluation_id)?;
+    let prior_run_id = request.prior_run_id.as_deref().map(id).transpose()?;
+    let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
+    if !valid_text(&request.prompt, 1024 * 1024)
+        || !valid_text(&request.prompt_version, 128)
+        || !valid_text(&request.contract_version, 128)
+        || !valid_text(&request.model, 256)
+        || !valid_text(&request.effort, 128)
+        || !matches!(
+            request.lifecycle.as_str(),
+            "queued" | "running" | "completed" | "failed" | "incomplete" | "cancelled"
+        )
+        || request.diagnostics.len() > 1024
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    let mut total = 0_usize;
+    for diagnostic in &request.diagnostics {
+        total = total
+            .checked_add(diagnostic.content.len())
+            .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+        if diagnostic.kind.is_empty()
+            || diagnostic.kind.len() > 32
+            || !diagnostic
+                .kind
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            || diagnostic.content.len() > 16 * 1024 * 1024
+        {
+            return Err(error("invalid", INVALID_MESSAGE));
+        }
+    }
+    if total > 64 * 1024 * 1024 {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok((evaluation_id, prior_run_id))
+}
+
+pub async fn connect(config: &Config) -> Result<PgPool, StorageError> {
+    let options = postgres_options(config).map_err(|diagnostic| {
+        error(
+            diagnostic.status,
+            match diagnostic.status {
+                "missing" => "Evaluation storage credentials are missing. Set the saved password environment variable outside jobFinder, restart the app, then retry.",
+                "invalid" => "Evaluation storage settings are invalid. Save a loopback PostgreSQL host, valid port, database/user names, and password environment-variable name, then retry.",
+                _ => CONNECTION_MESSAGE,
+            },
+        )
+    })?;
+    connect_with_options(options).await
+}
+
+async fn connect_with_options(options: PgConnectOptions) -> Result<PgPool, StorageError> {
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(4))
+        .connect_with(options)
+        .await
+        .map_err(connect_error)?;
+    match tokio::time::timeout(Duration::from_secs(8), MIGRATOR.run(&pool)).await {
+        Ok(Ok(())) => Ok(pool),
+        Ok(Err(_)) => {
+            pool.close().await;
+            Err(error("migration", MIGRATION_MESSAGE))
+        }
+        Err(_) => {
+            pool.close().await;
+            Err(error("unavailable", MIGRATION_MESSAGE))
+        }
+    }
+}
+
+fn availability_code(code: Option<&str>) -> &'static str {
+    if code.is_some_and(|code| {
+        code.starts_with("08")
+            || code.starts_with("53")
+            || matches!(code, "57P01" | "57P02" | "57P03")
+    }) {
+        "unavailable"
+    } else {
+        "invalid"
+    }
+}
+
+fn connect_error(error_value: sqlx::Error) -> StorageError {
+    match error_value {
+        sqlx::Error::Database(database) => error(
+            availability_code(database.code().as_deref()),
+            CONNECTION_MESSAGE,
+        ),
+        _ => error("unavailable", CONNECTION_MESSAGE),
+    }
+}
+
+fn operation_error(_: sqlx::Error) -> StorageError {
+    error("unavailable", OPERATION_MESSAGE)
+}
+
+pub async fn create_evaluation(
+    pool: &PgPool,
+    request: CreateEvaluationRequest,
+) -> Result<Evaluation, StorageError> {
+    validate_create(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    let row = sqlx::query(
+        "INSERT INTO evaluations (posting) VALUES ($1) RETURNING id::text, created_at::text",
+    )
+    .bind(&request.posting)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(operation_error)?;
+    let evaluation_id: String = row.get(0);
+    let created_at: String = row.get(1);
+    let evaluation_number = id(&evaluation_id)?;
+    let mut snapshots = Vec::with_capacity(request.snapshots.len());
+    for (position, snapshot) in request.snapshots.into_iter().enumerate() {
+        let position = i32::try_from(position).map_err(|_| error("invalid", INVALID_MESSAGE))?;
+        let byte_length =
+            i64::try_from(snapshot.content.len()).map_err(|_| error("invalid", INVALID_MESSAGE))?;
+        let modified_unix_ms = snapshot.modified_unix_ms.map(|value| value as i64);
+        sqlx::query("INSERT INTO source_snapshots (evaluation_id, position, source_path, content, byte_length, modified_unix_ms) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(evaluation_number)
+            .bind(position)
+            .bind(&snapshot.source_path)
+            .bind(&snapshot.content)
+            .bind(byte_length)
+            .bind(modified_unix_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(operation_error)?;
+        snapshots.push(Snapshot {
+            position,
+            source_path: snapshot.source_path,
+            content: snapshot.content,
+            byte_length,
+            modified_unix_ms,
+        });
+    }
+    sqlx::query("UPDATE evaluations SET inputs_sealed = TRUE WHERE id = $1")
+        .bind(evaluation_number)
+        .execute(&mut *transaction)
+        .await
+        .map_err(operation_error)?;
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(Evaluation {
+        id: evaluation_id,
+        posting: request.posting,
+        lifecycle: "submitted".into(),
+        accepted_report: None,
+        created_at,
+        snapshots,
+        runs: Vec::new(),
+    })
+}
+
+pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run, StorageError> {
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    if sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR KEY SHARE")
+        .bind(evaluation_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(operation_error)?
+        .is_none()
+    {
+        return Err(error(
+            "not_found",
+            "The requested Evaluation was not found. Reload local history and retry with an existing Evaluation.",
+        ));
+    }
+    if let Some(prior_run_id) = prior_run_id {
+        let linked = sqlx::query("SELECT id FROM runs WHERE evaluation_id = $1 AND id = $2")
+            .bind(evaluation_id)
+            .bind(prior_run_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(operation_error)?
+            .is_some();
+        if !linked {
+            return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
+        }
+    }
+    let terminal = matches!(
+        request.lifecycle.as_str(),
+        "completed" | "failed" | "incomplete" | "cancelled"
+    );
+    let started = request.lifecycle != "queued";
+    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN clock_timestamp() END, CASE WHEN $10 THEN clock_timestamp() END) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
+        .bind(evaluation_id)
+        .bind(prior_run_id)
+        .bind(&request.prompt)
+        .bind(&request.prompt_version)
+        .bind(&request.contract_version)
+        .bind(&request.model)
+        .bind(&request.effort)
+        .bind(&request.lifecycle)
+        .bind(started)
+        .bind(terminal)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(operation_error)?;
+    let run_number: String = row.get(0);
+    let created_at: String = row.get(1);
+    let started_at: Option<String> = row.get(2);
+    let finished_at: Option<String> = row.get(3);
+    let run_id = id(&run_number)?;
+    let mut diagnostics = Vec::with_capacity(request.diagnostics.len());
+    for (position, diagnostic) in request.diagnostics.into_iter().enumerate() {
+        let position = i32::try_from(position).map_err(|_| error("invalid", INVALID_MESSAGE))?;
+        let row = sqlx::query("INSERT INTO diagnostics (evaluation_id, run_id, position, kind, content) VALUES ($1, $2, $3, $4, $5) RETURNING recorded_at::text")
+            .bind(evaluation_id)
+            .bind(run_id)
+            .bind(position)
+            .bind(&diagnostic.kind)
+            .bind(&diagnostic.content)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(operation_error)?;
+        diagnostics.push(RunDiagnostic {
+            position,
+            kind: diagnostic.kind,
+            content: diagnostic.content,
+            recorded_at: row.get(0),
+        });
+    }
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(Run {
+        id: run_number,
+        prior_run_id: request.prior_run_id,
+        prompt: request.prompt,
+        prompt_version: request.prompt_version,
+        contract_version: request.contract_version,
+        model: request.model,
+        effort: request.effort,
+        lifecycle: request.lifecycle,
+        created_at,
+        started_at,
+        finished_at,
+        diagnostics,
+    })
+}
+
+pub async fn load_evaluation(
+    pool: &PgPool,
+    evaluation_id: &str,
+) -> Result<Evaluation, StorageError> {
+    let evaluation_id = id(evaluation_id)?;
+    let row = sqlx::query("SELECT id::text, posting, lifecycle, accepted_report, created_at::text FROM evaluations WHERE id = $1")
+        .bind(evaluation_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(operation_error)?
+        .ok_or_else(|| error("not_found", "The requested Evaluation was not found. Reload local history and choose an existing Evaluation."))?;
+    let snapshot_rows = sqlx::query("SELECT position, source_path, content, byte_length, modified_unix_ms FROM source_snapshots WHERE evaluation_id = $1 ORDER BY position")
+        .bind(evaluation_id)
+        .fetch_all(pool)
+        .await
+        .map_err(operation_error)?;
+    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY created_at, id")
+        .bind(evaluation_id)
+        .fetch_all(pool)
+        .await
+        .map_err(operation_error)?;
+    let mut runs = Vec::with_capacity(run_rows.len());
+    for run_row in run_rows {
+        let run_id: i64 = run_row.get(0);
+        let diagnostic_rows = sqlx::query("SELECT position, kind, content, recorded_at::text FROM diagnostics WHERE run_id = $1 ORDER BY position")
+            .bind(run_id)
+            .fetch_all(pool)
+            .await
+            .map_err(operation_error)?;
+        runs.push(Run {
+            id: run_row.get(1),
+            prior_run_id: run_row.get(2),
+            prompt: run_row.get(3),
+            prompt_version: run_row.get(4),
+            contract_version: run_row.get(5),
+            model: run_row.get(6),
+            effort: run_row.get(7),
+            lifecycle: run_row.get(8),
+            created_at: run_row.get(9),
+            started_at: run_row.get(10),
+            finished_at: run_row.get(11),
+            diagnostics: diagnostic_rows
+                .into_iter()
+                .map(|diagnostic| RunDiagnostic {
+                    position: diagnostic.get(0),
+                    kind: diagnostic.get(1),
+                    content: diagnostic.get(2),
+                    recorded_at: diagnostic.get(3),
+                })
+                .collect(),
+        });
+    }
+    Ok(Evaluation {
+        id: row.get(0),
+        posting: row.get(1),
+        lifecycle: row.get(2),
+        accepted_report: row.get(3),
+        created_at: row.get(4),
+        snapshots: snapshot_rows
+            .into_iter()
+            .map(|snapshot| Snapshot {
+                position: snapshot.get(0),
+                source_path: snapshot.get(1),
+                content: snapshot.get(2),
+                byte_length: snapshot.get(3),
+                modified_unix_ms: snapshot.get(4),
+            })
+            .collect(),
+        runs,
+    })
+}
+
+pub async fn delete_evaluation(pool: &PgPool, evaluation_id: &str) -> Result<(), StorageError> {
+    let result = sqlx::query("DELETE FROM evaluations WHERE id = $1")
+        .bind(id(evaluation_id)?)
+        .execute(pool)
+        .await
+        .map_err(operation_error)?;
+    if result.rows_affected() == 0 {
+        return Err(error(
+            "not_found",
+            "The requested Evaluation was not found. Reload local history before retrying deletion.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Executor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn snapshot(path: &str, content: &[u8]) -> SnapshotInput {
+        SnapshotInput {
+            source_path: path.into(),
+            content: content.into(),
+            modified_unix_ms: Some(1),
+        }
+    }
+
+    fn run(evaluation_id: &str, prior_run_id: Option<String>) -> PersistRunRequest {
+        PersistRunRequest {
+            evaluation_id: evaluation_id.into(),
+            prior_run_id,
+            prompt: "frozen prompt".into(),
+            prompt_version: "prompt.v1".into(),
+            contract_version: "jobfinder.run.v1".into(),
+            model: "test-model".into(),
+            effort: "medium".into(),
+            lifecycle: "completed".into(),
+            diagnostics: vec![DiagnosticInput {
+                kind: "raw".into(),
+                content: vec![0, 255, b'\n'],
+            }],
+        }
+    }
+
+    #[test]
+    fn validation_and_recovery_classification_are_fixed_and_redacted() {
+        assert_eq!(validate_submission("", 0).unwrap_err().code, "invalid");
+        assert_eq!(
+            validate_submission("posting", 65).unwrap_err().code,
+            "invalid"
+        );
+        assert_eq!(
+            id("postgres://user:SECRET@host/db").unwrap_err().code,
+            "invalid"
+        );
+        let mut invalid_run = run("1", None);
+        invalid_run.lifecycle = "SECRET-state".into();
+        assert_eq!(validate_run(&invalid_run).unwrap_err().code, "invalid");
+        invalid_run.lifecycle = "failed".into();
+        invalid_run.diagnostics[0].kind = "bad kind".into();
+        assert_eq!(validate_run(&invalid_run).unwrap_err().code, "invalid");
+        for code in ["08006", "53300", "57P01", "57P02", "57P03"] {
+            assert_eq!(availability_code(Some(code)), "unavailable");
+        }
+        assert_eq!(availability_code(Some("28P01")), "invalid");
+        for message in [
+            CONNECTION_MESSAGE,
+            MIGRATION_MESSAGE,
+            OPERATION_MESSAGE,
+            INVALID_MESSAGE,
+        ] {
+            assert!(!message.contains("SECRET"));
+            assert!(message.contains("retry") || message.contains("Review"));
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_persistence_migrations_restart_recovery_and_isolation() {
+        let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
+            eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; PostgreSQL integration coverage was not run.");
+            return;
+        };
+        let admin_options: PgConnectOptions = url.parse().expect("invalid test admin URL");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(admin_options.clone())
+            .await
+            .expect("connect test admin database");
+        let database = format!(
+            "jobfinder_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        assert!(database.starts_with("jobfinder_test_"));
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .expect("create disposable database");
+        let target_options = admin_options.database(&database);
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect_with(target_options.clone())
+            .await
+            .expect("connect disposable database");
+        let exercise_pool = pool.clone();
+        let exercise_options = target_options.clone();
+        let outcome = tokio::spawn(async move {
+            // A broken migration ledger is visible as failure; removing only this
+            // disposable obstruction lets the same embedded migration recover.
+            exercise_pool
+                .execute("CREATE TABLE _sqlx_migrations (version BIGINT)")
+                .await
+                .unwrap();
+            assert!(MIGRATOR.run(&exercise_pool).await.is_err());
+            exercise_pool
+                .execute("DROP TABLE _sqlx_migrations")
+                .await
+                .unwrap();
+            MIGRATOR.run(&exercise_pool).await.unwrap();
+            MIGRATOR.run(&exercise_pool).await.unwrap();
+
+            let first = create_evaluation(
+                &exercise_pool,
+                CreateEvaluationRequest {
+                    posting: "immutable posting one".into(),
+                    snapshots: vec![snapshot("C:\\source\\cv.bin", &[0, 255, 1])],
+                },
+            )
+            .await
+            .unwrap();
+            let second = create_evaluation(
+                &exercise_pool,
+                CreateEvaluationRequest {
+                    posting: "posting two".into(),
+                    snapshots: vec![snapshot("C:\\source\\notes.md", b"notes")],
+                },
+            )
+            .await
+            .unwrap();
+            let first_run = append_run(&exercise_pool, run(&first.id, None))
+                .await
+                .unwrap();
+            let second_run = append_run(&exercise_pool, run(&first.id, Some(first_run.id.clone())))
+                .await
+                .unwrap();
+            assert_eq!(
+                second_run.prior_run_id.as_deref(),
+                Some(first_run.id.as_str())
+            );
+            let other_run = append_run(&exercise_pool, run(&second.id, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                append_run(&exercise_pool, run(&second.id, Some(first_run.id.clone())))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "conflict"
+            );
+            let mut missing_prior = run(&first.id, Some("9223372036854775807".into()));
+            missing_prior.diagnostics.clear();
+            assert_eq!(
+                append_run(&exercise_pool, missing_prior)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "conflict"
+            );
+
+            let first_number = id(&first.id).unwrap();
+            assert!(
+                sqlx::query("UPDATE evaluations SET posting = 'changed' WHERE id = $1")
+                    .bind(first_number)
+                    .execute(&exercise_pool)
+                    .await
+                    .is_err()
+            );
+            assert!(sqlx::query(
+                "UPDATE source_snapshots SET content = '\\x00' WHERE evaluation_id = $1"
+            )
+            .bind(first_number)
+            .execute(&exercise_pool)
+            .await
+            .is_err());
+            assert!(
+                sqlx::query("UPDATE runs SET prompt = 'changed' WHERE id = $1")
+                    .bind(id(&first_run.id).unwrap())
+                    .execute(&exercise_pool)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                sqlx::query("UPDATE diagnostics SET content = '\\x00' WHERE run_id = $1")
+                    .bind(id(&first_run.id).unwrap())
+                    .execute(&exercise_pool)
+                    .await
+                    .is_err()
+            );
+
+            exercise_pool.close().await;
+            let restarted = connect_with_options(exercise_options).await.unwrap();
+            let loaded = load_evaluation(&restarted, &first.id).await.unwrap();
+            assert_eq!(loaded.posting, "immutable posting one");
+            assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
+            assert_eq!(loaded.runs.len(), 2);
+            assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
+            delete_evaluation(&restarted, &first.id).await.unwrap();
+            assert_eq!(
+                load_evaluation(&restarted, &first.id)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "not_found"
+            );
+            let preserved = load_evaluation(&restarted, &second.id).await.unwrap();
+            assert_eq!(preserved.posting, "posting two");
+            assert_eq!(preserved.runs[0].id, other_run.id);
+            restarted.close().await;
+        })
+        .await;
+        pool.close().await;
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .expect("drop only the generated disposable database");
+        admin.close().await;
+        outcome.expect("PostgreSQL integration assertions failed");
+    }
+}

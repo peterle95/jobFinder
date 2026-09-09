@@ -199,10 +199,16 @@ async fn database_rejects_remote_urls_and_missing_secrets_before_io() {
     config.db_host = "localhost".into();
     config.password_env = format!("JOBFINDER_MISSING_{}", std::process::id());
     assert_eq!(postgres(Some(&config)).await.status, "missing");
+    assert_eq!(migrations(Some(&config)).await.status, "missing");
     config.password_env = "not a variable:SECRET".into();
     assert_eq!(postgres(Some(&config)).await.status, "invalid");
-    assert_eq!(migrations().status, "pending");
-    assert!(migrations().message.contains("#10"));
+    let migration = migrations(Some(&config)).await;
+    assert_eq!(migration.status, "invalid");
+    assert!(!serde_json::to_string(&migration)
+        .unwrap()
+        .contains("SECRET"));
+    assert_eq!(migrations(None).await.status, "missing");
+    assert!(migrations(None).await.message.contains("automatically"));
 }
 
 #[tokio::test]

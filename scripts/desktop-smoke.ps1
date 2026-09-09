@@ -47,14 +47,14 @@ try {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
             $names = @($elements | ForEach-Object { $_.Current.Name })
-            if (($names -contains 'Make yourself at home') -and ($names -match 'Domain schema and migrations are not delivered')) { break }
+            if (($names -contains 'Make yourself at home') -and ($names -match 'Save valid local settings before verifying Evaluation storage')) { break }
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
     foreach ($expected in @('Make yourself at home', 'Save & check setup', 'Obsidian repository', 'OpenCode working directory', 'Career-material files')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
-    foreach ($expected in @('No saved configuration', 'OpenCode executable was not found', 'Save valid local settings', 'Domain schema and migrations are not delivered')) {
+    foreach ($expected in @('No saved configuration', 'OpenCode executable was not found', 'Save valid local settings before checking PostgreSQL', 'Save valid local settings before verifying Evaluation storage')) {
         if (-not ($names -match [regex]::Escape($expected))) { throw "First-run diagnostic missing: $expected" }
     }
     if (Test-Path -LiteralPath (Join-Path $configDirectory 'config.json')) {

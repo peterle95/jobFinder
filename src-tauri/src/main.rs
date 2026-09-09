@@ -2,6 +2,7 @@
 
 mod setup;
 mod sources;
+mod storage;
 
 use setup::{Config, Diagnostic, Loaded, Store};
 use tauri::Manager;
@@ -19,14 +20,12 @@ fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
 #[tauri::command]
 async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    let (opencode, postgres) =
-        tokio::join!(setup::opencode(), setup::postgres(loaded.config.as_ref()));
-    Ok(vec![
-        loaded.diagnostic,
-        opencode,
-        postgres,
-        setup::migrations(),
-    ])
+    let (opencode, postgres, migrations) = tokio::join!(
+        setup::opencode(),
+        setup::postgres(loaded.config.as_ref()),
+        setup::migrations(loaded.config.as_ref())
+    );
+    Ok(vec![loaded.diagnostic, opencode, postgres, migrations])
 }
 
 #[tauri::command]
@@ -45,6 +44,82 @@ fn snapshot_sources(
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>(),
     )
+}
+
+async fn configured_pool(store: &Store) -> Result<sqlx::PgPool, storage::StorageError> {
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid local configuration before using Evaluation storage.",
+    })?;
+    storage::connect(&config).await
+}
+
+#[tauri::command]
+async fn create_evaluation(
+    posting: String,
+    paths: Vec<String>,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::Evaluation, storage::StorageError> {
+    storage::validate_submission(&posting, paths.len())?;
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid source boundary before creating an Evaluation.",
+    })?;
+    let snapshots = sources::snapshot(
+        &config,
+        &paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|error| storage::StorageError {
+        code: error.code,
+        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
+    })?;
+    let pool = storage::connect(&config).await?;
+    let result = storage::create_evaluation(
+        &pool,
+        storage::CreateEvaluationRequest {
+            posting,
+            snapshots: snapshots.into_iter().map(Into::into).collect(),
+        },
+    )
+    .await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn persist_run(
+    request: storage::PersistRunRequest,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::Run, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::append_run(&pool, request).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn load_evaluation(
+    evaluation_id: String,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::Evaluation, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::load_evaluation(&pool, &evaluation_id).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn delete_evaluation(
+    evaluation_id: String,
+    store: tauri::State<'_, Store>,
+) -> Result<(), storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::delete_evaluation(&pool, &evaluation_id).await;
+    pool.close().await;
+    result
 }
 
 fn main() {
@@ -67,7 +142,11 @@ fn main() {
             load_config,
             save_config,
             run_diagnostics,
-            snapshot_sources
+            snapshot_sources,
+            create_evaluation,
+            persist_run,
+            load_evaluation,
+            delete_evaluation
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -94,7 +173,11 @@ mod tests {
                 load_config,
                 save_config,
                 run_diagnostics,
-                snapshot_sources
+                snapshot_sources,
+                create_evaluation,
+                persist_run,
+                load_evaluation,
+                delete_evaluation
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -126,7 +209,11 @@ mod tests {
         assert_eq!(checks[1]["id"], "opencode");
         assert!(checks[1]["message"].as_str().unwrap().contains("#11"));
         assert_eq!(checks[2]["status"], "missing");
-        assert_eq!(checks[3]["status"], "pending");
+        assert_eq!(checks[3]["status"], "missing");
+        assert!(checks[3]["message"]
+            .as_str()
+            .unwrap()
+            .contains("automatically"));
         let config = json!({
             "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
             "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
