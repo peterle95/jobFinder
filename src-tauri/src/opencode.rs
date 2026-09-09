@@ -15,6 +15,7 @@ use tokio::{
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub const EVALUATION_PROMPT_VERSION: &str = "evaluation.v1";
+pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
 pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
 // ponytail: fixed status coefficients; per-criterion model only if thresholds matter.
 const SCORE_MEETS: f64 = 1.0;
@@ -129,6 +130,7 @@ pub struct RunOutput {
     pub resolved_model: Option<String>,
     pub effort: Option<String>,
     pub report: Option<Value>,
+    pub documents: Option<Vec<GeneratedDocumentOutput>>,
     #[serde(skip_serializing)]
     pub diagnostics: Vec<RunDiagnostic>,
 }
@@ -149,7 +151,15 @@ struct FinalPayload {
     contract_version: String,
     resolved_model: String,
     effort: String,
-    report: Report,
+    report: Option<Report>,
+    documents: Option<Vec<GeneratedDocumentOutput>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratedDocumentOutput {
+    pub kind: String,
+    pub content: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -349,13 +359,18 @@ impl ContractState {
             self.failure.get_or_insert("malformed_output");
             return;
         };
+        let valid_result = match (&payload.report, &payload.documents) {
+            (Some(report), None) => valid_report(report, &self.source_paths),
+            (None, Some(documents)) => valid_documents(documents),
+            _ => false,
+        };
         if payload.contract_version != CONTRACT_VERSION {
             self.failure.get_or_insert("incompatible_output");
         } else if payload.resolved_model.trim().is_empty()
             || payload.resolved_model.len() > 256
             || payload.effort.trim().is_empty()
             || payload.effort.len() > 128
-            || !valid_report(&payload.report, &self.source_paths)
+            || !valid_result
             || self.final_payload.is_some()
         {
             self.failure.get_or_insert("malformed_output");
@@ -363,6 +378,21 @@ impl ContractState {
             self.final_payload = Some(payload);
         }
     }
+}
+
+fn valid_documents(documents: &[GeneratedDocumentOutput]) -> bool {
+    documents.len() >= 1
+        && documents.len() <= 2
+        && documents.iter().all(|document| {
+            matches!(document.kind.as_str(), "cv" | "cover_letter")
+                && !document.content.trim().is_empty()
+                && document.content.len() <= 1024 * 1024
+        })
+        && documents.iter().enumerate().all(|(index, document)| {
+            documents[..index]
+                .iter()
+                .all(|prior| prior.kind != document.kind)
+        })
 }
 
 fn valid_report(report: &Report, source_paths: &[String]) -> bool {
@@ -735,6 +765,50 @@ pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, St
     prompt
 }
 
+/// Fixed prompt for Generated Documents. It passes a compact accepted-report
+/// summary and frozen relative filenames; OpenCode must read only the
+/// temporary frozen files and return Markdown in the document envelope.
+pub fn documents_prompt(
+    posting: &str,
+    accepted_report: &Value,
+    frozen_dir: &str,
+    sources: &[(String, String)],
+    kinds: &[String],
+) -> String {
+    let accepted_report = serde_json::json!({
+        "score": accepted_report.get("score"),
+        "recommendation": accepted_report.get("recommendation"),
+        "strengths": accepted_report.get("strengths"),
+        "gaps": accepted_report.get("gaps"),
+        "uncertainty": accepted_report.get("uncertainty"),
+        "conflicts": accepted_report.get("conflicts"),
+        "actions": accepted_report.get("actions"),
+    });
+    let mut prompt = String::from(
+        "Generate application documents from the accepted Evaluation. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
+    );
+    prompt.push_str("Prompt version: ");
+    prompt.push_str(DOCUMENTS_PROMPT_VERSION);
+    prompt.push('\n');
+    prompt.push_str(posting);
+    prompt.push_str("\nAccepted report:\n");
+    prompt.push_str(&accepted_report.to_string());
+    prompt.push_str("\nFrozen directory:\n");
+    prompt.push_str(frozen_dir);
+    prompt.push_str("\nFrozen files (relative filenames):\n");
+    for (_, frozen) in sources {
+        prompt.push_str(frozen);
+        prompt.push('\n');
+    }
+    prompt.push_str("Requested document kinds:\n");
+    for kind in kinds {
+        prompt.push_str("- ");
+        prompt.push_str(kind);
+        prompt.push('\n');
+    }
+    prompt
+}
+
 /// Deterministic host-side aggregation: meets=1, partially_meets=0.5, all
 /// other statuses contribute 0. Score is round(sum(weight * coefficient)).
 pub fn aggregated_score(report: &Value) -> Option<u8> {
@@ -836,11 +910,27 @@ fn fake_report(source_paths: &[String]) -> Value {
     }
 }
 
-fn fake_output(source_paths: &[String], mode: &str) -> RunOutput {
+fn fake_output(source_paths: &[String], mode: &str, prompt: &str) -> RunOutput {
     if mode == "failure" {
         return failed_output("process_failed", Some(1), Vec::new());
     }
-    let report = fake_report(source_paths);
+    let documents = if prompt.contains("Requested document kinds:") {
+        Some(
+            ["cv", "cover_letter"]
+                .into_iter()
+                .filter(|kind| prompt.contains(&format!("- {kind}\n")))
+                .map(|kind| GeneratedDocumentOutput {
+                    kind: kind.into(),
+                    content: format!(
+                        "# Fake {}\n\nGenerated from frozen snapshots.",
+                        kind.replace('_', " ")
+                    ),
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
     RunOutput {
         contract_version: CONTRACT_VERSION,
         lifecycle: "completed",
@@ -848,7 +938,8 @@ fn fake_output(source_paths: &[String], mode: &str) -> RunOutput {
         exit_code: Some(0),
         resolved_model: Some("fake-model".into()),
         effort: Some("low".into()),
-        report: Some(report),
+        report: documents.is_none().then(|| fake_report(source_paths)),
+        documents,
         diagnostics: vec![RunDiagnostic {
             stream: "stdout",
             content: b"fake".to_vec(),
@@ -960,7 +1051,7 @@ where
     // sets JOBFINDER_FAKE_OPENCODE; E2E tests set success/failure.
     if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
         if mode == "success" || mode == "failure" {
-            let output = fake_output(&source_paths, &mode);
+            let output = fake_output(&source_paths, &mode, prompt);
             publish(event(RunEventDetail::Activity {
                 timestamp: 0,
                 activity: "text",
@@ -977,6 +1068,7 @@ where
                 resolved_model: None,
                 effort: None,
                 report: None,
+                documents: None,
                 diagnostics: Vec::new(),
             };
             publish(finished_event(&output));
@@ -991,7 +1083,7 @@ where
             tokio::time::sleep(Duration::from_millis(25)).await;
             // Test seam: emulate a non-cooperative process that reports a
             // valid result after cancellation was requested.
-            let output = fake_output(&source_paths, "success");
+            let output = fake_output(&source_paths, "success", prompt);
             publish(finished_event(&output));
             return Ok(output);
         }
@@ -1101,16 +1193,26 @@ fn finish(
     } else {
         None
     };
+    let (resolved_model, effort, report, documents) = match payload {
+        Some(payload) => (
+            Some(payload.resolved_model),
+            Some(payload.effort),
+            payload
+                .report
+                .map(|report| serde_json::to_value(report).unwrap()),
+            payload.documents,
+        ),
+        None => (None, None, None, None),
+    };
     RunOutput {
         contract_version: CONTRACT_VERSION,
         lifecycle,
         outcome,
         exit_code,
-        resolved_model: payload
-            .as_ref()
-            .map(|payload| payload.resolved_model.clone()),
-        effort: payload.as_ref().map(|payload| payload.effort.clone()),
-        report: payload.map(|payload| serde_json::to_value(payload.report).unwrap()),
+        resolved_model,
+        effort,
+        report,
+        documents,
         diagnostics,
     }
 }
@@ -1124,6 +1226,7 @@ pub fn cancelled_output(diagnostics: Vec<RunDiagnostic>) -> RunOutput {
         resolved_model: None,
         effort: None,
         report: None,
+        documents: None,
         diagnostics,
     }
 }
@@ -1141,6 +1244,7 @@ fn failed_output(
         resolved_model: None,
         effort: None,
         report: None,
+        documents: None,
         diagnostics,
     }
 }
@@ -1261,6 +1365,18 @@ mod tests {
         })
     }
 
+    fn documents_payload() -> Value {
+        json!({
+            "contractVersion": CONTRACT_VERSION,
+            "resolvedModel": "provider/model",
+            "effort": "high",
+            "documents": [
+                { "kind": "cv", "content": "# CV" },
+                { "kind": "cover_letter", "content": "# Letter" }
+            ]
+        })
+    }
+
     #[test]
     fn invocation_is_pinned_uses_the_saved_directory_and_keeps_prompt_off_arguments() {
         let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"));
@@ -1353,6 +1469,29 @@ mod tests {
         .to_string()]);
         let incomplete = fixture_output(&[missing_model], &[], Some(0), false);
         assert_eq!(incomplete.outcome, "malformed_output");
+    }
+
+    #[test]
+    fn document_final_payload_requires_one_bounded_unique_documents_envelope() {
+        let output = fixture_output(
+            &[run_events(&[documents_payload().to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(output.lifecycle, "completed");
+        assert_eq!(output.documents.as_ref().unwrap().len(), 2);
+        assert!(output.report.is_none());
+
+        let mut both = documents_payload();
+        both["report"] = payload(CONTRACT_VERSION)["report"].clone();
+        let output = fixture_output(&[run_events(&[both.to_string()])], &[], Some(0), false);
+        assert_eq!(output.outcome, "malformed_output");
+
+        let mut duplicate = documents_payload();
+        duplicate["documents"][1]["kind"] = json!("cv");
+        let output = fixture_output(&[run_events(&[duplicate.to_string()])], &[], Some(0), false);
+        assert_eq!(output.outcome, "malformed_output");
     }
 
     #[test]
@@ -1645,5 +1784,35 @@ mod tests {
         assert!(prompt.contains("snapshot-0.bin"));
         assert!(prompt.contains("unknown"));
         assert!(prompt.contains("protected") || prompt.contains("Do not consider"));
+    }
+
+    #[test]
+    fn documents_prompt_uses_only_frozen_snapshots_and_requests_exact_kinds() {
+        let source_path = r"C:\career\profile.md";
+        let prompt = documents_prompt(
+            "posting",
+            &json!({
+                "score": 100,
+                "recommendation": "Strong match",
+                "criteria": [{ "evidence": [{ "source": source_path }] }],
+                "strengths": ["Relevant delivery"],
+                "gaps": [],
+                "uncertainty": [],
+                "conflicts": [],
+                "actions": []
+            }),
+            "C:\\work\\jobfinder-frozen-documents-1",
+            &[(source_path.into(), "snapshot-0.bin".into())],
+            &["cv".into(), "cover_letter".into()],
+        );
+        assert!(prompt.contains("Use only the frozen files"));
+        assert!(prompt.contains("Do not write"));
+        assert!(prompt.contains("- cv"));
+        assert!(prompt.contains("- cover_letter"));
+        assert!(prompt.contains("Do not include report"));
+        assert!(!prompt.contains(source_path));
+        assert!(prompt.contains("snapshot-0.bin"));
+        assert!(!prompt.contains("\"criteria\""));
+        assert!(!prompt.contains("\"source\""));
     }
 }

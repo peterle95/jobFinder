@@ -107,7 +107,7 @@ test('starts an Evaluation from the posting and renders the accepted report with
   };
   const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
-    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }] };
+    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
@@ -188,8 +188,8 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
   const failed = { id: '4', title: 'Failed posting', lifecycle: 'failed', createdAt: '2026-09-06T12:00:00Z', score: null, recommendation: null };
   const active = { id: '5', title: 'Active posting', lifecycle: 'submitted', createdAt: '2026-09-05T12:00:00Z', score: null, recommendation: null };
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
-  const acceptedLoaded = { ...accepted, posting: 'Accepted posting', acceptedReport, snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'accepted-model', effort: 'low' }] };
-  const loaded = { ...incomplete, posting: 'Incomplete posting', acceptedReport: null, snapshots: [], runs: [{ id: '2', lifecycle: 'incomplete', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }] };
+  const acceptedLoaded = { ...accepted, posting: 'Accepted posting', acceptedReport, snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'accepted-model', effort: 'low' }], documents: [] };
+  const loaded = { ...incomplete, posting: 'Incomplete posting', acceptedReport: null, snapshots: [], runs: [{ id: '2', lifecycle: 'incomplete', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
@@ -215,4 +215,65 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
   expect(screen.queryByText('Accepted excerpt.')).toBeNull();
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Incomplete posting');
   expect(screen.getByLabelText('Run history').textContent).toContain('fake-model');
+});
+
+test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
+  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
+  const second = { id: '2', title: 'Second posting', lifecycle: 'accepted', createdAt: '2026-09-08T12:00:00Z', score: 92, recommendation: 'Strong match' };
+  const firstDocument = { id: '11', kind: 'cv', generatedContent: '# Generated CV', content: '# Edited CV', updatedAt: 'now' };
+  const secondDocument = { id: '22', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' };
+  const run = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' };
+  const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
+  let rejectFirstGeneration: (error: Error) => void = () => {};
+  const clipboard = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') return [first, second];
+    if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
+      ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
+    if (command === 'save_generated_document') return { ...firstDocument, content: (args as { content: string }).content };
+    if (command === 'generate_documents') {
+      const request = (args as { request: { evaluationId: string; kinds: string[]; replaceExisting: boolean } }).request;
+      if (request.evaluationId === first.id && request.kinds.includes('cover_letter') && !request.replaceExisting) {
+        return new Promise<Array<typeof firstDocument>>((_, reject) => { rejectFirstGeneration = reject; });
+      }
+      if (!request.replaceExisting) throw new Error('protected');
+      return [{ ...firstDocument, generatedContent: '# Replacement CV', content: '# Replacement CV' }];
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluation history' });
+  fireEvent.click(screen.getByRole('button', { name: /first posting/i }));
+  expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
+  expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
+  expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
+  await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Local edit'));
+  expect(screen.getByText('CV copied.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByText(/Existing generated content is protected/);
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: false } });
+  fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await waitFor(() => expect((screen.getByRole('button', { name: /second posting/i }) as HTMLButtonElement).disabled).toBe(true));
+  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
+  rejectFirstGeneration(new Error('protected'));
+  await screen.findByRole('button', { name: 'Replace cover letter' });
+  fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
+  expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
+  expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
 });

@@ -16,6 +16,8 @@ const CONNECTION_MESSAGE: &str = "Local Evaluation storage is unavailable. Start
 const MIGRATION_MESSAGE: &str = "The Evaluation schema could not be verified or migrated. Back up the local database, verify schema ownership and free disk space, then retry; migrations only move forward.";
 const OPERATION_MESSAGE: &str = "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.";
 const INVALID_MESSAGE: &str = "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.";
+const DOCUMENT_EXISTS_MESSAGE: &str = "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.";
+const DOCUMENT_OWNER_MESSAGE: &str = "The requested Generated Document does not belong to this Evaluation. Reload local history and retry.";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StorageError {
@@ -47,6 +49,20 @@ pub struct PersistRunRequest {
 pub struct DiagnosticInput {
     pub kind: String,
     pub content: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerateDocumentsRequest {
+    pub evaluation_id: String,
+    pub kinds: Vec<String>,
+    pub replace_existing: bool,
+}
+
+#[derive(Debug)]
+pub struct GeneratedDocumentInput {
+    pub kind: String,
+    pub content: String,
 }
 
 #[derive(Debug)]
@@ -82,6 +98,7 @@ pub struct Evaluation {
     pub created_at: String,
     pub snapshots: Vec<Snapshot>,
     pub runs: Vec<Run>,
+    pub documents: Vec<GeneratedDocument>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +148,16 @@ pub struct RunDiagnostic {
     pub recorded_at: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedDocument {
+    pub id: String,
+    pub kind: String,
+    pub generated_content: String,
+    pub content: String,
+    pub updated_at: String,
+}
+
 pub fn validate_submission(posting: &str, snapshot_count: usize) -> Result<(), StorageError> {
     if posting.trim().is_empty() || posting.len() > 1024 * 1024 || snapshot_count > 64 {
         return Err(error("invalid", INVALID_MESSAGE));
@@ -144,6 +171,58 @@ fn id(value: &str) -> Result<i64, StorageError> {
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| error("invalid", INVALID_MESSAGE))
+}
+
+fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {
+    let mut unique = Vec::with_capacity(2);
+    for kind in kinds {
+        if !matches!(kind.as_str(), "cv" | "cover_letter") {
+            return Err(error("invalid", INVALID_MESSAGE));
+        }
+        if !unique.contains(kind) {
+            unique.push(kind.clone());
+        }
+    }
+    if unique.is_empty() || unique.len() > 2 {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok(unique)
+}
+
+pub fn validate_generate_documents_request(
+    request: &GenerateDocumentsRequest,
+) -> Result<(i64, Vec<String>), StorageError> {
+    Ok((id(&request.evaluation_id)?, validate_kinds(&request.kinds)?))
+}
+
+fn validate_document_inputs(
+    documents: &[GeneratedDocumentInput],
+) -> Result<Vec<String>, StorageError> {
+    let kinds = validate_kinds(
+        &documents
+            .iter()
+            .map(|document| document.kind.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    if kinds.len() != documents.len()
+        || documents.iter().any(|document| {
+            document.content.trim().is_empty() || document.content.len() > 1024 * 1024
+        })
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok(kinds)
+}
+
+fn validate_document_edit(
+    evaluation_id: &str,
+    document_id: &str,
+    content: &str,
+) -> Result<(i64, i64), StorageError> {
+    if content.len() > 1024 * 1024 {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    Ok((id(evaluation_id)?, id(document_id)?))
 }
 
 fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
@@ -322,6 +401,7 @@ pub async fn create_evaluation(
         created_at,
         snapshots,
         runs: Vec::new(),
+        documents: Vec::new(),
     })
 }
 
@@ -472,6 +552,106 @@ pub async fn append_run_and_set_evaluation(
     Ok(run)
 }
 
+pub async fn generated_documents_exist(
+    pool: &PgPool,
+    evaluation_id: &str,
+    kinds: &[String],
+) -> Result<bool, StorageError> {
+    let evaluation_id = id(evaluation_id)?;
+    let kinds = validate_kinds(kinds)?;
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2))",
+    )
+    .bind(evaluation_id)
+    .bind(kinds)
+    .fetch_one(pool)
+    .await
+    .map_err(operation_error)
+}
+
+pub async fn persist_generated_documents(
+    pool: &PgPool,
+    evaluation_id: &str,
+    documents: Vec<GeneratedDocumentInput>,
+    replace_existing: bool,
+) -> Result<Vec<GeneratedDocument>, StorageError> {
+    let evaluation_id = id(evaluation_id)?;
+    let kinds = validate_document_inputs(&documents)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    let accepted = sqlx::query(
+        "SELECT id FROM evaluations WHERE id = $1 AND lifecycle = 'accepted' AND accepted_report IS NOT NULL FOR UPDATE",
+    )
+    .bind(evaluation_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(operation_error)?
+    .is_some();
+    if !accepted {
+        return Err(error(
+            "conflict",
+            "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
+        ));
+    }
+    if !replace_existing
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2))",
+        )
+        .bind(evaluation_id)
+        .bind(&kinds)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(operation_error)?
+    {
+        return Err(error("conflict", DOCUMENT_EXISTS_MESSAGE));
+    }
+    let mut persisted = Vec::with_capacity(documents.len());
+    for document in documents {
+        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, $2, $3, $3) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
+            .bind(evaluation_id)
+            .bind(&document.kind)
+            .bind(&document.content)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(operation_error)?;
+        persisted.push(GeneratedDocument {
+            id: row.get(0),
+            kind: row.get(1),
+            generated_content: row.get(2),
+            content: row.get(3),
+            updated_at: row.get(4),
+        });
+    }
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(persisted)
+}
+
+pub async fn save_generated_document(
+    pool: &PgPool,
+    evaluation_id: &str,
+    document_id: &str,
+    content: String,
+) -> Result<GeneratedDocument, StorageError> {
+    let (evaluation_id, document_id) =
+        validate_document_edit(evaluation_id, document_id, &content)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text")
+        .bind(content)
+        .bind(document_id)
+        .bind(evaluation_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(operation_error)?
+        .ok_or_else(|| error("not_found", DOCUMENT_OWNER_MESSAGE))?;
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(GeneratedDocument {
+        id: row.get(0),
+        kind: row.get(1),
+        generated_content: row.get(2),
+        content: row.get(3),
+        updated_at: row.get(4),
+    })
+}
+
 pub async fn load_evaluation(
     pool: &PgPool,
     evaluation_id: &str,
@@ -524,6 +704,11 @@ pub async fn load_evaluation(
                 .collect(),
         });
     }
+    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
+        .bind(evaluation_id)
+        .fetch_all(pool)
+        .await
+        .map_err(operation_error)?;
     Ok(Evaluation {
         id: row.get(0),
         posting: row.get(1),
@@ -541,6 +726,16 @@ pub async fn load_evaluation(
             })
             .collect(),
         runs,
+        documents: document_rows
+            .into_iter()
+            .map(|document| GeneratedDocument {
+                id: document.get(0),
+                kind: document.get(1),
+                generated_content: document.get(2),
+                content: document.get(3),
+                updated_at: document.get(4),
+            })
+            .collect(),
     })
 }
 
@@ -640,6 +835,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generated_document_requests_and_edits_are_bounded_and_redacted() {
+        let request = GenerateDocumentsRequest {
+            evaluation_id: "1".into(),
+            kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
+            replace_existing: false,
+        };
+        assert_eq!(
+            validate_generate_documents_request(&request).unwrap().1,
+            vec!["cv", "cover_letter"]
+        );
+        let invalid = GenerateDocumentsRequest {
+            kinds: vec!["letter-SECRET".into()],
+            ..request
+        };
+        assert_eq!(
+            validate_generate_documents_request(&invalid)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        assert!(validate_document_edit("1", "2", "").is_ok());
+        assert_eq!(
+            validate_document_edit("1", "2", &"x".repeat(1024 * 1024 + 1))
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+    }
+
     #[tokio::test]
     async fn postgres_persistence_migrations_restart_recovery_and_isolation() {
         let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
@@ -716,9 +941,14 @@ mod tests {
             )
             .await
             .unwrap();
-            let first_run = append_run(&exercise_pool, run(&first.id, None))
-                .await
-                .unwrap();
+            let first_run = append_run_and_set_evaluation(
+                &exercise_pool,
+                run(&first.id, None),
+                "accepted",
+                Some(serde_json::json!({"score": 100})),
+            )
+            .await
+            .unwrap();
             let second_run = append_run(&exercise_pool, run(&first.id, Some(first_run.id.clone())))
                 .await
                 .unwrap();
@@ -744,6 +974,69 @@ mod tests {
                     .unwrap_err()
                     .code,
                 "conflict"
+            );
+
+            let persisted = persist_generated_documents(
+                &exercise_pool,
+                &first.id,
+                vec![GeneratedDocumentInput {
+                    kind: "cv".into(),
+                    content: "generated CV".into(),
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+            let edited = save_generated_document(
+                &exercise_pool,
+                &first.id,
+                &persisted[0].id,
+                "edited CV".into(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited.content, "edited CV");
+            assert_eq!(
+                persist_generated_documents(
+                    &exercise_pool,
+                    &first.id,
+                    vec![GeneratedDocumentInput {
+                        kind: "cv".into(),
+                        content: "generated CV retry".into(),
+                    }],
+                    false,
+                )
+                .await
+                .unwrap_err()
+                .code,
+                "conflict"
+            );
+            let after_conflict = load_evaluation(&exercise_pool, &first.id).await.unwrap();
+            assert_eq!(after_conflict.documents[0].content, "edited CV");
+            let replaced = persist_generated_documents(
+                &exercise_pool,
+                &first.id,
+                vec![GeneratedDocumentInput {
+                    kind: "cv".into(),
+                    content: "replacement CV".into(),
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(replaced[0].generated_content, "replacement CV");
+            assert_eq!(replaced[0].content, "replacement CV");
+            assert_eq!(
+                save_generated_document(
+                    &exercise_pool,
+                    &second.id,
+                    &replaced[0].id,
+                    "cross-evaluation edit".into(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+                "not_found"
             );
 
             let first_number = id(&first.id).unwrap();
@@ -783,6 +1076,12 @@ mod tests {
             assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
             assert_eq!(loaded.runs.len(), 2);
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
+            assert_eq!(loaded.documents.len(), 1);
+            assert_eq!(loaded.documents[0].kind, "cv");
+            assert_eq!(loaded.documents[0].generated_content, "replacement CV");
+            assert_eq!(loaded.documents[0].content, "replacement CV");
+            let reloaded_second = load_evaluation(&restarted, &second.id).await.unwrap();
+            assert!(reloaded_second.documents.is_empty());
             delete_evaluation(&restarted, &first.id).await.unwrap();
             assert_eq!(
                 load_evaluation(&restarted, &first.id)
@@ -794,6 +1093,7 @@ mod tests {
             let preserved = load_evaluation(&restarted, &second.id).await.unwrap();
             assert_eq!(preserved.posting, "posting two");
             assert_eq!(preserved.runs[0].id, other_run.id);
+            assert!(preserved.documents.is_empty());
             restarted.close().await;
         })
         .await;

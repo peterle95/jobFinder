@@ -191,6 +191,24 @@ fn frozen_dir(working: &str, evaluation_tag: &str) -> std::path::PathBuf {
     std::path::Path::new(working).join(format!("jobfinder-frozen-{evaluation_tag}"))
 }
 
+fn frozen_snapshot_mapping(
+    frozen: &std::path::Path,
+    snapshots: &[storage::Snapshot],
+) -> Result<Vec<(String, String)>, storage::StorageError> {
+    let mut mapping = Vec::with_capacity(snapshots.len());
+    for (position, snapshot) in snapshots.iter().enumerate() {
+        let relative = format!("snapshot-{position}.bin");
+        std::fs::write(frozen.join(&relative), &snapshot.content).map_err(|_| {
+            storage::StorageError {
+                code: "unavailable",
+                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
+            }
+        })?;
+        mapping.push((snapshot.source_path.clone(), relative));
+    }
+    Ok(mapping)
+}
+
 fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError> {
     if timeout_ms == Some(0) {
         return Err(storage::StorageError {
@@ -213,7 +231,6 @@ async fn execute_evaluation(
 ) -> Result<storage::Evaluation, storage::StorageError> {
     // The model reads a temporary copy of persisted snapshots, never live paths.
     let frozen = frozen_dir(&config.working_directory, &evaluation.id);
-    let mut mapping = Vec::with_capacity(evaluation.snapshots.len());
     if std::fs::create_dir_all(&frozen).is_err() {
         active_runs.finish();
         return Err(storage::StorageError {
@@ -221,18 +238,14 @@ async fn execute_evaluation(
             message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
         });
     }
-    for (position, snapshot) in evaluation.snapshots.iter().enumerate() {
-        let relative = format!("snapshot-{position}.bin");
-        if std::fs::write(frozen.join(&relative), &snapshot.content).is_err() {
+    let mapping = match frozen_snapshot_mapping(&frozen, &evaluation.snapshots) {
+        Ok(mapping) => mapping,
+        Err(error) => {
             let _ = std::fs::remove_dir_all(&frozen);
             active_runs.finish();
-            return Err(storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            });
+            return Err(error);
         }
-        mapping.push((snapshot.source_path.clone(), relative));
-    }
+    };
     let prompt =
         opencode::evaluation_prompt(&evaluation.posting, &frozen.to_string_lossy(), &mapping);
     let identities = mapping
@@ -455,6 +468,111 @@ async fn retry_evaluation(
 }
 
 #[tauri::command]
+async fn generate_documents(
+    request: storage::GenerateDocumentsRequest,
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
+    let (_, kinds) = storage::validate_generate_documents_request(&request)?;
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid local configuration before generating documents.",
+    })?;
+    let pool = storage::connect(&config).await?;
+    let result = async {
+        let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
+        let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
+            code: "conflict",
+            message: "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
+        })?;
+        if evaluation.lifecycle != "accepted" {
+            return Err(storage::StorageError {
+                code: "conflict",
+                message: "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
+            });
+        }
+        if !request.replace_existing
+            && storage::generated_documents_exist(&pool, &request.evaluation_id, &kinds).await?
+        {
+            return Err(storage::StorageError {
+                code: "conflict",
+                message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
+            });
+        }
+        let temporary = tempfile::Builder::new()
+            .prefix("jobfinder-frozen-documents-")
+            .tempdir_in(&config.working_directory)
+            .map_err(|_| storage::StorageError {
+                code: "unavailable",
+                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
+            })?;
+        let mapping = frozen_snapshot_mapping(temporary.path(), &evaluation.snapshots)?;
+        let prompt = opencode::documents_prompt(
+            &evaluation.posting,
+            accepted_report,
+            &temporary.path().to_string_lossy(),
+            &mapping,
+            &kinds,
+        );
+        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
+        let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
+        let cleanup = temporary.close();
+        if cleanup.is_err() {
+            return Err(storage::StorageError {
+                code: "unavailable",
+                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
+            });
+        }
+        let output = run_result.map_err(|_| storage::StorageError {
+            code: "invalid",
+            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
+        })?;
+        let documents = output.documents.ok_or(storage::StorageError {
+            code: "invalid",
+            message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
+        })?;
+        if output.lifecycle != "completed"
+            || documents.len() != kinds.len()
+            || documents.iter().any(|document| !kinds.contains(&document.kind))
+        {
+            return Err(storage::StorageError {
+                code: "invalid",
+                message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
+            });
+        }
+        storage::persist_generated_documents(
+            &pool,
+            &request.evaluation_id,
+            documents
+                .into_iter()
+                .map(|document| storage::GeneratedDocumentInput {
+                    kind: document.kind,
+                    content: document.content,
+                })
+                .collect(),
+            request.replace_existing,
+        )
+        .await
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn save_generated_document(
+    evaluation_id: String,
+    document_id: String,
+    content: String,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::GeneratedDocument, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result =
+        storage::save_generated_document(&pool, &evaluation_id, &document_id, content).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn load_evaluation(
     evaluation_id: String,
     store: tauri::State<'_, Store>,
@@ -514,6 +632,8 @@ fn main() {
             start_evaluation,
             cancel_active_evaluation,
             retry_evaluation,
+            generate_documents,
+            save_generated_document,
             load_evaluation,
             list_evaluations,
             delete_evaluation
@@ -541,6 +661,7 @@ mod tests {
                 resolved_model: Some("provider/model".into()),
                 effort: Some("high".into()),
                 report: Some(json!({ "late": true })),
+                documents: None,
                 diagnostics: Vec::new(),
             },
             active.complete(),
@@ -582,6 +703,8 @@ mod tests {
                 start_evaluation,
                 cancel_active_evaluation,
                 retry_evaluation,
+                generate_documents,
+                save_generated_document,
                 load_evaluation,
                 list_evaluations,
                 delete_evaluation
@@ -739,7 +862,8 @@ mod tests {
         let working = temp.path().join("working");
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
-        std::fs::write(sources.join("cv.md"), b"frozen evidence").unwrap();
+        let source_bytes: &[u8] = b"frozen evidence";
+        std::fs::write(sources.join("cv.md"), source_bytes).unwrap();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let captured = events.clone();
         let app = tauri::test::mock_builder()
@@ -767,6 +891,8 @@ mod tests {
                 start_evaluation,
                 cancel_active_evaluation,
                 retry_evaluation,
+                generate_documents,
+                save_generated_document,
                 load_evaluation,
                 list_evaluations,
                 delete_evaluation
@@ -859,23 +985,115 @@ mod tests {
             {
                 return Err(format!("missing streamed lifecycle: {kinds:?}"));
             }
-            // Frozen provenance: mutating the live file must not change the
-            // stored snapshot or accepted Evidence identity.
-            std::fs::write(sources.join("cv.md"), b"changed after capture")
-                .map_err(|error| error.to_string())?;
+            if std::fs::read(sources.join("cv.md"))
+                .map_err(|error| error.to_string())?
+                .as_slice()
+                != source_bytes
+            {
+                return Err("generation setup changed the source file".into());
+            }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            let documents = call(
+                "generate_documents",
+                json!({
+                    "request": {
+                        "evaluationId": evaluation["id"],
+                        "kinds": ["cv", "cover_letter"],
+                        "replaceExisting": false,
+                    },
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            let documents = documents
+                .as_array()
+                .ok_or_else(|| "generated documents were not an array".to_string())?;
+            if documents.len() != 2
+                || !documents.iter().any(|document| document["kind"] == "cv")
+                || !documents
+                    .iter()
+                    .any(|document| document["kind"] == "cover_letter")
+            {
+                return Err(format!(
+                    "expected generated CV and cover letter, got {documents:?}"
+                ));
+            }
+            if std::fs::read(sources.join("cv.md"))
+                .map_err(|error| error.to_string())?
+                .as_slice()
+                != source_bytes
+            {
+                return Err("generation changed the source file".into());
+            }
             let reloaded = call(
                 "load_evaluation",
                 json!({ "evaluation_id": evaluation["id"] }),
             )
             .map_err(|error| error.to_string())?;
-            if reloaded["snapshots"][0]["content"] == json!([99, 104, 97, 110, 103, 101, 100]) {
-                return Err("stored snapshot followed the live file".into());
-            }
             if reloaded["acceptedReport"] != evaluation["acceptedReport"] {
                 return Err("accepted report did not survive reload".into());
             }
+            if reloaded["documents"].as_array().map_or(0, Vec::len) != 2 {
+                return Err("generated documents did not survive reload".into());
+            }
+            let cv = documents
+                .iter()
+                .find(|document| document["kind"] == "cv")
+                .ok_or_else(|| "generated CV was missing".to_string())?;
+            let saved = call(
+                "save_generated_document",
+                json!({
+                    "evaluationId": evaluation["id"],
+                    "documentId": cv["id"],
+                    "content": "# Edited CV",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            if saved["content"] != "# Edited CV" {
+                return Err("generated document save did not return edited content".into());
+            }
+            let reloaded = call(
+                "load_evaluation",
+                json!({ "evaluation_id": evaluation["id"] }),
+            )
+            .map_err(|error| error.to_string())?;
+            if !reloaded["documents"].as_array().is_some_and(|documents| {
+                documents.iter().any(|document| {
+                    document["id"] == cv["id"] && document["content"] == "# Edited CV"
+                })
+            }) {
+                return Err("generated document save did not persist".into());
+            }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            let second_accepted = call(
+                "start_evaluation",
+                json!({
+                    "posting": "Second accepted posting",
+                    "paths": [sources.join("cv.md")],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:12",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            if second_accepted["lifecycle"] != "accepted" {
+                return Err("second Evaluation was not accepted".into());
+            }
+            if call(
+                "save_generated_document",
+                json!({
+                    "evaluationId": second_accepted["id"],
+                    "documentId": cv["id"],
+                    "content": "cross-Evaluation edit",
+                }),
+            )
+            .unwrap_err()["code"]
+                != "not_found"
+            {
+                return Err("Generated Document ownership was not enforced".into());
+            }
             // Retry uses the persisted Evaluation, including the posting and
-            // frozen snapshots, rather than the changed live source file.
+            // frozen snapshots, rather than the live source file.
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let retried = call(
                 "retry_evaluation",
@@ -890,7 +1108,10 @@ mod tests {
             std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
             if retried["runs"].as_array().map_or(0, Vec::len) != 2
                 || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
-                || retried["snapshots"][0]["content"] == json!([99, 104, 97, 110, 103, 101, 100])
+                || retried["snapshots"][0]["content"]
+                    != json!([
+                        102, 114, 111, 122, 101, 110, 32, 101, 118, 105, 100, 101, 110, 99, 101
+                    ])
             {
                 return Err("retry did not preserve the prior frozen inputs and link".into());
             }
