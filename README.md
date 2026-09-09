@@ -2,7 +2,7 @@
 
 Windows-first Tauri v2 desktop application foundation, with React, TypeScript, Vite, and a Rust/sqlx backend. This implements setup diagnostics from [#8](https://github.com/peterle95/jobFinder/issues/8), the read-only source boundary from [#9](https://github.com/peterle95/jobFinder/issues/9), local Evaluation persistence from [#10](https://github.com/peterle95/jobFinder/issues/10), the pinned OpenCode adapter from [#11](https://github.com/peterle95/jobFinder/issues/11), and the first Evaluation path from [#12](https://github.com/peterle95/jobFinder/issues/12), as bounded phases of [#7](https://github.com/peterle95/jobFinder/issues/7). It is separate from the throwaway glass prototype.
 
-## Run on Windows
+## Develop on Windows
 
 Prerequisites (install yourself): Node.js 22.12+ with npm, Rust stable with the MSVC toolchain, Visual Studio C++ Build Tools/Windows SDK, and Microsoft Edge WebView2 Runtime. The Windows desktop smoke script and local-junction Rust test also require PowerShell 7 (`pwsh`). OpenCode and PostgreSQL are **not** needed to launch the shell; missing prerequisites appear as diagnostics.
 
@@ -23,7 +23,21 @@ npm run tauri -- build --debug --no-bundle
 & .\src-tauri\target\debug\jobfinder.exe
 ```
 
-WebView2 is still a runtime prerequisite. Signing, installers, updates, and release packaging are later work. `npm run dev` opens only a browser preview at `http://127.0.0.1:1420`; saving and diagnostics are disabled there, not simulated.
+`npm run dev` opens only a browser preview at `http://127.0.0.1:1420`; saving and diagnostics are disabled there, not simulated.
+
+## Install and update on Windows
+
+Download the signed `jobFinder_<version>_x64-setup.exe` from the GitHub release and run it as the Windows user who will use jobFinder. The NSIS installer is per-user, embeds the offline WebView2 installer, and installs the production frontend and Rust runtime. No Node.js, Rust, Visual Studio, or development checkout is needed to install it.
+
+OpenCode 1.18.30 and a local PostgreSQL service remain product prerequisites; the first-run checks identify missing, unavailable, incompatible, invalid, and migration conditions without showing command output, database errors, passwords, provider credentials, or other secrets. Follow the fixed recovery instructions shown by each diagnostic. Do not paste credentials into jobFinder, config files, issue comments, or shell history.
+
+To upgrade, exit jobFinder, download a newer signed installer, and run it for the same Windows user. The installer rejects downgrades and preserves `%APPDATA%\local.jobfinder.desktop\config.json`, `%LOCALAPPDATA%\local.jobfinder.desktop`, and the configured local PostgreSQL database. On first launch after upgrade, the existing migration check applies any embedded forward-only migration before Evaluation storage is used. This preserves Evaluations, Runs, Evidence, and Generated Documents through supported migrations. There is no automatic-update service in v1.
+
+To recover from a failed upgrade or setup check, keep the existing app-data folders and database intact, reinstall the same-or-newer signed release, then use **Check saved settings**. Back up the local database before resolving a migration diagnostic; migrations never roll back. If the installer signature is not valid, do not install it.
+
+## Release maintainers
+
+Push a `v<version>` tag only when `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` share that version. The release workflow requires the `JOBFINDER_CODESIGN_CERTIFICATE_BASE64` and `JOBFINDER_CODESIGN_PASSWORD` GitHub secrets: a base64-encoded Authenticode PFX and its password. It signs every Windows bundle target with SHA-256 and an RFC 3161 timestamp, verifies the installer signature, and publishes only the NSIS installer. Missing signing credentials fail the build rather than publishing an unsigned artifact.
 
 ## Local setup and recovery
 
@@ -72,20 +86,22 @@ cargo check --manifest-path src-tauri/Cargo.toml -j 2
 cargo test --manifest-path src-tauri/Cargo.toml -j 2
 npm run tauri -- build --debug --no-bundle
 npm run desktop:smoke
+npm run release:smoke
 ```
 
 - Frontend interaction smoke: production shell, first-run diagnostics, source-path editing, saved-boundary review, snapshot checking, Evaluation start/report rendering with provenance, failure/redaction behavior, form save/reload, recovery/redaction, and explicit browser-only mode (Vitest, jsdom, Testing Library).
 - Rust smoke: actual Tauri IPC load/save/diagnostics/snapshotting, legacy configuration loading, frozen bytes, allowed and denied reads, traversal and junction escapes, retargeted saved paths, read-only files, size bounds, atomic replacement, both persistence boundaries, fixed storage validation/recovery classification, product-owned score aggregation/normalization, protected-characteristic rejection, fake drive classification, failed writes, malformed/secret fields, remote DB rejection, bounded fake PostgreSQL ErrorResponses, pinned OpenCode invocation and fixture streams, and subprocess success/spawn/timeout behavior. Fake server tests exercise the sqlx connection seam directly. `JOBFINDER_FAKE_OPENCODE=success|failure` selects the deterministic adapter fake used by orchestration tests; production never sets it. One ignored test is a sleeping subprocess fixture invoked by the timeout test.
 - Optional PostgreSQL integration: set `JOBFINDER_TEST_DATABASE_URL` to an administrator database URL before `cargo test`. Each integration test creates a uniquely named disposable database (never drops the configured administrator database). The storage test exercises migration failure/recovery and idempotence, binary persistence, same-Evaluation Run links, rejected cross-Evaluation links, database-enforced immutability, restart through a fresh pool, isolated deletion, then closes pools and drops only the generated database. The Evaluation E2E invokes the production `start_evaluation` command through Tauri IPC with the fake adapter, captures streamed lifecycle events, verifies the accepted report/score/provenance and frozen snapshots across reload, covers the failure path without a report, then drops only the generated database. Without the variable each prints a clear skip message and returns; no PostgreSQL server, `psql`, Docker, or testcontainers are installed or started.
 - Windows desktop smoke: rebuild with a unique disposable app identifier, then launch with an empty PATH. Windows UI Automation asserts rendered setup controls and four real IPC diagnostic messages; the script also verifies the identifier's default WebView2 folder. It cleans up only that identifier's Known Folder data and restores the normal build afterward. This extra build avoids relying on ineffective `APPDATA`/`LOCALAPPDATA` environment overrides. Requires an interactive Windows desktop. It does not install a driver/browser or use your saved settings.
+- Release smoke: build the NSIS installer, verify its Authenticode signature, silently install it under a disposable per-user identifier, launch the installed shell, then silently run a newer build over it and confirm the existing configuration is retained. It requires an interactive Windows desktop, release-signing environment variables, and a disposable app-data identifier. Before publishing, also run one configured Evaluation against a disposable local PostgreSQL database and compatible OpenCode installation.
 - `npm test` includes the existing prototype regression self-check with its corrected path.
 
-Real mapped-network-drive/UNC-share behavior, human visual/keyboard review, and release delivery need separate manual acceptance. Drive rejection is tested with fake classifications and local link fixtures, not an actual network connection. PostgreSQL success is exercised only when `JOBFINDER_TEST_DATABASE_URL` is supplied. The shell does not claim the full parent specification is complete.
+Real mapped-network-drive/UNC-share behavior and human visual/keyboard review need separate manual acceptance. Drive rejection is tested with fake classifications and local link fixtures, not an actual network connection. PostgreSQL success is exercised only when `JOBFINDER_TEST_DATABASE_URL` is supplied. The shell does not claim the full parent specification is complete.
 
 ## Phase boundary
 
 Delivered through #14: production setup shell, nonsecret local configuration, bounded readiness diagnostics, persisted source allowlist, read-only snapshot capture, embedded forward-only PostgreSQL migrations, durable Evaluation/source/Run/diagnostic relationships, immutable submitted inputs, isolated Evaluation deletion, a pinned OpenCode `1.18.30` adapter, the first Evaluation path, and local history browsing. `list_evaluations` returns only each Evaluation's identifying context, lifecycle, score, and recommendation; selecting one separately loads its frozen inputs, Runs, and accepted report. `run_opencode` invokes `run --format json` directly in the saved working directory, sends the prompt over stdin, and inherits external model/provider configuration. Its request also carries source identities authorized again against the saved boundary and an optional positive `timeoutMs`. The adapter concurrently drains bounded stdout/stderr, streams normalized activity and diagnostic byte-count notices, and keeps retained raw bytes in the Rust result for persistence without serializing them into the Tauri response. Final envelopes require resolved model/effort plus a strict report shape covering score, recommendation, weighted Criteria, Evidence, uncertainty/conflicts, strengths, gaps, actions, and linked sources; local Evidence must reference an authorized selected source, and every non-unknown Criterion requires Evidence. Timeout, exit, malformed, incompatible, incomplete, I/O, and diagnostic-overflow outcomes fail closed. `start_evaluation` freezes snapshots into the working directory, runs the fixed `evaluation.v1` prompt, and persists the terminal Run plus host-normalized accepted report atomically; missing Evidence stays unknown and protected-characteristic Criteria are rejected.
 
-Not delivered: model/provider management, Generated Documents, and signed packaging/updates. Later child issues remain. There are no fake Evaluations, scores, or Runs in the production shell; the deterministic fake exists only behind `JOBFINDER_FAKE_OPENCODE` for tests.
+Not delivered: model/provider management or automatic updates. Signed Windows packaging and manual in-place updates are delivered. There are no fake Evaluations, scores, or Runs in the production shell; the deterministic fake exists only behind `JOBFINDER_FAKE_OPENCODE` for tests.
 
 For the design study only, run `npm run prototype` and open `http://127.0.0.1:4173/prototypes/glass/prototype-glass.html`. Its data and behavior are simulated; do not confuse it with the desktop application.

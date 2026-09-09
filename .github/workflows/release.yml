@@ -1,0 +1,47 @@
+name: Release Windows installer
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      JOBFINDER_CODESIGN_CERTIFICATE_BASE64: ${{ secrets.JOBFINDER_CODESIGN_CERTIFICATE_BASE64 }}
+      JOBFINDER_CODESIGN_PASSWORD: ${{ secrets.JOBFINDER_CODESIGN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+      - run: npm ci
+      - run: npm test
+      - run: cargo test --manifest-path src-tauri/Cargo.toml -j 2
+      - name: Verify release tag
+        shell: pwsh
+        run: |
+          $versions = @(
+            (Get-Content package.json -Raw | ConvertFrom-Json).version,
+            (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version,
+            (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          )
+          if (($versions | Select-Object -Unique).Count -ne 1 -or $env:GITHUB_REF_NAME -ne "v$($versions[0])") { throw 'Tag and package versions must match.' }
+      - run: npm run desktop:icons
+      - run: npm run tauri -- build --bundles nsis --ci
+      - name: Verify signed installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer was not produced.' }
+          if ((Get-AuthenticodeSignature -LiteralPath $installer.FullName).Status -ne 'Valid') { throw 'Installer signature is not valid.' }
+      - name: Publish installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME src-tauri/target/release/bundle/nsis/*-setup.exe --generate-notes

@@ -11,6 +11,7 @@
     "tauri": "tauri",
     "desktop:icons": "tauri icon src-tauri/app-icon.svg",
     "desktop:smoke": "pwsh -NoProfile -File scripts/desktop-smoke.ps1",
+    "release:smoke": "pwsh -NoProfile -File scripts/release-smoke.ps1",
     "prototype": "python -m http.server 4173 --bind 127.0.0.1",
     "prototype:check": "node prototypes/glass/prototype-glass-check.cjs"
   },
