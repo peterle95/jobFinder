@@ -14,7 +14,30 @@ use tokio::{
 };
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
+pub const EVALUATION_PROMPT_VERSION: &str = "evaluation.v1";
 pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
+// ponytail: fixed status coefficients; per-criterion model only if thresholds matter.
+const SCORE_MEETS: f64 = 1.0;
+const SCORE_PARTIALLY: f64 = 0.5;
+const PROTECTED_TERMS: &[&str] = &[
+    "age",
+    "gender",
+    "sex",
+    "race",
+    "ethnicity",
+    "ethnic",
+    "religion",
+    "religious",
+    "disability",
+    "disabled",
+    "sexual orientation",
+    "marital",
+    "pregnancy",
+    "pregnant",
+    "national origin",
+    "citizenship",
+    "genetic",
+];
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -649,10 +672,153 @@ pub async fn diagnostic() -> Diagnostic {
     }
 }
 
+/// Fixed versioned prompt for the first Evaluation path. The model must read
+/// only the frozen copies under `frozen_dir`, cite the original `sources`
+/// identities in Evidence, mark missing Evidence as unknown, sum Criterion
+/// weights to 100, and never score protected characteristics.
+pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
+    let mut prompt = String::from(
+        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }.\n",
+    );
+    prompt.push_str("Posting:\n");
+    prompt.push_str(posting);
+    prompt.push_str("\nFrozen directory:\n");
+    prompt.push_str(frozen_dir);
+    prompt.push_str("\nSources (original identity -> frozen relative path):\n");
+    for (original, frozen) in sources {
+        prompt.push_str(original);
+        prompt.push_str(" -> ");
+        prompt.push_str(frozen);
+        prompt.push('\n');
+    }
+    prompt
+}
+
+/// Deterministic host-side aggregation: meets=1, partially_meets=0.5, all
+/// other statuses contribute 0. Score is round(sum(weight * coefficient)).
+pub fn aggregated_score(report: &Value) -> Option<u8> {
+    let criteria = report.get("criteria")?.as_array()?;
+    let mut total = 0.0;
+    for criterion in criteria {
+        let weight = criterion.get("weight")?.as_u64()? as f64;
+        let coefficient = match criterion.get("status")?.as_str()? {
+            "meets" => SCORE_MEETS,
+            "partially_meets" => SCORE_PARTIALLY,
+            _ => 0.0,
+        };
+        total += weight * coefficient;
+    }
+    let rounded = total.round();
+    if !(0.0..=100.0).contains(&rounded) {
+        return None;
+    }
+    Some(rounded as u8)
+}
+
+fn has_protected_characteristic(report: &Report) -> bool {
+    report.criteria.iter().any(|criterion| {
+        let title = criterion.title.to_lowercase();
+        PROTECTED_TERMS.iter().any(|term| title.contains(term))
+    })
+}
+
+/// Product-owned recommendation thresholds. The host derives the persisted
+/// recommendation from the aggregated score; the adapter's wording is kept
+/// only for schema compatibility.
+pub fn recommendation_for(score: u8) -> &'static str {
+    match score {
+        80..=100 => "Strong match",
+        60..=79 => "Good match",
+        40..=59 => "Partial match",
+        20..=39 => "Weak match",
+        _ => "Insufficient evidence",
+    }
+}
+
+/// Host-side acceptance: schema-valid, provenance-bound, and free of
+/// protected-characteristic Criteria. The persisted score and recommendation
+/// are recomputed here, never trusted from the adapter. Fail closed.
+pub fn normalize_accepted_report(report: &Value, source_paths: &[String]) -> Option<Value> {
+    let parsed = serde_json::from_value::<Report>(report.clone()).ok()?;
+    if !valid_report(&parsed, source_paths) || has_protected_characteristic(&parsed) {
+        return None;
+    }
+    let score = aggregated_score(report)?;
+    let mut normalized = report.clone();
+    normalized["score"] = score.into();
+    normalized["recommendation"] = recommendation_for(score).into();
+    Some(normalized)
+}
+
+fn fake_report(source_paths: &[String]) -> Value {
+    if source_paths.is_empty() {
+        serde_json::json!({
+            "score": 0,
+            "recommendation": "Insufficient evidence",
+            "criteria": [{
+                "title": "Available evidence",
+                "weight": 100,
+                "status": "unknown",
+                "rationale": "No sources were selected, so fit is unknown rather than negative.",
+                "evidence": []
+            }],
+            "strengths": [],
+            "gaps": [],
+            "uncertainty": ["No career materials were provided."],
+            "conflicts": [],
+            "actions": ["Select career materials and retry."],
+            "sources": []
+        })
+    } else {
+        serde_json::json!({
+            "score": 100,
+            "recommendation": "Strong match",
+            "criteria": [{
+                "title": "Relevant experience",
+                "weight": 100,
+                "status": "meets",
+                "rationale": "The frozen source supports the requirement.",
+                "evidence": [{
+                    "kind": "local",
+                    "source": source_paths[0],
+                    "excerpt": "Frozen excerpt.",
+                    "url": null
+                }]
+            }],
+            "strengths": ["Relevant experience"],
+            "gaps": [],
+            "uncertainty": [],
+            "conflicts": [],
+            "actions": ["Confirm scope in interview"],
+            "sources": []
+        })
+    }
+}
+
+fn fake_output(source_paths: &[String], mode: &str) -> RunOutput {
+    if mode == "failure" {
+        return failed_output("process_failed", Some(1), Vec::new());
+    }
+    let report = fake_report(source_paths);
+    RunOutput {
+        contract_version: CONTRACT_VERSION,
+        lifecycle: "completed",
+        outcome: "completed",
+        exit_code: Some(0),
+        resolved_model: Some("fake-model".into()),
+        effort: Some("low".into()),
+        report: Some(report),
+        diagnostics: vec![RunDiagnostic {
+            stream: "stdout",
+            content: b"fake".to_vec(),
+        }],
+    }
+}
+
 pub async fn run<F>(
     config: &Config,
     request: RunRequest,
-    mut publish: F,
+    publish: F,
 ) -> Result<RunOutput, AdapterError>
 where
     F: FnMut(RunEvent),
@@ -688,7 +854,76 @@ where
     .iter()
     .map(|path| crate::setup::display_path(path))
     .collect();
+    run_inner(
+        config,
+        &request.prompt,
+        request.timeout_ms.map(Duration::from_millis),
+        source_paths,
+        publish,
+    )
+    .await
+}
+
+/// Orchestrated Evaluation path: sources are already frozen snapshots, so
+/// filesystem re-authorization is skipped. Identities are used only for
+/// Evidence provenance validation. Prompt/timeout validation is shared.
+pub async fn run_trusted<F>(
+    config: &Config,
+    prompt: &str,
+    timeout_ms: Option<u64>,
+    trusted_sources: Vec<String>,
+    publish: F,
+) -> Result<RunOutput, AdapterError>
+where
+    F: FnMut(RunEvent),
+{
+    if prompt.trim().is_empty()
+        || prompt.len() > MAX_PROMPT_BYTES
+        || trusted_sources.len() > 64
+        || trusted_sources
+            .iter()
+            .any(|path| path.trim().is_empty() || path.len() > 32_768)
+        || timeout_ms == Some(0)
+    {
+        return Err(adapter_error(
+            "invalid",
+            "The OpenCode Run request is invalid. Provide a nonempty prompt up to 1 MiB, at most 64 source identities, and a positive optional timeout.",
+        ));
+    }
+    run_inner(
+        config,
+        prompt,
+        timeout_ms.map(Duration::from_millis),
+        trusted_sources,
+        publish,
+    )
+    .await
+}
+
+async fn run_inner<F>(
+    config: &Config,
+    prompt: &str,
+    timeout: Option<Duration>,
+    source_paths: Vec<String>,
+    mut publish: F,
+) -> Result<RunOutput, AdapterError>
+where
+    F: FnMut(RunEvent),
+{
     publish(event(RunEventDetail::Started));
+    // Test seam: deterministic fake without a live provider. Production never
+    // sets JOBFINDER_FAKE_OPENCODE; E2E tests set success/failure.
+    if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
+        if mode == "success" || mode == "failure" {
+            let output = fake_output(&source_paths, &mode);
+            publish(event(RunEventDetail::Activity {
+                timestamp: 0,
+                activity: "text",
+            }));
+            publish(finished_event(&output));
+            return Ok(output);
+        }
+    }
     let Some(executable) = executable() else {
         let output = failed_output("unavailable", None, Vec::new());
         publish(finished_event(&output));
@@ -705,8 +940,8 @@ where
     };
     let process = execute(
         run_invocation(&executable, Path::new(&config.working_directory)),
-        Some(request.prompt.as_bytes()),
-        request.timeout_ms.map(Duration::from_millis),
+        Some(prompt.as_bytes()),
+        timeout,
         |diagnostic| {
             publish(event(RunEventDetail::Diagnostic {
                 stream: diagnostic.stream,
@@ -1170,5 +1405,68 @@ mod tests {
     #[ignore = "Subprocess fixture, invoked only by the adapter process test"]
     fn sleeping_process_fixture() {
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn host_aggregation_is_deterministic_and_product_owned() {
+        let sources = vec!["career/profile.md".to_string()];
+        let report = payload(CONTRACT_VERSION)["report"].clone();
+        // The adapter's illustrative 82 is replaced by the computed 100: one
+        // meets criterion at weight 100. Score and recommendation come from
+        // the host, never the transport.
+        assert_eq!(aggregated_score(&report), Some(100));
+        let normalized = normalize_accepted_report(&report, &sources).unwrap();
+        assert_eq!(normalized["score"], json!(100));
+        assert_eq!(normalized["recommendation"], json!("Strong match"));
+        // Reordered criteria and narrative wording do not change the score.
+        let mut reordered = report.clone();
+        reordered["criteria"] = json!([
+            {"title": "B", "weight": 50, "status": "partially_meets",
+             "rationale": "words do not matter", "evidence": [
+                {"kind": "local", "source": "career/profile.md",
+                 "excerpt": "x", "url": null}]},
+            {"title": "A", "weight": 50, "status": "meets",
+             "rationale": "different words", "evidence": [
+                {"kind": "local", "source": "career/profile.md",
+                 "excerpt": "y", "url": null}]}
+        ]);
+        let normalized = normalize_accepted_report(&reordered, &sources).unwrap();
+        assert_eq!(normalized["score"], json!(75));
+        assert_eq!(normalized["recommendation"], json!("Good match"));
+        // Unknown and misses contribute nothing; missing Evidence stays unknown.
+        let mut unknown = report.clone();
+        unknown["criteria"] = json!([
+            {"title": "Known", "weight": 100, "status": "unknown",
+             "rationale": "No evidence, not negative.", "evidence": []}
+        ]);
+        let normalized = normalize_accepted_report(&unknown, &sources).unwrap();
+        assert_eq!(normalized["score"], json!(0));
+        assert_eq!(normalized["recommendation"], json!("Insufficient evidence"));
+        // Untraceable Evidence still fails closed.
+        let mut untraceable = report.clone();
+        untraceable["criteria"][0]["evidence"][0]["source"] = json!("not-selected.md");
+        assert!(normalize_accepted_report(&untraceable, &sources).is_none());
+    }
+
+    #[test]
+    fn protected_characteristic_criteria_fail_closed() {
+        let sources = vec!["career/profile.md".to_string()];
+        let mut report = payload(CONTRACT_VERSION)["report"].clone();
+        report["criteria"][0]["title"] = json!("Age fit");
+        assert!(normalize_accepted_report(&report, &sources).is_none());
+    }
+
+    #[test]
+    fn evaluation_prompt_freezes_sources_and_bans_protected_scoring() {
+        let prompt = evaluation_prompt(
+            "posting",
+            "C:\\work\\jobfinder-frozen-1",
+            &[("career/profile.md".into(), "snapshot-0.bin".into())],
+        );
+        assert!(prompt.contains("posting"));
+        assert!(prompt.contains("career/profile.md"));
+        assert!(prompt.contains("snapshot-0.bin"));
+        assert!(prompt.contains("unknown"));
+        assert!(prompt.contains("protected") || prompt.contains("Do not consider"));
     }
 }

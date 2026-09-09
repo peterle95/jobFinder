@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 
 export type Config = {
   repository: string;
@@ -18,6 +18,19 @@ export type Diagnostic = {
 };
 type Loaded = { config: Config | null; diagnostic: Diagnostic };
 type SourceSnapshot = { sourcePath: string; content: number[]; byteLength: number; modifiedUnixMs: number | null };
+type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string };
+type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
+type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[] };
+type Report = {
+  score: number; recommendation: string; criteria: Criterion[];
+  strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
+  sources: { title: string; url: string }[];
+};
+type Run = { id: string; lifecycle: string; promptVersion: string; contractVersion: string; model: string; effort: string };
+type Evaluation = {
+  id: string; posting: string; lifecycle: string; acceptedReport: Report | null; createdAt: string;
+  snapshots: SourceSnapshot[]; runs: Run[];
+};
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   dbName: 'jobfinder', dbUser: 'postgres', passwordEnv: '',
@@ -30,6 +43,11 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
+  const [posting, setPosting] = useState('');
+  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
+  const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
+  const [evalBusy, setEvalBusy] = useState(false);
+  const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const desktop = isTauri();
 
   async function refresh() {
@@ -99,6 +117,26 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
+  async function startEvaluation() {
+    if (!savedConfig || !posting.trim()) return;
+    setEvalBusy(true);
+    setRunEvents([]);
+    setEvaluation(null);
+    setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
+    try {
+      const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
+      const result = await invoke<Evaluation>('start_evaluation', {
+        posting, paths: savedConfig.careerMaterialPaths, timeout_ms: null, on_event: onEvent,
+      });
+      setEvaluation(result);
+      setEvalNotice(result.acceptedReport
+        ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
+        : `Evaluation ${result.lifecycle}. No report was accepted; review the Run lifecycle.`);
+    } catch {
+      setEvalNotice('The Evaluation could not complete. Verify PostgreSQL and OpenCode readiness, then retry.');
+    } finally { setEvalBusy(false); }
+  }
+
   function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths'>, label: string, placeholder?: string) {
     return <label>{label}<input required={key !== 'passwordEnv'} value={config[key]} placeholder={placeholder}
       autoComplete="off" spellCheck={false}
@@ -106,10 +144,10 @@ export default function App() {
   }
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Phase 3</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Evaluation</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
-        <p>Connect your local tools first. Your career materials stay untouched; this phase checks setup and durable local storage, not job fit.</p></section>
+        <p>Connect your local tools, then run your first Evaluation. Your career materials stay untouched; scoring is deterministic and decision support only, never a hiring decision.</p></section>
       <div className="layout">
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
@@ -141,7 +179,7 @@ export default function App() {
             {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
             <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
             {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
-            <p className="helper">Checking reads exact bytes without changing source files. The backend persists snapshots only when its create Evaluation command succeeds; an Evaluation UI is not delivered yet.</p>
+            <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
           </section>}
           <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
@@ -152,9 +190,39 @@ export default function App() {
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
-          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>Storage is ready.<br />The Evaluation desk comes next.</h2><p>The backend command boundary now stores immutable submitted postings and snapshots, linked Runs, lifecycle metadata, and diagnostics. The Evaluation UI, OpenCode adapter, reports, and Generated Documents are not delivered yet.</p><p>No sample scores. No simulated Runs.</p></section>
+          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />History comes next.</h2><p>The desk below runs one Evaluation end to end and shows its validated report. Generated Documents, history browsing, retry, and cancellation are not delivered yet.</p><p>No sample scores. No simulated Runs.</p></section>
         </aside>
       </div>
+      {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+        <p className="eyebrow">04 / Evaluation</p><h2 id="evaluation-title">Evaluate one posting</h2>
+        <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
+          autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
+        <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
+          <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
+        <p className="notice" role="status">{evalNotice}</p>
+        {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
+        {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
+          <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
+            <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
+              <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs[0]?.lifecycle} - {evaluation.runs[0]?.model} - {evaluation.runs[0]?.effort}</small></div></div>
+          <h3>Criteria & traceable evidence</h3>
+          <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
+            <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+            <p>{criterion.rationale}</p>
+            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
+              <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
+              {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
+              {item.url && <a href={item.url}>{item.url}</a>}
+            </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
+          </li>)}</ul>
+          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
+            (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
+              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
+          ))}
+          {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
+            <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
+        </article>}
+      </section>}
     </main>
     <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
   </div>;

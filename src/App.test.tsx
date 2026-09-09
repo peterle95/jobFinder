@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import App, { type Config, type Diagnostic } from './App';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 const config: Config = { repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', passwordEnv: '' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
@@ -92,6 +92,53 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalled();
+});
+
+test('starts an Evaluation from the posting and renders the accepted report with provenance', async () => {
+  const report = {
+    score: 100, recommendation: 'Strong match',
+    criteria: [{ title: 'Relevant experience', weight: 100, status: 'meets', rationale: 'The frozen source supports the requirement.',
+      evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Frozen excerpt.', url: null }] }],
+    strengths: ['Relevant experience'], gaps: [], uncertainty: [], conflicts: [], actions: ['Confirm scope in interview'], sources: [],
+  };
+  const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
+    snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
+    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
+  expect(start.disabled).toBe(true);
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Senior engineer posting' } });
+  expect(start.disabled).toBe(false);
+  fireEvent.click(start);
+  expect(await screen.findByText('Strong match')).toBeTruthy();
+  expect(screen.getByText('Relevant experience - 100%')).toBeTruthy();
+  expect(screen.getByText(/frozen source supports/)).toBeTruthy();
+  expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
+  expect(invoke).toHaveBeenCalledWith('start_evaluation', {
+    posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+  });
+});
+
+test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') throw new Error('postgres://user:SECRET@remote/db');
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText(/could not complete/);
+  expect(document.body.textContent).not.toContain('SECRET');
 });
 
 test('does not report a failed save when only the subsequent checks fail', async () => {

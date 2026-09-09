@@ -314,12 +314,16 @@ pub async fn create_evaluation(
     })
 }
 
-pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run, StorageError> {
-    let (evaluation_id, prior_run_id) = validate_run(&request)?;
-    let mut transaction = pool.begin().await.map_err(operation_error)?;
-    if sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR KEY SHARE")
+async fn check_evaluation_link(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    evaluation_id: i64,
+    prior_run_id: Option<i64>,
+    lock: &str,
+) -> Result<(), StorageError> {
+    let query = format!("SELECT id FROM evaluations WHERE id = $1 {lock}");
+    if sqlx::query(&query)
         .bind(evaluation_id)
-        .fetch_optional(&mut *transaction)
+        .fetch_optional(&mut **transaction)
         .await
         .map_err(operation_error)?
         .is_none()
@@ -333,7 +337,7 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         let linked = sqlx::query("SELECT id FROM runs WHERE evaluation_id = $1 AND id = $2")
             .bind(evaluation_id)
             .bind(prior_run_id)
-            .fetch_optional(&mut *transaction)
+            .fetch_optional(&mut **transaction)
             .await
             .map_err(operation_error)?
             .is_some();
@@ -341,6 +345,15 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
             return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
         }
     }
+    Ok(())
+}
+
+async fn insert_run(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    evaluation_id: i64,
+    prior_run_id: Option<i64>,
+    request: PersistRunRequest,
+) -> Result<Run, StorageError> {
     let terminal = matches!(
         request.lifecycle.as_str(),
         "completed" | "failed" | "incomplete" | "cancelled"
@@ -357,7 +370,7 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         .bind(&request.lifecycle)
         .bind(started)
         .bind(terminal)
-        .fetch_one(&mut *transaction)
+        .fetch_one(&mut **transaction)
         .await
         .map_err(operation_error)?;
     let run_number: String = row.get(0);
@@ -374,7 +387,7 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
             .bind(position)
             .bind(&diagnostic.kind)
             .bind(&diagnostic.content)
-            .fetch_one(&mut *transaction)
+            .fetch_one(&mut **transaction)
             .await
             .map_err(operation_error)?;
         diagnostics.push(RunDiagnostic {
@@ -384,7 +397,6 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
             recorded_at: row.get(0),
         });
     }
-    transaction.commit().await.map_err(operation_error)?;
     Ok(Run {
         id: run_number,
         prior_run_id: request.prior_run_id,
@@ -399,6 +411,52 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         finished_at,
         diagnostics,
     })
+}
+
+pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run, StorageError> {
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    check_evaluation_link(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        "FOR KEY SHARE",
+    )
+    .await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request).await?;
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(run)
+}
+
+/// Atomic terminal write: one Run plus its diagnostics and the owning
+/// Evaluation lifecycle/accepted report commit together, so a valid report is
+/// never stored without its completed Run and vice versa.
+pub async fn append_run_and_set_evaluation(
+    pool: &PgPool,
+    request: PersistRunRequest,
+    evaluation_lifecycle: &str,
+    report: Option<serde_json::Value>,
+) -> Result<Run, StorageError> {
+    if !matches!(
+        evaluation_lifecycle,
+        "submitted" | "running" | "accepted" | "failed" | "incomplete" | "cancelled"
+    ) || (evaluation_lifecycle == "accepted") != report.is_some()
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request).await?;
+    sqlx::query("UPDATE evaluations SET lifecycle = $1, accepted_report = $2 WHERE id = $3")
+        .bind(evaluation_lifecycle)
+        .bind(report.map(sqlx::types::Json))
+        .bind(evaluation_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(operation_error)?;
+    transaction.commit().await.map_err(operation_error)?;
+    Ok(run)
 }
 
 pub async fn load_evaluation(
@@ -417,7 +475,7 @@ pub async fn load_evaluation(
         .fetch_all(pool)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY created_at, id")
+    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
         .bind(evaluation_id)
         .fetch_all(pool)
         .await
@@ -585,17 +643,27 @@ mod tests {
         let exercise_pool = pool.clone();
         let exercise_options = target_options.clone();
         let outcome = tokio::spawn(async move {
-            // A broken migration ledger is visible as failure; removing only this
-            // disposable obstruction lets the same embedded migration recover.
-            exercise_pool
-                .execute("CREATE TABLE _sqlx_migrations (version BIGINT)")
-                .await
-                .unwrap();
-            assert!(MIGRATOR.run(&exercise_pool).await.is_err());
-            exercise_pool
-                .execute("DROP TABLE _sqlx_migrations")
-                .await
-                .unwrap();
+            // A broken migration ledger is visible as failure. Probe it on a
+            // throwaway pool: a failed run keeps the session-level advisory
+            // lock, so close that pool (releasing the lock at disconnect)
+            // before recovering on the main pool, mirroring how production
+            // drops the pool after a migration error.
+            {
+                let broken = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(exercise_options.clone())
+                    .await
+                    .unwrap();
+                broken
+                    .execute("CREATE TABLE _sqlx_migrations (version BIGINT)")
+                    .await
+                    .unwrap();
+                assert!(MIGRATOR.run(&broken).await.is_err());
+                broken.execute("DROP TABLE _sqlx_migrations").await.unwrap();
+                broken.close().await;
+            }
+            // Removing only this disposable obstruction lets the same
+            // embedded migration recover.
             MIGRATOR.run(&exercise_pool).await.unwrap();
             MIGRATOR.run(&exercise_pool).await.unwrap();
 
