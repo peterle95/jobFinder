@@ -448,7 +448,9 @@ pub async fn append_run_and_set_evaluation(
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
     let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request).await?;
-    sqlx::query("UPDATE evaluations SET lifecycle = $1, accepted_report = $2 WHERE id = $3")
+    // A recovery Run must not erase the Evaluation's prior accepted report.
+    // Its own terminal state and diagnostics remain visible in the appended Run.
+    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report) WHERE id = $3")
         .bind(evaluation_lifecycle)
         .bind(report.map(sqlx::types::Json))
         .bind(evaluation_id)

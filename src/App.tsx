@@ -26,7 +26,11 @@ type Report = {
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
   sources: { title: string; url: string }[];
 };
-type Run = { id: string; lifecycle: string; promptVersion: string; contractVersion: string; model: string; effort: string };
+type RunDiagnostic = { position: number; kind: string; content: number[]; recordedAt: string };
+type Run = {
+  id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
+  model: string; effort: string; diagnostics?: RunDiagnostic[];
+};
 type Evaluation = {
   id: string; posting: string; lifecycle: string; acceptedReport: Report | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[];
@@ -117,24 +121,39 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
-  async function startEvaluation() {
-    if (!savedConfig || !posting.trim()) return;
+  async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
     setEvalBusy(true);
     setRunEvents([]);
-    setEvaluation(null);
     setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
-      const result = await invoke<Evaluation>('start_evaluation', {
-        posting, paths: savedConfig.careerMaterialPaths, timeout_ms: null, on_event: onEvent,
-      });
+      const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
       setEvaluation(result);
-      setEvalNotice(result.acceptedReport
+      const latestRun = result.runs.at(-1);
+      setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
-        : `Evaluation ${result.lifecycle}. No report was accepted; review the Run lifecycle.`);
+        : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; review the Run lifecycle.`);
     } catch {
       setEvalNotice('The Evaluation could not complete. Verify PostgreSQL and OpenCode readiness, then retry.');
     } finally { setEvalBusy(false); }
+  }
+
+  async function startEvaluation() {
+    if (!savedConfig || !posting.trim()) return;
+    setEvaluation(null);
+    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
+  }
+
+  async function retryEvaluation() {
+    const priorRun = evaluation?.runs.at(-1);
+    if (!evaluation || !priorRun) return;
+    await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
+  }
+
+  async function cancelEvaluation() {
+    setEvalNotice('Cancelling the active Run...');
+    try { await invoke('cancel_active_evaluation'); }
+    catch { setEvalNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
   }
 
   function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths'>, label: string, placeholder?: string) {
@@ -190,21 +209,27 @@ export default function App() {
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
-          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />History comes next.</h2><p>The desk below runs one Evaluation end to end and shows its validated report. Generated Documents, history browsing, retry, and cancellation are not delivered yet.</p><p>No sample scores. No simulated Runs.</p></section>
+          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
         </aside>
       </div>
       {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
         <p className="eyebrow">04 / Evaluation</p><h2 id="evaluation-title">Evaluate one posting</h2>
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
-        <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
-          <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
-        <p className="notice" role="status">{evalNotice}</p>
-        {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
+          <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
+            {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
+            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop}>Retry latest Run</button> : null}
+            <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
+          <p className="notice" role="status">{evalNotice}</p>
+          {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
+          {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
+            <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}
+            {run.diagnostics?.map(diagnostic => <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
+          </li>)}</ul></section> : null}
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
             <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
-              <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs[0]?.lifecycle} - {evaluation.runs[0]?.model} - {evaluation.runs[0]?.effort}</small></div></div>
+               <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs.at(-1)?.lifecycle} - {evaluation.runs.at(-1)?.model} - {evaluation.runs.at(-1)?.effort}</small></div></div>
           <h3>Criteria & traceable evidence</h3>
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
             <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>

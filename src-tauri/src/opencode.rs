@@ -10,7 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
@@ -466,10 +466,37 @@ enum ProcessResult {
     Finished {
         exit_code: Option<i32>,
         timed_out: bool,
+        cancelled: bool,
         io_failed: bool,
         diagnostics_overflowed: bool,
         diagnostics: Vec<RunDiagnostic>,
     },
+}
+
+async fn wait_for_cancellation(cancellation: &mut Option<watch::Receiver<bool>>) {
+    match cancellation {
+        Some(cancellation) if !*cancellation.borrow() => {
+            let _ = cancellation.changed().await;
+        }
+        Some(_) => {}
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn terminate_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let _ = tokio::time::timeout(Duration::from_secs(3), taskkill.status()).await;
+    }
+    let _ = child.kill().await;
 }
 
 async fn drain(
@@ -502,6 +529,7 @@ async fn execute<F>(
     invocation: Invocation,
     input: Option<&[u8]>,
     timeout: Option<Duration>,
+    mut cancellation: Option<watch::Receiver<bool>>,
     mut on_chunk: F,
 ) -> ProcessResult
 where
@@ -544,20 +572,27 @@ where
         result.is_err() || stdin.shutdown().await.is_err()
     });
     let status_task = tokio::spawn(async move {
-        if let Some(timeout) = timeout {
-            match tokio::time::timeout(timeout, child.wait()).await {
-                Ok(status) => (status.ok().and_then(|status| status.code()), false),
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    (None, true)
-                }
+        let timeout_wait = async {
+            if let Some(timeout) = timeout {
+                tokio::time::sleep(timeout).await;
+            } else {
+                std::future::pending::<()>().await;
             }
-        } else {
-            (
-                child.wait().await.ok().and_then(|status| status.code()),
-                false,
-            )
+        };
+        tokio::pin!(timeout_wait);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancellation(&mut cancellation) => {
+                terminate_process_tree(&mut child).await;
+                let _ = child.wait().await;
+                (None, false, true)
+            }
+            _ = &mut timeout_wait => {
+                terminate_process_tree(&mut child).await;
+                let _ = child.wait().await;
+                (None, true, false)
+            }
+            status = child.wait() => (status.ok().and_then(|status| status.code()), false, false),
         }
     });
 
@@ -578,10 +613,11 @@ where
     let (stdout_result, stderr_result) = tokio::join!(stdout_task, stderr_task);
     let input_failed = input_task.await.unwrap_or(true);
     let output_failed = stdout_result.unwrap_or(true) || stderr_result.unwrap_or(true);
-    let (exit_code, timed_out) = status_task.await.unwrap_or((None, false));
+    let (exit_code, timed_out, cancelled) = status_task.await.unwrap_or((None, false, false));
     ProcessResult::Finished {
         exit_code,
         timed_out,
+        cancelled,
         io_failed: input_failed || output_failed,
         diagnostics_overflowed: overflow,
         diagnostics,
@@ -604,11 +640,13 @@ fn executable() -> Option<PathBuf> {
 
 async fn compatibility(
     executable: &Path,
+    cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<Vec<RunDiagnostic>, (&'static str, Vec<RunDiagnostic>)> {
     match execute(
         version_invocation(executable),
         None,
         Some(VERSION_TIMEOUT),
+        cancellation,
         |_| {},
     )
     .await
@@ -617,6 +655,7 @@ async fn compatibility(
         ProcessResult::Finished {
             exit_code,
             timed_out,
+            cancelled,
             io_failed,
             diagnostics_overflowed,
             diagnostics,
@@ -626,7 +665,9 @@ async fn compatibility(
                 .filter(|diagnostic| diagnostic.stream == "stdout")
                 .flat_map(|diagnostic| diagnostic.content.iter().copied())
                 .collect::<Vec<_>>();
-            if timed_out {
+            if cancelled {
+                Err(("cancelled", diagnostics))
+            } else if timed_out {
                 Err(("timed_out", diagnostics))
             } else if io_failed || diagnostics_overflowed || exit_code != Some(0) {
                 Err(("process_failed", diagnostics))
@@ -648,7 +689,7 @@ pub async fn diagnostic() -> Diagnostic {
             message: "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed.",
         };
     };
-    match compatibility(&executable).await {
+    match compatibility(&executable, None).await {
         Ok(_) => Diagnostic {
             id: "opencode",
             status: "ready",
@@ -859,6 +900,7 @@ where
         &request.prompt,
         request.timeout_ms.map(Duration::from_millis),
         source_paths,
+        None,
         publish,
     )
     .await
@@ -872,6 +914,7 @@ pub async fn run_trusted<F>(
     prompt: &str,
     timeout_ms: Option<u64>,
     trusted_sources: Vec<String>,
+    cancellation: Option<watch::Receiver<bool>>,
     publish: F,
 ) -> Result<RunOutput, AdapterError>
 where
@@ -895,6 +938,7 @@ where
         prompt,
         timeout_ms.map(Duration::from_millis),
         trusted_sources,
+        cancellation,
         publish,
     )
     .await
@@ -905,6 +949,7 @@ async fn run_inner<F>(
     prompt: &str,
     timeout: Option<Duration>,
     source_paths: Vec<String>,
+    mut cancellation: Option<watch::Receiver<bool>>,
     mut publish: F,
 ) -> Result<RunOutput, AdapterError>
 where
@@ -923,13 +968,45 @@ where
             publish(finished_event(&output));
             return Ok(output);
         }
+        if mode == "incomplete" {
+            let output = RunOutput {
+                contract_version: CONTRACT_VERSION,
+                lifecycle: "incomplete",
+                outcome: "incomplete_output",
+                exit_code: Some(0),
+                resolved_model: None,
+                effort: None,
+                report: None,
+                diagnostics: Vec::new(),
+            };
+            publish(finished_event(&output));
+            return Ok(output);
+        }
+        if mode == "late" {
+            publish(event(RunEventDetail::Activity {
+                timestamp: 0,
+                activity: "text",
+            }));
+            wait_for_cancellation(&mut cancellation).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Test seam: emulate a non-cooperative process that reports a
+            // valid result after cancellation was requested.
+            let output = fake_output(&source_paths, "success");
+            publish(finished_event(&output));
+            return Ok(output);
+        }
     }
     let Some(executable) = executable() else {
         let output = failed_output("unavailable", None, Vec::new());
         publish(finished_event(&output));
         return Ok(output);
     };
-    if let Err((outcome, diagnostics)) = compatibility(&executable).await {
+    if let Err((outcome, diagnostics)) = compatibility(&executable, cancellation.clone()).await {
+        if outcome == "cancelled" {
+            let output = cancelled_output(diagnostics);
+            publish(finished_event(&output));
+            return Ok(output);
+        }
         let output = failed_output(outcome, None, diagnostics);
         publish(finished_event(&output));
         return Ok(output);
@@ -942,6 +1019,7 @@ where
         run_invocation(&executable, Path::new(&config.working_directory)),
         Some(prompt.as_bytes()),
         timeout,
+        cancellation,
         |diagnostic| {
             publish(event(RunEventDetail::Diagnostic {
                 stream: diagnostic.stream,
@@ -959,6 +1037,7 @@ where
         ProcessResult::Finished {
             exit_code,
             timed_out,
+            cancelled,
             io_failed,
             diagnostics_overflowed,
             diagnostics,
@@ -966,6 +1045,7 @@ where
             state,
             exit_code,
             timed_out,
+            cancelled,
             io_failed,
             diagnostics_overflowed,
             diagnostics,
@@ -975,7 +1055,7 @@ where
     Ok(output)
 }
 
-fn finished_event(output: &RunOutput) -> RunEvent {
+pub fn finished_event(output: &RunOutput) -> RunEvent {
     event(RunEventDetail::Finished {
         lifecycle: output.lifecycle,
         outcome: output.outcome,
@@ -990,11 +1070,14 @@ fn finish(
     mut state: ContractState,
     exit_code: Option<i32>,
     timed_out: bool,
+    cancelled: bool,
     io_failed: bool,
     diagnostics_overflowed: bool,
     diagnostics: Vec<RunDiagnostic>,
 ) -> RunOutput {
-    let (lifecycle, outcome) = if timed_out {
+    let (lifecycle, outcome) = if cancelled {
+        ("cancelled", "cancelled")
+    } else if timed_out {
         ("failed", "timed_out")
     } else if exit_code != Some(0) {
         ("failed", "process_failed")
@@ -1028,6 +1111,19 @@ fn finish(
             .map(|payload| payload.resolved_model.clone()),
         effort: payload.as_ref().map(|payload| payload.effort.clone()),
         report: payload.map(|payload| serde_json::to_value(payload.report).unwrap()),
+        diagnostics,
+    }
+}
+
+pub fn cancelled_output(diagnostics: Vec<RunDiagnostic>) -> RunOutput {
+    RunOutput {
+        contract_version: CONTRACT_VERSION,
+        lifecycle: "cancelled",
+        outcome: "cancelled",
+        exit_code: None,
+        resolved_model: None,
+        effort: None,
+        report: None,
         diagnostics,
     }
 }
@@ -1124,7 +1220,15 @@ mod tests {
                 content: content.clone(),
             }))
             .collect();
-        finish(state, exit_code, timed_out, false, false, diagnostics)
+        finish(
+            state,
+            exit_code,
+            timed_out,
+            false,
+            false,
+            false,
+            diagnostics,
+        )
     }
 
     fn payload(version: &str) -> Value {
@@ -1344,7 +1448,7 @@ mod tests {
             .map(Into::into)
             .collect(),
         };
-        let result = execute(fixture, None, Some(Duration::from_secs(3)), |_| {}).await;
+        let result = execute(fixture, None, Some(Duration::from_secs(3)), None, |_| {}).await;
         std::env::remove_var("JOBFINDER_ADAPTER_FIXTURE_DIRECTORY");
         assert!(matches!(
             result,
@@ -1363,6 +1467,7 @@ mod tests {
             },
             None,
             Some(Duration::from_secs(1)),
+            None,
             |_| {},
         )
         .await;
@@ -1381,7 +1486,14 @@ mod tests {
             .collect(),
         };
         let started = std::time::Instant::now();
-        let result = execute(sleeping, None, Some(Duration::from_millis(100)), |_| {}).await;
+        let result = execute(
+            sleeping,
+            None,
+            Some(Duration::from_millis(100)),
+            None,
+            |_| {},
+        )
+        .await;
         assert!(matches!(
             result,
             ProcessResult::Finished {
@@ -1390,6 +1502,71 @@ mod tests {
             }
         ));
         assert!(started.elapsed() < Duration::from_secs(3));
+
+        let (sender, cancellation) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sender.send_replace(true);
+        });
+        let cancellable = Invocation {
+            executable: std::env::current_exe().unwrap(),
+            current_directory: temp.path().to_owned(),
+            arguments: [
+                "--exact",
+                "opencode::tests::sleeping_process_fixture",
+                "--ignored",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        };
+        let result = execute(
+            cancellable,
+            None,
+            Some(Duration::from_secs(3)),
+            Some(cancellation),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ProcessResult::Finished {
+                cancelled: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_fixture_can_complete_after_a_cancellation_signal() {
+        let (sender, receiver) = watch::channel(false);
+        sender.send_replace(true);
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", "late");
+        let output = run_trusted(
+            &Config {
+                repository: "C:\\sources".into(),
+                working_directory: "C:\\working".into(),
+                career_material_paths: Vec::new(),
+                db_host: "127.0.0.1".into(),
+                db_port: 5432,
+                db_name: "test".into(),
+                db_user: "test".into(),
+                password_env: String::new(),
+            },
+            "prompt",
+            None,
+            vec!["career/profile.md".into()],
+            Some(receiver),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+        assert_eq!(
+            (output.lifecycle, output.outcome),
+            ("completed", "completed")
+        );
+        assert!(output.report.is_some());
     }
 
     #[test]

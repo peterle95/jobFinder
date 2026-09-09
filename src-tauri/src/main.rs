@@ -6,8 +6,77 @@ mod sources;
 mod storage;
 
 use setup::{Config, Diagnostic, Loaded, Store};
+use std::sync::Mutex;
 use tauri::ipc::Channel;
 use tauri::Manager;
+use tokio::sync::watch;
+
+#[derive(Default)]
+struct ActiveRuns(Mutex<Option<ActiveRun>>);
+
+struct ActiveRun {
+    sender: watch::Sender<bool>,
+    cancelled: bool,
+}
+
+fn finalize_output(
+    output: opencode::RunOutput,
+    completed_without_cancellation: bool,
+) -> opencode::RunOutput {
+    if completed_without_cancellation {
+        output
+    } else {
+        opencode::cancelled_output(output.diagnostics)
+    }
+}
+
+impl ActiveRuns {
+    fn begin(&self) -> Result<watch::Receiver<bool>, storage::StorageError> {
+        let mut active = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.is_some() {
+            return Err(storage::StorageError {
+                code: "conflict",
+                message: "Another Evaluation Run is already active. Cancel it or wait for its terminal outcome before starting another.",
+            });
+        }
+        let (sender, receiver) = watch::channel(false);
+        *active = Some(ActiveRun {
+            sender,
+            cancelled: false,
+        });
+        Ok(receiver)
+    }
+
+    fn cancel(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .is_some_and(|active| {
+                active.cancelled = true;
+                active.sender.send_replace(true);
+                true
+            })
+    }
+
+    fn complete(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .is_some_and(|active| !active.cancelled)
+    }
+
+    fn finish(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+}
 
 #[tauri::command]
 fn load_config(store: tauri::State<'_, Store>) -> Loaded {
@@ -122,6 +191,132 @@ fn frozen_dir(working: &str, evaluation_tag: &str) -> std::path::PathBuf {
     std::path::Path::new(working).join(format!("jobfinder-frozen-{evaluation_tag}"))
 }
 
+fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError> {
+    if timeout_ms == Some(0) {
+        return Err(storage::StorageError {
+            code: "invalid",
+            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
+        });
+    }
+    Ok(())
+}
+
+async fn execute_evaluation(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    evaluation: storage::Evaluation,
+    prior_run_id: Option<String>,
+    timeout_ms: Option<u64>,
+    on_event: Channel<opencode::RunEvent>,
+    cancellation: watch::Receiver<bool>,
+    active_runs: &ActiveRuns,
+) -> Result<storage::Evaluation, storage::StorageError> {
+    // The model reads a temporary copy of persisted snapshots, never live paths.
+    let frozen = frozen_dir(&config.working_directory, &evaluation.id);
+    let mut mapping = Vec::with_capacity(evaluation.snapshots.len());
+    if std::fs::create_dir_all(&frozen).is_err() {
+        active_runs.finish();
+        return Err(storage::StorageError {
+            code: "unavailable",
+            message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
+        });
+    }
+    for (position, snapshot) in evaluation.snapshots.iter().enumerate() {
+        let relative = format!("snapshot-{position}.bin");
+        if std::fs::write(frozen.join(&relative), &snapshot.content).is_err() {
+            let _ = std::fs::remove_dir_all(&frozen);
+            active_runs.finish();
+            return Err(storage::StorageError {
+                code: "unavailable",
+                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
+            });
+        }
+        mapping.push((snapshot.source_path.clone(), relative));
+    }
+    let prompt =
+        opencode::evaluation_prompt(&evaluation.posting, &frozen.to_string_lossy(), &mapping);
+    let identities = mapping
+        .iter()
+        .map(|(original, _)| original.clone())
+        .collect::<Vec<_>>();
+    let result = async {
+        let run_result = opencode::run_trusted(
+            config,
+            &prompt,
+            timeout_ms,
+            identities.clone(),
+            Some(cancellation),
+            |event| {
+                if !matches!(&event.detail, opencode::RunEventDetail::Finished { .. }) {
+                    let _ = on_event.send(event);
+                }
+            },
+        )
+        .await;
+        // This atomic handoff makes cancellation and acceptance mutually
+        // exclusive: once acceptance begins, the Run is no longer cancellable.
+        let completed_without_cancellation = active_runs.complete();
+        let output = run_result.map_err(|_| storage::StorageError {
+            code: "invalid",
+            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
+        })?;
+        let mut output = finalize_output(output, completed_without_cancellation);
+        let mut run_lifecycle = output.lifecycle.to_string();
+        let mut evaluation_lifecycle = match run_lifecycle.as_str() {
+            "completed" => "accepted",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            _ => "incomplete",
+        };
+        let report = if run_lifecycle == "completed" {
+            output
+                .report
+                .as_ref()
+                .and_then(|value| opencode::normalize_accepted_report(value, &identities))
+        } else {
+            None
+        };
+        if evaluation_lifecycle == "accepted" && report.is_none() {
+            run_lifecycle = "failed".into();
+            evaluation_lifecycle = "failed";
+            output.lifecycle = "failed";
+            output.outcome = "rejected_output";
+            output.report = None;
+        } else {
+            output.report = report.clone();
+        }
+        let _ = on_event.send(opencode::finished_event(&output));
+        storage::append_run_and_set_evaluation(
+            pool,
+            storage::PersistRunRequest {
+                evaluation_id: evaluation.id.clone(),
+                prior_run_id,
+                prompt,
+                prompt_version: opencode::EVALUATION_PROMPT_VERSION.into(),
+                contract_version: opencode::CONTRACT_VERSION.into(),
+                model: output.resolved_model.unwrap_or("unresolved".into()),
+                effort: output.effort.unwrap_or("unresolved".into()),
+                lifecycle: run_lifecycle,
+                diagnostics: output
+                    .diagnostics
+                    .into_iter()
+                    .map(|diagnostic| storage::DiagnosticInput {
+                        kind: diagnostic.stream.to_string(),
+                        content: diagnostic.content,
+                    })
+                    .collect(),
+            },
+            evaluation_lifecycle,
+            report,
+        )
+        .await?;
+        storage::load_evaluation(pool, &evaluation.id).await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&frozen);
+    result
+}
+
 #[tauri::command]
 async fn start_evaluation(
     posting: String,
@@ -129,24 +324,38 @@ async fn start_evaluation(
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
+    active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
+    validate_timeout(timeout_ms)?;
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid source boundary before starting an Evaluation.",
     })?;
-    let snapshots = sources::snapshot(
+    let cancellation = active_runs.begin()?;
+    let snapshots = match sources::snapshot(
         &config,
         &paths
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>(),
-    )
-    .map_err(|error| storage::StorageError {
-        code: error.code,
-        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
-    })?;
-    let pool = storage::connect(&config).await?;
+    ) {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            active_runs.finish();
+            return Err(storage::StorageError {
+                code: error.code,
+                message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
+            });
+        }
+    };
+    let pool = match storage::connect(&config).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            active_runs.finish();
+            return Err(error);
+        }
+    };
     let created = storage::create_evaluation(
         &pool,
         storage::CreateEvaluationRequest {
@@ -159,114 +368,90 @@ async fn start_evaluation(
         Ok(evaluation) => evaluation,
         Err(error) => {
             pool.close().await;
+            active_runs.finish();
             return Err(error);
         }
     };
-    // Freeze captured bytes under the writable working directory so the model
-    // reads sealed inputs, never live source paths. Best-effort cleanup.
-    let frozen = frozen_dir(&config.working_directory, &evaluation.id);
-    let mut mapping = Vec::with_capacity(evaluation.snapshots.len());
-    let mut frozen_ok = true;
-    if std::fs::create_dir_all(&frozen).is_err() {
-        frozen_ok = false;
-    } else {
-        for (position, snapshot) in evaluation.snapshots.iter().enumerate() {
-            let relative = format!("snapshot-{position}.bin");
-            if std::fs::write(frozen.join(&relative), &snapshot.content).is_err() {
-                frozen_ok = false;
-                break;
-            }
-            mapping.push((snapshot.source_path.clone(), relative));
-        }
-    }
-    if !frozen_ok {
-        let _ = std::fs::remove_dir_all(&frozen);
-        pool.close().await;
-        return Err(storage::StorageError {
-            code: "unavailable",
-            message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-        });
-    }
-    let frozen_display = frozen.to_string_lossy().into_owned();
-    let prompt = opencode::evaluation_prompt(&posting, &frozen_display, &mapping);
-    let identities = mapping
-        .iter()
-        .map(|(original, _)| original.clone())
-        .collect::<Vec<_>>();
-    let output = match opencode::run_trusted(
-        &config,
-        &prompt,
-        timeout_ms,
-        identities.clone(),
-        |event| {
-            let _ = on_event.send(event);
-        },
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err(_) => {
-            let _ = std::fs::remove_dir_all(&frozen);
-            pool.close().await;
-            return Err(storage::StorageError {
-                code: "invalid",
-                message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
-            });
-        }
-    };
-    let _ = std::fs::remove_dir_all(&frozen);
-    let mut run_lifecycle = output.lifecycle.to_string();
-    let mut evaluation_lifecycle = match run_lifecycle.as_str() {
-        "completed" => "accepted",
-        "failed" => "failed",
-        _ => "incomplete",
-    };
-    // Host-side acceptance: schema, provenance, and protected-characteristic
-    // exclusion, with product-owned score/recommendation recomputed from the
-    // Criterion statuses. Anything else fails closed with no accepted report.
-    let report = if run_lifecycle == "completed" {
-        output
-            .report
-            .as_ref()
-            .and_then(|value| opencode::normalize_accepted_report(value, &identities))
-    } else {
-        None
-    };
-    if evaluation_lifecycle == "accepted" && report.is_none() {
-        run_lifecycle = "failed".into();
-        evaluation_lifecycle = "failed";
-    }
-    let persisted = storage::append_run_and_set_evaluation(
+    let loaded = execute_evaluation(
         &pool,
-        storage::PersistRunRequest {
-            evaluation_id: evaluation.id.clone(),
-            prior_run_id: None,
-            prompt,
-            prompt_version: opencode::EVALUATION_PROMPT_VERSION.into(),
-            contract_version: opencode::CONTRACT_VERSION.into(),
-            model: output.resolved_model.clone().unwrap_or("unresolved".into()),
-            effort: output.effort.clone().unwrap_or("unresolved".into()),
-            lifecycle: run_lifecycle,
-            diagnostics: output
-                .diagnostics
-                .iter()
-                .map(|diagnostic| storage::DiagnosticInput {
-                    kind: diagnostic.stream.to_string(),
-                    content: diagnostic.content.clone(),
-                })
-                .collect(),
-        },
-        evaluation_lifecycle,
-        report,
+        &config,
+        evaluation,
+        None,
+        timeout_ms,
+        on_event,
+        cancellation,
+        &active_runs,
     )
     .await;
-    if let Err(error) = persisted {
-        pool.close().await;
-        return Err(error);
-    }
-    let loaded = storage::load_evaluation(&pool, &evaluation.id).await;
     pool.close().await;
     loaded
+}
+
+#[tauri::command]
+fn cancel_active_evaluation(
+    active_runs: tauri::State<'_, ActiveRuns>,
+) -> Result<(), storage::StorageError> {
+    if active_runs.cancel() {
+        Ok(())
+    } else {
+        Err(storage::StorageError {
+            code: "not_found",
+            message: "No active Evaluation Run is available to cancel.",
+        })
+    }
+}
+
+#[tauri::command]
+async fn retry_evaluation(
+    evaluation_id: String,
+    prior_run_id: String,
+    timeout_ms: Option<u64>,
+    on_event: Channel<opencode::RunEvent>,
+    store: tauri::State<'_, Store>,
+    active_runs: tauri::State<'_, ActiveRuns>,
+) -> Result<storage::Evaluation, storage::StorageError> {
+    validate_timeout(timeout_ms)?;
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid local configuration before retrying an Evaluation.",
+    })?;
+    let cancellation = active_runs.begin()?;
+    let pool = match storage::connect(&config).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            active_runs.finish();
+            return Err(error);
+        }
+    };
+    let evaluation = match storage::load_evaluation(&pool, &evaluation_id).await {
+        Ok(evaluation) => evaluation,
+        Err(error) => {
+            pool.close().await;
+            active_runs.finish();
+            return Err(error);
+        }
+    };
+    if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
+        pool.close().await;
+        active_runs.finish();
+        return Err(storage::StorageError {
+            code: "conflict",
+            message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
+        });
+    }
+    let result = execute_evaluation(
+        &pool,
+        &config,
+        evaluation,
+        Some(prior_run_id),
+        timeout_ms,
+        on_event,
+        cancellation,
+        &active_runs,
+    )
+    .await;
+    pool.close().await;
+    result
 }
 
 #[tauri::command]
@@ -305,6 +490,7 @@ fn main() {
                 app.path().app_config_dir()?,
                 app.path().app_local_data_dir()?,
             ));
+            app.manage(ActiveRuns::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -316,6 +502,8 @@ fn main() {
             create_evaluation,
             persist_run,
             start_evaluation,
+            cancel_active_evaluation,
+            retry_evaluation,
             load_evaluation,
             delete_evaluation
         ])
@@ -329,6 +517,37 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
+    fn cancellation_handoff_discards_a_late_accepted_output() {
+        let active = ActiveRuns::default();
+        let _cancellation = active.begin().unwrap();
+        assert!(active.cancel());
+        let output = finalize_output(
+            opencode::RunOutput {
+                contract_version: opencode::CONTRACT_VERSION,
+                lifecycle: "completed",
+                outcome: "completed",
+                exit_code: Some(0),
+                resolved_model: Some("provider/model".into()),
+                effort: Some("high".into()),
+                report: Some(json!({ "late": true })),
+                diagnostics: Vec::new(),
+            },
+            active.complete(),
+        );
+        assert_eq!(
+            (output.lifecycle, output.outcome),
+            ("cancelled", "cancelled")
+        );
+        assert!(output.report.is_none());
+    }
+
+    #[test]
+    fn zero_timeout_is_rejected_before_any_evaluation_is_created() {
+        assert_eq!(validate_timeout(Some(0)).unwrap_err().code, "invalid");
+        assert!(validate_timeout(None).is_ok());
+    }
+
+    #[test]
     fn command_smoke_load_save_reload_and_first_run_diagnostics() {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
@@ -340,6 +559,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
+            .manage(ActiveRuns::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
@@ -349,6 +569,8 @@ mod tests {
                 create_evaluation,
                 persist_run,
                 start_evaluation,
+                cancel_active_evaluation,
+                retry_evaluation,
                 load_evaluation,
                 delete_evaluation
             ])
@@ -521,6 +743,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
+            .manage(ActiveRuns::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
@@ -530,6 +753,8 @@ mod tests {
                 create_evaluation,
                 persist_run,
                 start_evaluation,
+                cancel_active_evaluation,
+                retry_evaluation,
                 load_evaluation,
                 delete_evaluation
             ])
@@ -624,6 +849,44 @@ mod tests {
             if reloaded["acceptedReport"] != evaluation["acceptedReport"] {
                 return Err("accepted report did not survive reload".into());
             }
+            // Retry uses the persisted Evaluation, including the posting and
+            // frozen snapshots, rather than the changed live source file.
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            let retried = call(
+                "retry_evaluation",
+                json!({
+                    "evaluation_id": evaluation["id"],
+                    "prior_run_id": evaluation["runs"][0]["id"],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:9",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            if retried["runs"].as_array().map_or(0, Vec::len) != 2
+                || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
+                || retried["snapshots"][0]["content"] == json!([99, 104, 97, 110, 103, 101, 100])
+            {
+                return Err("retry did not preserve the prior frozen inputs and link".into());
+            }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "failure");
+            let failed_retry = call(
+                "retry_evaluation",
+                json!({
+                    "evaluation_id": evaluation["id"],
+                    "prior_run_id": retried["runs"][1]["id"],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:10",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            if failed_retry["lifecycle"] != "accepted"
+                || failed_retry["runs"][2]["lifecycle"] != "failed"
+                || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
+            {
+                return Err("a failed retry erased the prior accepted report".into());
+            }
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "failure");
             let failed = call(
                 "start_evaluation",
@@ -638,6 +901,23 @@ mod tests {
             std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
             if failed["lifecycle"] != "failed" || !failed["acceptedReport"].is_null() {
                 return Err(format!("failure must persist without a report: {failed}"));
+            }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "incomplete");
+            let incomplete = call(
+                "start_evaluation",
+                json!({
+                    "posting": "Incomplete posting",
+                    "paths": [sources.join("cv.md")],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:11",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            if incomplete["lifecycle"] != "incomplete" || !incomplete["acceptedReport"].is_null() {
+                return Err(format!(
+                    "incomplete output must persist without a report: {incomplete}"
+                ));
             }
             Ok(())
         })();

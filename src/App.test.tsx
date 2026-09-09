@@ -108,6 +108,7 @@ test('starts an Evaluation from the posting and renders the accepted report with
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low', diagnostics: [] }] };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -121,10 +122,15 @@ test('starts an Evaluation from the posting and renders the accepted report with
   expect(screen.getByText('Relevant experience - 100%')).toBeTruthy();
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
-  expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-    posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+    expect(invoke).toHaveBeenCalledWith('start_evaluation', {
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+      evaluation_id: '1', prior_run_id: '1', timeout_ms: null, on_event: {},
+    }));
+    expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
   });
-});
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
@@ -139,6 +145,23 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByText(/could not complete/);
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('exposes cancellation while an Evaluation Run is active', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') return new Promise(() => {});
+    if (command === 'cancel_active_evaluation') return undefined;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
+  expect(screen.getByText('Cancelling the active Run...')).toBeTruthy();
 });
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
