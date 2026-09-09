@@ -466,6 +466,16 @@ async fn load_evaluation(
 }
 
 #[tauri::command]
+async fn list_evaluations(
+    store: tauri::State<'_, Store>,
+) -> Result<Vec<storage::EvaluationHistory>, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::list_evaluations(&pool).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn delete_evaluation(
     evaluation_id: String,
     store: tauri::State<'_, Store>,
@@ -505,6 +515,7 @@ fn main() {
             cancel_active_evaluation,
             retry_evaluation,
             load_evaluation,
+            list_evaluations,
             delete_evaluation
         ])
         .run(tauri::generate_context!())
@@ -572,6 +583,7 @@ mod tests {
                 cancel_active_evaluation,
                 retry_evaluation,
                 load_evaluation,
+                list_evaluations,
                 delete_evaluation
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -756,6 +768,7 @@ mod tests {
                 cancel_active_evaluation,
                 retry_evaluation,
                 load_evaluation,
+                list_evaluations,
                 delete_evaluation
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -822,6 +835,18 @@ mod tests {
                 != evaluation["snapshots"][0]["sourcePath"]
             {
                 return Err("evidence is not provenance-bound".into());
+            }
+            let history = call("list_evaluations", json!({})).map_err(|error| error.to_string())?;
+            if history.as_array().map_or(0, Vec::len) != 1
+                || history[0]["id"] != evaluation["id"]
+                || history[0]["title"] != "Senior engineer posting"
+                || history[0]["score"] != 100
+                || history[0]["recommendation"] != "Strong match"
+                || history[0].get("acceptedReport").is_some()
+                || history[0].get("runs").is_some()
+                || history[0].get("snapshots").is_some()
+            {
+                return Err("history did not return an isolated Evaluation summary".into());
             }
             let kinds: Vec<String> = events
                 .lock()

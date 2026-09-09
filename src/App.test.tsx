@@ -47,7 +47,11 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config });
   view.unmount();
-  vi.mocked(invoke).mockImplementation(async command => command === 'load_config' ? { config, diagnostic: { ...missing, status: 'ready' } } : checks);
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'list_evaluations') return [];
+    return checks;
+  });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe(config.repository));
   await screen.findByText(/migrations apply automatically/);
@@ -56,7 +60,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
 });
 
 test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
-  vi.mocked(invoke).mockImplementation(async command => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'snapshot_sources') return [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }];
@@ -175,4 +179,40 @@ test('does not report a failed save when only the subsequent checks fail', async
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.');
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('shows lifecycle-labelled history and loads only the selected Evaluation', async () => {
+  const accepted = { id: '1', title: 'Accepted posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
+  const incomplete = { id: '2', title: 'Incomplete posting', lifecycle: 'incomplete', createdAt: '2026-09-08T12:00:00Z', score: null, recommendation: null };
+  const cancelled = { id: '3', title: 'Cancelled posting', lifecycle: 'cancelled', createdAt: '2026-09-07T12:00:00Z', score: null, recommendation: null };
+  const failed = { id: '4', title: 'Failed posting', lifecycle: 'failed', createdAt: '2026-09-06T12:00:00Z', score: null, recommendation: null };
+  const active = { id: '5', title: 'Active posting', lifecycle: 'submitted', createdAt: '2026-09-05T12:00:00Z', score: null, recommendation: null };
+  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const acceptedLoaded = { ...accepted, posting: 'Accepted posting', acceptedReport, snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'accepted-model', effort: 'low' }] };
+  const loaded = { ...incomplete, posting: 'Incomplete posting', acceptedReport: null, snapshots: [], runs: [{ id: '2', lifecycle: 'incomplete', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }] };
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') return [accepted, incomplete, cancelled, failed, active];
+    if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1' ? acceptedLoaded : loaded;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Evaluation history' })).toBeTruthy();
+  for (const lifecycle of ['accepted', 'incomplete', 'cancelled', 'failed', 'submitted']) {
+    expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
+  }
+  fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
+  expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Accepted posting');
+  expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
+  fireEvent.click(screen.getByRole('button', { name: /incomplete posting/i }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '2' }));
+  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.queryByLabelText('Accepted report')).toBeNull();
+  expect(screen.queryByText('Accepted excerpt.')).toBeNull();
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Incomplete posting');
+  expect(screen.getByLabelText('Run history').textContent).toContain('fake-model');
 });

@@ -35,6 +35,7 @@ type Evaluation = {
   id: string; posting: string; lifecycle: string; acceptedReport: Report | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[];
 };
+type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { title: string; score: number | null; recommendation: string | null };
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   dbName: 'jobfinder', dbUser: 'postgres', passwordEnv: '',
@@ -50,12 +51,20 @@ export default function App() {
   const [posting, setPosting] = useState('');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
+  const [history, setHistory] = useState<EvaluationHistory[]>([]);
+  const [historyNotice, setHistoryNotice] = useState('');
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const desktop = isTauri();
 
   async function refresh() {
     setDiagnostics(await invoke<Diagnostic[]>('run_diagnostics'));
+  }
+
+  async function refreshHistory() {
+    if (!desktop) return;
+    try { setHistory(await invoke<EvaluationHistory[]>('list_evaluations')); setHistoryNotice(''); }
+    catch { setHistoryNotice('Local history is unavailable. Check PostgreSQL and refresh.'); }
   }
 
   useEffect(() => {
@@ -67,10 +76,11 @@ export default function App() {
     async function load() {
       try {
         const loaded = await invoke<Loaded>('load_config');
-        if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
+         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
         setDiagnostics([loaded.diagnostic]);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
-        await refresh();
+         await refresh();
+         if (loaded.config) await refreshHistory();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
       } finally { setBusy(false); }
@@ -87,11 +97,16 @@ export default function App() {
       if (result.status === 'ready') {
         setSavedConfig(null);
         setSnapshots([]);
+        setEvaluation(null);
+        setRunEvents([]);
+        setHistory([]);
+        setHistoryNotice('');
         try { await refresh(); }
         catch { setNotice('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.'); }
         try {
           const saved = await invoke<Loaded>('load_config');
-          if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
+           if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
+           if (saved.config) await refreshHistory();
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
         } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
       }
@@ -128,7 +143,8 @@ export default function App() {
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
-      setEvaluation(result);
+       setEvaluation(result);
+       await refreshHistory();
       const latestRun = result.runs.at(-1);
       setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
@@ -154,6 +170,19 @@ export default function App() {
     setEvalNotice('Cancelling the active Run...');
     try { await invoke('cancel_active_evaluation'); }
     catch { setEvalNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
+  }
+
+  async function selectEvaluation(evaluationId: string) {
+    setEvalBusy(true);
+    setRunEvents([]);
+    setEvalNotice('Loading the selected Evaluation from local history...');
+    try {
+      const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
+      setEvaluation(selected);
+      setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
+    } catch {
+      setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
+    } finally { setEvalBusy(false); }
   }
 
   function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths'>, label: string, placeholder?: string) {
@@ -190,8 +219,18 @@ export default function App() {
           </form>
           <p className="notice" role="status">{notice}</p>
         </section>
-        <aside className="rail">
-          {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
+         <aside className="rail">
+           {savedConfig && <section className="glass history" aria-labelledby="history-title" aria-busy={evalBusy}>
+             <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop}>Refresh</button></div>
+              {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
+                <button type="button" className={evaluation?.id === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => void selectEvaluation(item.id)} disabled={evalBusy} aria-pressed={evaluation?.id === item.id}>
+                  <span className="history-title">{item.title || `Evaluation ${item.id}`}</span><span className={`status ${item.lifecycle}`}>{item.lifecycle}</span>
+                 <small>{new Date(item.createdAt).toLocaleString()}</small>
+                  {item.score !== null && item.recommendation && <span className="history-score">{item.score}/100 - {item.recommendation}</span>}
+                </button>
+               </li>)}</ol> : <p className="helper">No Evaluations saved yet. Start with a new brief below.</p>}
+           </section>}
+           {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
             <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
             <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
             <h3>Explicit career materials</h3>
@@ -212,15 +251,19 @@ export default function App() {
           <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
         </aside>
       </div>
-      {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
-        <p className="eyebrow">04 / Evaluation</p><h2 id="evaluation-title">Evaluate one posting</h2>
+       {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+          {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
+          <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
-          <p className="notice" role="status">{evalNotice}</p>
+           <p className="notice" role="status">{evalNotice}</p>
+           {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
+             {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
+           </section>}
           {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
           {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
             <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}

@@ -86,6 +86,17 @@ pub struct Evaluation {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EvaluationHistory {
+    pub id: String,
+    pub title: String,
+    pub lifecycle: String,
+    pub score: Option<i32>,
+    pub recommendation: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub position: i32,
     pub source_path: String,
@@ -531,6 +542,24 @@ pub async fn load_evaluation(
             .collect(),
         runs,
     })
+}
+
+pub async fn list_evaluations(pool: &PgPool) -> Result<Vec<EvaluationHistory>, StorageError> {
+    let rows = sqlx::query("SELECT id::text, LEFT(SPLIT_PART(posting, E'\\n', 1), 240), lifecycle, (accepted_report ->> 'score')::integer, accepted_report ->> 'recommendation', created_at::text FROM evaluations ORDER BY created_at DESC, id DESC LIMIT 100")
+        .fetch_all(pool)
+        .await
+        .map_err(operation_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| EvaluationHistory {
+            id: row.get(0),
+            title: row.get(1),
+            lifecycle: row.get(2),
+            score: row.get(3),
+            recommendation: row.get(4),
+            created_at: row.get(5),
+        })
+        .collect())
 }
 
 pub async fn delete_evaluation(pool: &PgPool, evaluation_id: &str) -> Result<(), StorageError> {
