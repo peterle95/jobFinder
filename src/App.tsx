@@ -60,6 +60,7 @@ export default function App() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const desktop = isTauri();
 
   async function refresh() {
@@ -247,35 +248,104 @@ export default function App() {
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
   }
 
+  const settings = <section className="glass settings-page" aria-labelledby="settings-title">
+    <div className="settings-heading"><div><p className="eyebrow">Settings</p><h2 id="settings-title">Local workspace</h2></div></div>
+    <form onSubmit={save}>
+      <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
+        {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
+        {textField('workingDirectory', 'OpenCode working directory', 'C:\\Users\\you\\Workspace')}
+        <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'} autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
+        <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+      </fieldset>
+      <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
+        <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
+          <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
+          {textField('dbName', 'Database')}{textField('dbUser', 'User')}
+        </div>
+        {textField('passwordEnv', 'Password environment variable (optional)', 'JOBFINDER_DB_PASSWORD')}
+        <p className="helper">Enter a variable name, never a password or connection URL. Only 127.0.0.1, ::1, or localhost is allowed. Reachability runs SELECT 1; a separate check automatically verifies and applies embedded forward-only migrations.</p>
+      </fieldset>
+      <div className="actions"><button className="primary" disabled={busy || documentBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
+    </form>
+    <p className="notice" role="status">{notice}</p>
+    <section className="settings-checks" aria-labelledby="settings-checks-title" aria-busy={busy}>
+      <p className="eyebrow">Readiness</p><h3 id="settings-checks-title">Saved settings checks</h3>
+      <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
+        <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+        <p>{item.message}</p>
+      </li>)}</ul>
+      <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
+    </section>
+  </section>;
+
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Evaluation</span></header>
-    <main id="main">
-      <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
-        <p>Connect your local tools, then run your first Evaluation. Your career materials stay untouched; scoring is deterministic and decision support only, never a hiring decision.</p></section>
+    {settingsOpen ? <>
+      <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button className="settings-button" type="button" onClick={() => setSettingsOpen(false)}>Back to jobFinder</button></header>
+      <main id="main">{settings}</main>
+    </> : <>
+      <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button className="settings-button" type="button" onClick={() => setSettingsOpen(true)} aria-label="Open settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.67 2.76h4.66l.48 2.22c.65.27 1.26.63 1.81 1.08l2.17-.68 2.33 4.04-1.69 1.5c.07.37.1.73.1 1.08s-.03.71-.1 1.08l1.69 1.5-2.33 4.04-2.17-.68c-.55.45-1.16.81-1.81 1.08l-.48 2.22H9.67l-.48-2.22a8.15 8.15 0 0 1-1.81-1.08l-2.17.68-2.33-4.04 1.69-1.5a6.4 6.4 0 0 1 0-2.16l-1.69-1.5 2.33-4.04 2.17.68a8.15 8.15 0 0 1 1.81-1.08l.48-2.22Z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Settings</span></button></header>
+      <main id="main">
+      <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+        {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
+        <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
+        <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
+          autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
+        <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || documentBusy || !desktop || !posting.trim() || !savedConfig || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
+          {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
+          {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
+          <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
+        <p className="notice" role="status">{evalNotice}</p>
+        {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
+          {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
+        </section>}
+        {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
+        {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
+          <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}
+          {run.diagnostics?.map(diagnostic => <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
+        </li>)}</ul></section> : null}
+        {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
+          <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
+            <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
+              <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs.at(-1)?.lifecycle} - {evaluation.runs.at(-1)?.model} - {evaluation.runs.at(-1)?.effort}</small></div></div>
+          <h3>Criteria & traceable evidence</h3>
+          <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
+            <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+            <p>{criterion.rationale}</p>
+            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
+              <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
+              {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
+              {item.url && <a href={item.url}>{item.url}</a>}
+            </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
+          </li>)}</ul>
+          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
+            (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
+              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
+          ))}
+          {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
+            <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
+          <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
+            <p className="helper">Generate only from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
+            <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
+              <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
+              <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>
+            {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
+              <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
+            {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
+            {evaluation.documents.map(document => {
+              const draft = documentDrafts[document.id] ?? document.content;
+              const editing = document.id in documentDrafts;
+              const label = documentName(document.kind);
+              return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+                <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
+                <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
+                  <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
+              </section>;
+            })}
+          </section>
+        </article>}
+      </section>
       <div className="layout">
-        <section className="glass setup" aria-labelledby="setup-title">
-          <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
-          <form onSubmit={save}>
-            <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
-              {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
-              {textField('workingDirectory', 'OpenCode working directory', 'C:\\Users\\you\\Workspace')}
-              <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
-              <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-            </fieldset>
-            <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
-              <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
-                <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
-                {textField('dbName', 'Database')}{textField('dbUser', 'User')}
-              </div>
-              {textField('passwordEnv', 'Password environment variable (optional)', 'JOBFINDER_DB_PASSWORD')}
-              <p className="helper">Enter a variable name, never a password or connection URL. Only 127.0.0.1, ::1, or localhost is allowed. Reachability runs SELECT 1; a separate check automatically verifies and applies embedded forward-only migrations.</p>
-            </fieldset>
-            <div className="actions"><button className="primary" disabled={busy || documentBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
-          </form>
-          <p className="notice" role="status">{notice}</p>
-        </section>
-         <aside className="rail">
+        <aside className="rail">
            {savedConfig && <section className="glass history" aria-labelledby="history-title" aria-busy={evalBusy}>
              <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop}>Refresh</button></div>
               {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
@@ -304,69 +374,10 @@ export default function App() {
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
-          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
         </aside>
       </div>
-       {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
-          {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
-          <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
-        <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
-          autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
-          <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || documentBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
-            {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
-            <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
-           <p className="notice" role="status">{evalNotice}</p>
-           {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
-             {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
-           </section>}
-          {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
-          {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
-            <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}
-            {run.diagnostics?.map(diagnostic => <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
-          </li>)}</ul></section> : null}
-        {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
-          <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
-            <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
-               <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs.at(-1)?.lifecycle} - {evaluation.runs.at(-1)?.model} - {evaluation.runs.at(-1)?.effort}</small></div></div>
-          <h3>Criteria & traceable evidence</h3>
-          <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
-            <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
-            <p>{criterion.rationale}</p>
-            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
-              <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
-              {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
-              {item.url && <a href={item.url}>{item.url}</a>}
-            </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
-          </li>)}</ul>
-          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
-            (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
-              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
-          ))}
-           {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
-             <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
-           <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
-             <p className="helper">Generate only from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
-             <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
-               <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
-               <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>
-             {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
-               <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
-             {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
-             {evaluation.documents.map(document => {
-               const draft = documentDrafts[document.id] ?? document.content;
-               const editing = document.id in documentDrafts;
-               const label = documentName(document.kind);
-               return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
-                 <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
-                 <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                   <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
-               </section>;
-             })}
-           </section>
-         </article>}
-      </section>}
-    </main>
+      </main>
+    </>}
     <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }

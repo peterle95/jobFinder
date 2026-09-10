@@ -26,17 +26,21 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
-test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
+test('opens setup on its own page and returns to the Evaluation page', async () => {
   render(<App />);
-  expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
+  expect(screen.getByRole('heading', { name: 'Local workspace' })).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
   expect(await screen.findByText(/migrations apply automatically/)).toBeTruthy();
   expect(screen.getByText('Install OpenCode. Adapter compatibility is deferred to #11.')).toBeTruthy();
   expect(screen.getByText('Start the local PostgreSQL service.')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to jobFinder' }));
+  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
 });
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   const view = render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
@@ -53,6 +57,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
     return checks;
   });
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   await waitFor(() => expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe(config.repository));
   await screen.findByText(/migrations apply automatically/);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
@@ -68,7 +73,7 @@ test('reviews the saved source boundary before creating snapshots through the de
   });
   render(<App />);
   expect(await screen.findByRole('heading', { name: 'Saved source boundary' })).toBeTruthy();
-  expect(screen.getAllByText(config.careerMaterialPaths[0])).toHaveLength(2);
+  expect(screen.getAllByText(config.careerMaterialPaths[0])).toHaveLength(1);
   expect(invoke).not.toHaveBeenCalledWith('snapshot_sources', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Check selected sources' }));
   expect(await screen.findByText('cv.md - 2 bytes')).toBeTruthy();
@@ -77,12 +82,13 @@ test('reviews the saved source boundary before creating snapshots through the de
 
 test('keeps invalid edits visible and never renders raw bridge errors', async () => {
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: 'relative' } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'invalid', message: 'Choose absolute directories.' });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
-  await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Choose absolute directories.'));
+  await waitFor(() => expect(screen.getAllByText('Choose absolute directories.')).toHaveLength(2));
   expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe('relative');
   vi.mocked(invoke).mockRejectedValueOnce(new Error('postgres://user:SECRET@remote/db'));
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
@@ -93,6 +99,7 @@ test('keeps invalid edits visible and never renders raw bridge errors', async ()
 test('browser preview is explicitly disconnected, with no backend calls or pretend persistence', async () => {
   vi.mocked(isTauri).mockReturnValue(false);
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalled();
@@ -170,6 +177,7 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
@@ -265,10 +273,12 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await waitFor(() => expect((screen.getByRole('button', { name: /second posting/i }) as HTMLButtonElement).disabled).toBe(true));
-  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
+   fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
+   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+   expect(screen.queryByRole('button', { name: 'Start Evaluation' })).toBeNull();
+   expect(screen.queryByRole('button', { name: 'Retry latest Run' })).toBeNull();
+   fireEvent.click(screen.getByRole('button', { name: 'Back to jobFinder' }));
+   fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
   rejectFirstGeneration(new Error('protected'));
   await screen.findByRole('button', { name: 'Replace cover letter' });
