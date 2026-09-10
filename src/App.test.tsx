@@ -137,11 +137,11 @@ test('starts an Evaluation from the posting and renders the accepted report with
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeoutMs: null, onEvent: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
-      evaluation_id: '1', prior_run_id: '1', timeout_ms: null, on_event: {},
+      evaluationId: '1', priorRunId: '1', timeoutMs: null, onEvent: {},
     }));
     expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
   });
@@ -205,7 +205,7 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'list_evaluations') return [accepted, incomplete, cancelled, failed, active];
-    if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1' ? acceptedLoaded : loaded;
+    if (command === 'load_evaluation') return (args as { evaluationId: string }).evaluationId === '1' ? acceptedLoaded : loaded;
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -214,13 +214,13 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluationId: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
   expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Accepted posting');
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
   fireEvent.click(screen.getByRole('button', { name: /incomplete posting/i }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '2' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluationId: '2' }));
   expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect(screen.queryByLabelText('Accepted report')).toBeNull();
   expect(screen.queryByText('Accepted excerpt.')).toBeNull();
@@ -243,7 +243,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'list_evaluations') return [first, second];
-    if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
+    if (command === 'load_evaluation') return (args as { evaluationId: string }).evaluationId === '1'
       ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
     if (command === 'save_generated_document') return { ...firstDocument, content: (args as { content: string }).content };
     if (command === 'generate_documents') {

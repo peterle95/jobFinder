@@ -736,6 +736,40 @@ mod tests {
             call("load_config", json!({})).unwrap()["diagnostic"]["status"],
             "missing"
         );
+        assert_eq!(
+            call(
+                "start_evaluation",
+                json!({
+                    "posting": "",
+                    "paths": [],
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:1",
+                }),
+            )
+            .unwrap_err()["code"],
+            "invalid"
+        );
+        assert_eq!(
+            call(
+                "retry_evaluation",
+                json!({
+                    "evaluationId": "missing",
+                    "priorRunId": "missing",
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:2",
+                }),
+            )
+            .unwrap_err()["code"],
+            "configuration"
+        );
+        assert_eq!(
+            call(
+                "load_evaluation",
+                json!({ "evaluationId": "missing" }),
+            )
+            .unwrap_err()["code"],
+            "configuration"
+        );
         // With no saved configuration this cannot connect to any database.
         let checks = call("run_diagnostics", json!({})).unwrap();
         assert_eq!(checks[0]["status"], "missing");
@@ -942,8 +976,8 @@ mod tests {
                 json!({
                     "posting": "Senior engineer posting",
                     "paths": [sources.join("cv.md")],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:7",
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:7",
                 }),
             )
             .map_err(|error| error.to_string())?;
@@ -1033,7 +1067,7 @@ mod tests {
             }
             let reloaded = call(
                 "load_evaluation",
-                json!({ "evaluation_id": evaluation["id"] }),
+                json!({ "evaluationId": evaluation["id"] }),
             )
             .map_err(|error| error.to_string())?;
             if reloaded["acceptedReport"] != evaluation["acceptedReport"] {
@@ -1060,7 +1094,7 @@ mod tests {
             }
             let reloaded = call(
                 "load_evaluation",
-                json!({ "evaluation_id": evaluation["id"] }),
+                json!({ "evaluationId": evaluation["id"] }),
             )
             .map_err(|error| error.to_string())?;
             if !reloaded["documents"].as_array().is_some_and(|documents| {
@@ -1076,8 +1110,8 @@ mod tests {
                 json!({
                     "posting": "Second accepted posting",
                     "paths": [sources.join("cv.md")],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:12",
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:12",
                 }),
             )
             .map_err(|error| error.to_string())?;
@@ -1104,10 +1138,10 @@ mod tests {
             let retried = call(
                 "retry_evaluation",
                 json!({
-                    "evaluation_id": evaluation["id"],
-                    "prior_run_id": evaluation["runs"][0]["id"],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:9",
+                    "evaluationId": evaluation["id"],
+                    "priorRunId": evaluation["runs"][0]["id"],
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:9",
                 }),
             )
             .map_err(|error| error.to_string())?;
@@ -1125,10 +1159,10 @@ mod tests {
             let failed_retry = call(
                 "retry_evaluation",
                 json!({
-                    "evaluation_id": evaluation["id"],
-                    "prior_run_id": retried["runs"][1]["id"],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:10",
+                    "evaluationId": evaluation["id"],
+                    "priorRunId": retried["runs"][1]["id"],
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:10",
                 }),
             )
             .map_err(|error| error.to_string())?;
@@ -1145,8 +1179,8 @@ mod tests {
                 json!({
                     "posting": "Another posting",
                     "paths": [sources.join("cv.md")],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:8",
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:8",
                 }),
             )
             .map_err(|error| error.to_string())?;
@@ -1160,8 +1194,8 @@ mod tests {
                 json!({
                     "posting": "Incomplete posting",
                     "paths": [sources.join("cv.md")],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:11",
+                    "timeoutMs": null,
+                    "onEvent": "__CHANNEL__:11",
                 }),
             )
             .map_err(|error| error.to_string())?;

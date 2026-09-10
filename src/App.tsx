@@ -152,7 +152,7 @@ export default function App() {
     setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
-      const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
+      const result = await invoke<Evaluation>(command, { ...arguments_, timeoutMs: null, onEvent });
        setEvaluation(result);
        await refreshHistory();
       const latestRun = result.runs.at(-1);
@@ -173,7 +173,7 @@ export default function App() {
   async function retryEvaluation() {
     const priorRun = evaluation?.runs.at(-1);
     if (!evaluation || !priorRun) return;
-    await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
+    await runEvaluation('retry_evaluation', { evaluationId: evaluation.id, priorRunId: priorRun.id });
   }
 
   async function cancelEvaluation() {
@@ -190,7 +190,7 @@ export default function App() {
     setReplaceKinds([]);
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
-      const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
+      const selected = await invoke<Evaluation>('load_evaluation', { evaluationId });
       setEvaluation(selected);
       setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
     } catch {

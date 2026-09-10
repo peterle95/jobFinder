@@ -443,7 +443,9 @@ fn valid_report(report: &Report, source_paths: &[String]) -> bool {
         && valid_list(&report.actions)
         && report.sources.len() <= 64
         && report.sources.iter().all(|source| {
-            valid_text(&source.title, 512) && valid_url(&source.url) && source.url.len() <= 4096
+            valid_text(&source.title, 512)
+                && (valid_url(&source.url) || source_paths.contains(&source.url))
+                && source.url.len() <= 4096
         })
 }
 
@@ -763,7 +765,7 @@ pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
 /// weights to 100, and never score protected characteristics.
 pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
     let mut prompt = String::from(
-        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }.\n",
+        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }. Report sources are external http/https links only; use an empty array when there are none.\n",
     );
     prompt.push_str("Posting:\n");
     prompt.push_str(posting);
@@ -847,7 +849,14 @@ pub fn aggregated_score(report: &Value) -> Option<u8> {
 fn has_protected_characteristic(report: &Report) -> bool {
     report.criteria.iter().any(|criterion| {
         let title = criterion.title.to_lowercase();
-        PROTECTED_TERMS.iter().any(|term| title.contains(term))
+        let words = title
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        PROTECTED_TERMS.iter().any(|term| {
+            let term = term.split_whitespace().collect::<Vec<_>>();
+            words.windows(term.len()).any(|words| words == term)
+        })
     })
 }
 
@@ -876,6 +885,9 @@ pub fn normalize_accepted_report(report: &Value, source_paths: &[String]) -> Opt
     let mut normalized = report.clone();
     normalized["score"] = score.into();
     normalized["recommendation"] = recommendation_for(score).into();
+    normalized["sources"]
+        .as_array_mut()?
+        .retain(|source| source["url"].as_str().is_some_and(valid_url));
     Some(normalized)
 }
 
@@ -1484,6 +1496,26 @@ mod tests {
     }
 
     #[test]
+    fn authorized_local_report_sources_are_accepted_but_not_linked() {
+        let mut local_source = payload(CONTRACT_VERSION);
+        local_source["report"]["sources"][0]["url"] = json!("career/profile.md");
+        let output = fixture_output(
+            &[run_events(&[local_source.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+
+        assert_eq!(output.lifecycle, "completed");
+        let normalized = normalize_accepted_report(
+            output.report.as_ref().unwrap(),
+            &["career/profile.md".into()],
+        )
+        .unwrap();
+        assert_eq!(normalized["sources"], json!([]));
+    }
+
+    #[test]
     fn malformed_unsupported_incomplete_exit_and_timeout_results_fail_closed() {
         let malformed = fixture_output(&[b"{broken\n".to_vec()], &[], Some(0), false);
         assert_eq!(
@@ -1844,6 +1876,12 @@ mod tests {
         let mut report = payload(CONTRACT_VERSION)["report"].clone();
         report["criteria"][0]["title"] = json!("Age fit");
         assert!(normalize_accepted_report(&report, &sources).is_none());
+
+        report["criteria"][0]["title"] = json!("Sexual-orientation requirement");
+        assert!(normalize_accepted_report(&report, &sources).is_none());
+
+        report["criteria"][0]["title"] = json!("AI agent layer and modern AI toolkit");
+        assert!(normalize_accepted_report(&report, &sources).is_some());
     }
 
     #[test]
