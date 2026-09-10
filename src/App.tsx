@@ -4,6 +4,7 @@ import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 export type Config = {
   repository: string;
   workingDirectory: string;
+  opencodeExecutable: string;
   careerMaterialPaths: string[];
   dbHost: string;
   dbPort: number;
@@ -16,7 +17,7 @@ export type Diagnostic = {
   status: 'ready' | 'missing' | 'invalid' | 'unavailable' | 'pending';
   message: string;
 };
-type Loaded = { config: Config | null; diagnostic: Diagnostic };
+type Loaded = { config: Config | null; diagnostic: Diagnostic; defaultOpencodeExecutable: string };
 type SourceSnapshot = { sourcePath: string; content: number[]; byteLength: number; modifiedUnixMs: number | null };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
@@ -38,7 +39,7 @@ type Evaluation = {
 };
 type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { title: string; score: number | null; recommendation: string | null };
 const defaults: Config = {
-  repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
+  repository: '', workingDirectory: '', opencodeExecutable: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   dbName: 'jobfinder', dbUser: 'postgres', passwordEnv: '',
 };
 
@@ -82,11 +83,13 @@ export default function App() {
     async function load() {
       try {
         const loaded = await invoke<Loaded>('load_config');
-         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
+        const saved = loaded.config;
+        if (saved) { setConfig(saved); setSavedConfig(saved); }
+        else setConfig(previous => ({ ...previous, opencodeExecutable: loaded.defaultOpencodeExecutable || defaults.opencodeExecutable }));
         setDiagnostics([loaded.diagnostic]);
-        setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
-         await refresh();
-         if (loaded.config) await refreshHistory();
+        setNotice(saved ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
+        await refresh();
+        if (saved) await refreshHistory();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
       } finally { setBusy(false); }
@@ -243,7 +246,7 @@ export default function App() {
   }
 
   function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths'>, label: string, placeholder?: string) {
-    return <label>{label}<input required={key !== 'passwordEnv'} value={config[key]} placeholder={placeholder}
+    return <label>{label}<input required={key !== 'passwordEnv' && key !== 'opencodeExecutable'} value={config[key]} placeholder={placeholder}
       autoComplete="off" spellCheck={false}
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
   }
@@ -254,8 +257,10 @@ export default function App() {
       <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
         {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
         {textField('workingDirectory', 'OpenCode working directory', 'C:\\Users\\you\\Workspace')}
+        {textField('opencodeExecutable', 'OpenCode executable', 'C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe')}
         <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'} autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
         <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+        <p className="helper">Use an absolute OpenCode executable path. New settings use this default; leave a legacy blank value to keep using PATH.</p>
       </fieldset>
       <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
         <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}

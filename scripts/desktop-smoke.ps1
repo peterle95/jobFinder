@@ -40,6 +40,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $names = @()
+    $window = $null
     do {
         if ($process.HasExited) { throw "Desktop exited early: $($process.ExitCode)" }
         $process.Refresh()
@@ -47,13 +48,38 @@ try {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
             $names = @($elements | ForEach-Object { $_.Current.Name })
-            if (($names -contains 'Make yourself at home') -and ($names -match 'Save valid local settings before verifying Evaluation storage')) { break }
+            if ($names -contains 'Evaluate one posting') { break }
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'Obsidian repository', 'OpenCode working directory', 'Career-material files')) {
+    if ($names -notcontains 'Evaluate one posting') { throw 'Initial Evaluation screen did not render.' }
+    $settings = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Open settings'))
+    if ($null -eq $settings) { throw 'Settings button was not available.' }
+    ([System.Windows.Automation.InvokePattern]$settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        if ($process.HasExited) { throw "Desktop exited early: $($process.ExitCode)" }
+        $process.Refresh()
+        if ($process.MainWindowHandle -ne 0) {
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $names = @($elements | ForEach-Object { $_.Current.Name })
+            if (($names -contains 'Local workspace') -and ($names -match 'Save valid local settings before verifying Evaluation storage')) { break }
+        }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    foreach ($expected in @('Local workspace', 'Save & check setup', 'Obsidian repository', 'OpenCode working directory', 'OpenCode executable', 'Career-material files')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
+    $actualExecutable = $null
+    foreach ($element in $elements) {
+        if ($element.Current.Name -ne 'OpenCode executable') { continue }
+        try {
+            $actualExecutable = ([System.Windows.Automation.ValuePattern]$element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)).Current.Value
+            break
+        } catch {}
+    }
+    if ($actualExecutable -ne (Join-Path $env:APPDATA 'npm\node_modules\opencode-ai\bin\opencode.exe')) { throw 'OpenCode executable default is incorrect.' }
     foreach ($expected in @('No saved configuration', 'OpenCode executable was not found', 'Save valid local settings before checking PostgreSQL', 'Save valid local settings before verifying Evaluation storage')) {
         if (-not ($names -match [regex]::Escape($expected))) { throw "First-run diagnostic missing: $expected" }
     }
@@ -71,7 +97,14 @@ try {
         }
         if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         foreach ($folder in @($configDirectory, $webviewDirectory)) {
-            if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while (Test-Path -LiteralPath $folder) {
+                try { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction Stop }
+                catch {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw }
+                    Start-Sleep -Milliseconds 250
+                }
+            }
         }
     } finally {
         if ($restoreBuild) {

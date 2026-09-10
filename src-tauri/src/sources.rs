@@ -164,7 +164,7 @@ fn opened_path(_: &File, path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::{Config, Store};
+    use crate::setup::{default_opencode_executable, Config, Store};
 
     #[test]
     fn snapshots_only_saved_allowed_files_and_freezes_their_bytes() {
@@ -184,6 +184,7 @@ mod tests {
         let config = Config {
             repository: repository.to_string_lossy().into_owned(),
             working_directory: working.to_string_lossy().into_owned(),
+            opencode_executable: default_opencode_executable(),
             career_material_paths: vec![selected_file.to_string_lossy().into_owned()],
             db_host: "127.0.0.1".into(),
             db_port: 5432,
@@ -238,6 +239,7 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
+            opencode_executable: default_opencode_executable(),
             career_material_paths: Vec::new(),
             db_host: "127.0.0.1".into(),
             db_port: 5432,

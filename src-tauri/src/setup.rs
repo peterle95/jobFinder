@@ -11,11 +11,39 @@ use std::{
 #[cfg(windows)]
 mod local_directory;
 
+pub(crate) fn default_opencode_executable() -> String {
+    #[cfg(windows)]
+    {
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .map(|path| path.join("AppData").join("Roaming"))
+            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Roaming"));
+        app_data
+            .join("npm")
+            .join("node_modules")
+            .join("opencode-ai")
+            .join("bin")
+            .join("opencode.exe")
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        "/usr/local/bin/opencode".into()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub repository: String,
     pub working_directory: String,
+    #[serde(default)]
+    pub opencode_executable: String,
     #[serde(default)]
     pub career_material_paths: Vec<String>,
     pub db_host: String,
@@ -41,9 +69,11 @@ fn diagnostic(id: &'static str, status: &'static str, message: &'static str) -> 
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Loaded {
     pub config: Option<Config>,
     pub diagnostic: Diagnostic,
+    pub default_opencode_executable: String,
 }
 
 pub struct Store {
@@ -91,6 +121,37 @@ fn directory(value: &str) -> Result<PathBuf, Diagnostic> {
     }
 }
 
+fn validate_opencode_executable(value: &str) -> Result<(), Diagnostic> {
+    let path = Path::new(value);
+    let expected = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    {
+        return Err(config_error(
+            "invalid",
+            "Choose an absolute OpenCode executable path without parent traversal.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_opencode_executable(value: &str) -> Result<PathBuf, Diagnostic> {
+    validate_opencode_executable(value)?;
+    let resolved = source_file(value)?;
+    validate_opencode_executable(&display_path(&resolved))?;
+    Ok(resolved)
+}
+
 pub(crate) fn source_file(value: &str) -> Result<PathBuf, Diagnostic> {
     let path = Path::new(value);
     if !path.is_absolute()
@@ -133,6 +194,15 @@ fn normalize(
 ) -> Result<Config, Diagnostic> {
     let repository = directory(&config.repository)?;
     let working = directory(&config.working_directory)?;
+    let opencode_executable = if config.opencode_executable.trim().is_empty() {
+        String::new()
+    } else {
+        match resolve_opencode_executable(&config.opencode_executable) {
+            Ok(path) => display_path(&path),
+            Err(error) if error.status == "missing" => config.opencode_executable.clone(),
+            Err(error) => return Err(config_error(error.status, "The OpenCode executable must resolve to a local regular file.")),
+        }
+    };
     if !saving
         && (!same_path(Path::new(&config.repository), &repository)
             || !same_path(Path::new(&config.working_directory), &working))
@@ -183,6 +253,7 @@ fn normalize(
     let mut normalized = config.clone();
     normalized.repository = display_path(&repository);
     normalized.working_directory = display_path(&working);
+    normalized.opencode_executable = opencode_executable;
     normalized.career_material_paths = sources
         .into_iter()
         .map(|path| display_path(&path))
@@ -256,8 +327,8 @@ impl Store {
             })
             .and_then(|_guard| self.read());
         match result {
-            Ok(config) => Loaded { config: Some(config), diagnostic: config_error("ready", "Saved nonsecret settings and directory boundaries are valid. Source contents have not been read.") },
-            Err(diagnostic) => Loaded { config: None, diagnostic },
+            Ok(config) => Loaded { config: Some(config), diagnostic: config_error("ready", "Saved nonsecret settings and directory boundaries are valid. Source contents have not been read."), default_opencode_executable: default_opencode_executable() },
+            Err(diagnostic) => Loaded { config: None, diagnostic, default_opencode_executable: default_opencode_executable() },
         }
     }
 

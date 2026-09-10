@@ -4,7 +4,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import App, { type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
-const config: Config = { repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', passwordEnv: '' };
+const defaultOpenCodeExecutable = 'C:\\Users\\molze\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe';
+const config: Config = { repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', opencodeExecutable: 'C:\\disposable\\opencode.exe', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', passwordEnv: '' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode. Adapter compatibility is deferred to #11.' },
@@ -17,7 +18,7 @@ beforeEach(() => {
   persisted = null;
   vi.mocked(isTauri).mockReturnValue(true);
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config: persisted, diagnostic: missing };
+    if (command === 'load_config') return { config: persisted, diagnostic: missing, defaultOpencodeExecutable: defaultOpenCodeExecutable };
     if (command === 'run_diagnostics') return checks;
     if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
     if (command === 'snapshot_sources') return [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }];
@@ -30,6 +31,7 @@ test('opens setup on its own page and returns to the Evaluation page', async () 
   render(<App />);
   fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   expect(screen.getByRole('heading', { name: 'Local workspace' })).toBeTruthy();
+  await waitFor(() => expect((screen.getByLabelText('OpenCode executable') as HTMLInputElement).value).toBe(defaultOpenCodeExecutable));
   expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
   expect(await screen.findByText(/migrations apply automatically/)).toBeTruthy();
   expect(screen.getByText('Install OpenCode. Adapter compatibility is deferred to #11.')).toBeTruthy();
@@ -44,6 +46,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   await screen.findByText(/migrations apply automatically/);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
+  fireEvent.change(screen.getByLabelText('OpenCode executable'), { target: { value: config.opencodeExecutable } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Database'), { target: { value: config.dbName } });
   fireEvent.change(screen.getByLabelText('User'), { target: { value: config.dbUser } });

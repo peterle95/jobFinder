@@ -92,7 +92,7 @@ fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
 async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
     let (opencode, postgres, migrations) = tokio::join!(
-        opencode::diagnostic(),
+        opencode::diagnostic(loaded.config.as_ref()),
         setup::postgres(loaded.config.as_ref()),
         setup::migrations(loaded.config.as_ref())
     );
@@ -684,6 +684,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
         let working = temp.path().join("working");
+        let opencode_executable = temp
+            .path()
+            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
         let app = tauri::test::mock_builder()
@@ -745,7 +748,7 @@ mod tests {
             .unwrap()
             .contains("automatically"));
         let config = json!({
-            "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
+            "repository": sources, "workingDirectory": working, "opencodeExecutable": opencode_executable, "dbHost": "127.0.0.1",
             "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
             "dbUser": "test_user", "passwordEnv": ""
         });
@@ -860,6 +863,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
         let working = temp.path().join("working");
+        let opencode_executable = temp
+            .path()
+            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
         let source_bytes: &[u8] = b"frozen evidence";
@@ -919,7 +925,7 @@ mod tests {
         };
         let outcome = (|| -> Result<(), String> {
             let config = json!({
-                "repository": sources, "workingDirectory": working,
+                "repository": sources, "workingDirectory": working, "opencodeExecutable": opencode_executable,
                 "careerMaterialPaths": [sources.join("cv.md")],
                 "dbHost": host, "dbPort": port, "dbName": database,
                 "dbUser": user, "passwordEnv": password_env,

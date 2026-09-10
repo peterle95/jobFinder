@@ -8,6 +8,7 @@ pub(crate) fn fixture(root: &Path) -> Config {
     Config {
         repository: repository.to_string_lossy().into_owned(),
         working_directory: working.to_string_lossy().into_owned(),
+        opencode_executable: default_opencode_executable(),
         career_material_paths: Vec::new(),
         db_host: "127.0.0.1".into(),
         db_port: 5432,
@@ -76,14 +77,58 @@ fn legacy_config_loads_with_an_empty_source_allowlist() {
         .as_object_mut()
         .unwrap()
         .remove("careerMaterialPaths");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("opencodeExecutable");
     fs::write(
         store.directory.join("config.json"),
         serde_json::to_vec(&legacy).unwrap(),
     )
     .unwrap();
+    let loaded = store.load();
     assert_eq!(
-        store.load().config.unwrap().career_material_paths,
+        loaded.config.as_ref().unwrap().career_material_paths,
         Vec::<String>::new()
+    );
+    assert_eq!(loaded.config.as_ref().unwrap().opencode_executable, "");
+    assert_eq!(
+        loaded.default_opencode_executable,
+        default_opencode_executable()
+    );
+}
+
+#[test]
+fn config_rejects_invalid_opencode_executable_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.opencode_executable = "opencode.exe".into();
+    assert_eq!(store.save(&config).status, "invalid");
+    config.opencode_executable = temp
+        .path()
+        .join("other.exe")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(store.save(&config).status, "invalid");
+    config.opencode_executable = temp
+        .path()
+        .join(if cfg!(windows) { "opencode.exe" } else { "opencode" })
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(store.save(&config).status, "ready");
+    config.opencode_executable.clear();
+    assert_eq!(store.save(&config).status, "ready");
+}
+
+#[cfg(windows)]
+#[test]
+fn configured_opencode_rejects_remote_paths() {
+    assert_eq!(
+        resolve_opencode_executable(r"\\not-accessed\share\opencode.exe")
+            .unwrap_err()
+            .status,
+        "invalid"
     );
 }
 

@@ -1,8 +1,8 @@
-use crate::{setup::Config, setup::Diagnostic};
+use crate::setup::{resolve_opencode_executable, Config, Diagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -592,7 +592,7 @@ where
     let owned_input = input.map(<[u8]>::to_vec);
     let input_task = tokio::spawn(async move {
         let Some(mut stdin) = stdin else {
-            return true;
+            return false;
         };
         let result = if let Some(input) = owned_input {
             stdin.write_all(&input).await
@@ -654,18 +654,28 @@ where
     }
 }
 
-fn executable() -> Option<PathBuf> {
+fn executable_with_path(config: Option<&Config>, path: Option<&OsStr>) -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "opencode.exe"
     } else {
         "opencode"
     };
-    std::env::var_os("PATH").and_then(|value| {
-        std::env::split_paths(&value)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(name))
-            .find(|path| path.is_file())
-    })
+    match config {
+        Some(config) if !config.opencode_executable.trim().is_empty() => {
+            resolve_opencode_executable(&config.opencode_executable).ok()
+        }
+        _ => path.and_then(|value| {
+            std::env::split_paths(value)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(name))
+                .find(|path| path.is_file())
+        }),
+    }
+}
+
+fn executable(config: Option<&Config>) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH");
+    executable_with_path(config, path.as_deref())
 }
 
 async fn compatibility(
@@ -711,12 +721,16 @@ async fn compatibility(
     }
 }
 
-pub async fn diagnostic() -> Diagnostic {
-    let Some(executable) = executable() else {
+pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
+    let Some(executable) = executable(config) else {
         return Diagnostic {
             id: "opencode",
             status: "missing",
-            message: "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed.",
+            message: if config.is_some_and(|config| !config.opencode_executable.trim().is_empty()) {
+                "The saved OpenCode executable was not found. Choose an installed OpenCode 1.18.30 executable and save settings again. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
+            } else {
+                "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
+            },
         };
     };
     match compatibility(&executable, None).await {
@@ -1088,7 +1102,7 @@ where
             return Ok(output);
         }
     }
-    let Some(executable) = executable() else {
+    let Some(executable) = executable(Some(config)) else {
         let output = failed_output("unavailable", None, Vec::new());
         publish(finished_event(&output));
         return Ok(output);
@@ -1393,6 +1407,65 @@ mod tests {
     }
 
     #[test]
+    fn saved_executable_is_selected_without_path_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let configured_path = temp
+            .path()
+            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        std::fs::write(&configured_path, b"fixture").unwrap();
+        let config = Config {
+            repository: String::new(),
+            working_directory: String::new(),
+            opencode_executable: configured_path.to_string_lossy().into_owned(),
+            career_material_paths: Vec::new(),
+            db_host: String::new(),
+            db_port: 0,
+            db_name: String::new(),
+            db_user: String::new(),
+            password_env: String::new(),
+        };
+        assert_eq!(
+            executable(Some(&config)),
+            Some(configured_path.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn blank_settings_use_path_but_missing_configured_paths_do_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp
+            .path()
+            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        std::fs::write(&executable, b"fixture").unwrap();
+        let blank = Config {
+            repository: String::new(),
+            working_directory: String::new(),
+            opencode_executable: String::new(),
+            career_material_paths: Vec::new(),
+            db_host: String::new(),
+            db_port: 0,
+            db_name: String::new(),
+            db_user: String::new(),
+            password_env: String::new(),
+        };
+        let mut missing = blank.clone();
+        missing.opencode_executable = temp
+            .path()
+            .join("missing")
+            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" })
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            executable_with_path(Some(&blank), Some(temp.path().as_os_str())),
+            Some(executable)
+        );
+        assert_eq!(
+            executable_with_path(Some(&missing), Some(temp.path().as_os_str())),
+            None
+        );
+    }
+
+    #[test]
     fn supported_fixture_produces_only_a_validated_completed_contract() {
         let stream = run_events(&[
             "I will prepare the report without exposing raw transport.".into(),
@@ -1685,6 +1758,7 @@ mod tests {
             &Config {
                 repository: "C:\\sources".into(),
                 working_directory: "C:\\working".into(),
+                opencode_executable: crate::setup::default_opencode_executable(),
                 career_material_paths: Vec::new(),
                 db_host: "127.0.0.1".into(),
                 db_port: 5432,
