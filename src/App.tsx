@@ -29,15 +29,20 @@ type Report = {
 };
 type RunDiagnostic = { position: number; kind: string; content: number[]; recordedAt: string };
 type Run = {
-  id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
-  model: string; effort: string; diagnostics?: RunDiagnostic[];
+  id: string; priorRunId: string | null; purpose: 'evaluation' | 'document_generation'; lifecycle: string; promptVersion: string; contractVersion: string;
+  model: string; effort: string; durationMs: number | null; diagnostics?: RunDiagnostic[];
 };
-type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string };
+type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string; generationRunId: string | null };
 type Evaluation = {
-    id: string; posting: string; lifecycle: string; acceptedReport: Report | null; createdAt: string;
+    id: string; posting: string; lifecycle: string; acceptedReport: Report | null; acceptedRunId: string | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[]; documents: GeneratedDocument[];
 };
 type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { title: string; score: number | null; recommendation: string | null };
+type QualityReviewTarget = { kind: 'evaluation' } | { kind: 'generatedDocument'; documentId: string };
+type QualityReviewRequest = QualityReviewScores & { evaluationId: string; target: QualityReviewTarget; verdict: string; notes?: string };
+type QualityReviewPreview = { previewId: string; recordPath: string; indexPath: string };
+type QualityReviewConfirmation = { recordPath: string; indexPath: string; indexUpdated: boolean };
+type QualityReviewScores = { factuality: number; evidenceSupport: number; jobRelevance: number; usability: number };
 const defaults: Config = {
   repository: '', workingDirectory: '', opencodeExecutable: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   dbName: 'jobfinder', dbUser: 'postgres', passwordEnv: '',
@@ -61,6 +66,13 @@ export default function App() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const [reviewTarget, setReviewTarget] = useState<QualityReviewTarget | null>(null);
+  const [reviewScores, setReviewScores] = useState<QualityReviewScores>({ factuality: 0, evidenceSupport: 0, jobRelevance: 0, usability: 0 });
+  const [reviewVerdict, setReviewVerdict] = useState('');
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [reviewPreview, setReviewPreview] = useState<QualityReviewPreview | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewNotice, setReviewNotice] = useState('');
   const [view, setView] = useState<'evaluation' | 'settings' | 'history'>('evaluation');
   const desktop = isTauri();
 
@@ -107,7 +119,7 @@ export default function App() {
       if (result.status === 'ready') {
         setSavedConfig(null);
         setSnapshots([]);
-         setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+          setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); resetQualityReview();
         setRunEvents([]);
         setHistory([]);
         setHistoryNotice('');
@@ -153,8 +165,9 @@ export default function App() {
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeoutMs: null, onEvent });
-       setEvaluation(result);
-       await refreshHistory();
+      setEvaluation(result);
+      resetQualityReview();
+      await refreshHistory();
       const latestRun = result.runs.at(-1);
       setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
@@ -166,12 +179,12 @@ export default function App() {
 
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
-    setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+    setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); resetQualityReview();
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
   function startAnotherEvaluation() {
-    setEvaluation(null); setPosting(''); setRunEvents([]); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+    setEvaluation(null); setPosting(''); setRunEvents([]); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); resetQualityReview();
     setEvalNotice('Enter a job posting, then start the Evaluation against the saved sources.');
     setView('evaluation');
   }
@@ -194,6 +207,7 @@ export default function App() {
     setDocumentDrafts({});
     setDocumentNotice('');
     setReplaceKinds([]);
+    resetQualityReview();
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluationId });
@@ -207,8 +221,71 @@ export default function App() {
 
   const documentName = (kind: GeneratedDocument['kind']) => kind === 'cv' ? 'CV' : 'cover letter';
 
+  function clearQualityReviewPreview() {
+    setReviewPreview(null);
+  }
+
+  function resetQualityReview() {
+    setReviewTarget(null);
+    clearQualityReviewPreview();
+    setReviewNotice('');
+  }
+
+  function selectQualityReviewTarget(target: QualityReviewTarget) {
+    setReviewTarget(target);
+    clearQualityReviewPreview();
+    setReviewNotice('');
+  }
+
+  function setQualityReviewScore(score: keyof QualityReviewScores, value: string) {
+    setReviewScores(previous => ({ ...previous, [score]: Number(value) }));
+    clearQualityReviewPreview();
+    setReviewNotice('');
+  }
+
+  async function previewQualityReview() {
+    if (!desktop || !evaluation || !reviewTarget || !reviewVerdict.trim()) return;
+    const request: QualityReviewRequest = {
+      evaluationId: evaluation.id,
+      target: reviewTarget,
+      ...reviewScores,
+      verdict: reviewVerdict.trim(),
+      ...(reviewNotes.trim() ? { notes: reviewNotes.trim() } : {}),
+    };
+    setReviewBusy(true);
+    setReviewNotice('Preparing a Quality Review preview...');
+    try {
+      setReviewPreview(await invoke<QualityReviewPreview>('preview_quality_review', { request }));
+      setReviewNotice('Preview ready. No files have been written.');
+    } catch {
+      clearQualityReviewPreview();
+      setReviewNotice('Quality Review preview could not be prepared. Reload the Evaluation and try again.');
+    } finally { setReviewBusy(false); }
+  }
+
+  async function confirmQualityReview() {
+    if (!desktop || !reviewPreview) return;
+    setReviewBusy(true);
+    try {
+      const confirmation = await invoke<QualityReviewConfirmation>('confirm_quality_review', { previewId: reviewPreview.previewId });
+      clearQualityReviewPreview();
+      setReviewNotice(confirmation.indexUpdated
+        ? 'Quality Review saved.'
+        : 'Quality Review saved, but its index could not be refreshed.');
+    } catch {
+      clearQualityReviewPreview();
+      setReviewNotice('Quality Review could not be confirmed. Preview the current target again before writing.');
+    } finally { setReviewBusy(false); }
+  }
+
+  function cancelQualityReviewPreview() {
+    clearQualityReviewPreview();
+    setReviewNotice('Quality Review preview cancelled. Nothing was written.');
+  }
+
   async function generateDocuments(kinds: GeneratedDocument['kind'][], replaceExisting = false) {
     if (!evaluation) return;
+    resetQualityReview();
     setDocumentBusy(true);
     setDocumentNotice(replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
@@ -240,6 +317,7 @@ export default function App() {
       const saved = await invoke<GeneratedDocument>('save_generated_document', { evaluationId: evaluation.id, documentId: document.id, content });
       setEvaluation(previous => previous?.id === evaluation.id ? { ...previous, documents: previous.documents.map(item => item.id === saved.id ? saved : item) } : previous);
       setDocumentDrafts(previous => { const { [document.id]: _, ...remaining } = previous; return remaining; });
+      clearQualityReviewPreview();
       setDocumentNotice(`${documentName(document.kind)} edits saved.`);
     } catch { setDocumentNotice(`${documentName(document.kind)} edits could not be saved. The local draft remains available.`); }
     finally { setDocumentBusy(false); }
@@ -311,6 +389,10 @@ export default function App() {
   </section>;
 
   const report = evaluation?.acceptedReport;
+  const evaluationReviewReady = Boolean(evaluation?.lifecycle === 'accepted' && evaluation.acceptedRunId
+    && evaluation.runs.some(run => run.id === evaluation.acceptedRunId && run.purpose === 'evaluation'));
+  const documentReviewReady = (document: GeneratedDocument) => Boolean(!(document.id in documentDrafts) && document.generationRunId
+    && evaluation?.runs.some(run => run.id === document.generationRunId && run.purpose === 'document_generation'));
 
   return <div className="shell">
     <header>
@@ -354,12 +436,49 @@ export default function App() {
             const draft = documentDrafts[document.id] ?? document.content;
             const editing = document.id in documentDrafts;
             const label = documentName(document.kind);
-            return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+            return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => { clearQualityReviewPreview(); setReviewNotice(''); setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value })); }} /></label>
               <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
               <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
                 <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
             </section>;
           })}
+        </section>
+        <section className="generated-documents" aria-labelledby="quality-review-title">
+          <h3 id="quality-review-title">Quality Review</h3>
+          <p className="helper">Record a human assessment against the retained Evaluation or a saved Generated Document.</p>
+          <div className="actions"><button type="button" onClick={() => selectQualityReviewTarget({ kind: 'evaluation' })} disabled={!desktop || documentBusy || reviewBusy || !evaluationReviewReady} aria-pressed={reviewTarget?.kind === 'evaluation'}>Review Evaluation</button></div>
+          {!evaluationReviewReady && <p className="helper">Evaluation review is unavailable because its accepted Run provenance is incomplete.</p>}
+          {evaluation.documents.map(document => {
+            const ready = documentReviewReady(document);
+            const label = documentName(document.kind);
+            return <div key={document.id}>
+              <div className="actions"><button type="button" onClick={() => selectQualityReviewTarget({ kind: 'generatedDocument', documentId: document.id })} disabled={!desktop || documentBusy || reviewBusy || !ready} aria-pressed={reviewTarget?.kind === 'generatedDocument' && reviewTarget.documentId === document.id}>Review {label}</button></div>
+              {!ready && <p className="helper">{document.id in documentDrafts ? `Save ${label} edits before reviewing it.` : `${label} review is unavailable because its original generation provenance is incomplete.`}</p>}
+            </div>;
+          })}
+          {reviewTarget && <form onSubmit={event => { event.preventDefault(); void previewQualityReview(); }}>
+            <fieldset disabled={!desktop || documentBusy || reviewBusy}><legend>Assessment</legend>
+              <p className="helper">Reviewing {reviewTarget.kind === 'evaluation' ? 'the accepted Evaluation.' : 'the selected saved Generated Document.'}</p>
+              <div className="fields">
+                <label>Factuality score (1-5)<input type="number" min="1" max="5" required value={reviewScores.factuality} onChange={event => setQualityReviewScore('factuality', event.target.value)} /></label>
+                <label>Evidence support score (1-5)<input type="number" min="1" max="5" required value={reviewScores.evidenceSupport} onChange={event => setQualityReviewScore('evidenceSupport', event.target.value)} /></label>
+                <label>Job relevance score (1-5)<input type="number" min="1" max="5" required value={reviewScores.jobRelevance} onChange={event => setQualityReviewScore('jobRelevance', event.target.value)} /></label>
+                <label>Usability score (1-5)<input type="number" min="1" max="5" required value={reviewScores.usability} onChange={event => setQualityReviewScore('usability', event.target.value)} /></label>
+              </div>
+              <label>Verdict<input required maxLength={4096} value={reviewVerdict} onChange={event => { clearQualityReviewPreview(); setReviewNotice(''); setReviewVerdict(event.target.value); }} /></label>
+              <label>Notes (optional)<textarea maxLength={65536} value={reviewNotes} onChange={event => { clearQualityReviewPreview(); setReviewNotice(''); setReviewNotes(event.target.value); }} /></label>
+              <div className="actions"><button className="primary" type="submit">Preview Quality Review</button></div>
+            </fieldset>
+          </form>}
+          {reviewNotice && <p className="helper" role="status">{reviewNotice}</p>}
+          {reviewPreview && <section className="generated-document" aria-label="Quality Review preview">
+            <p className="notice" role="status">Preview only. No files have been written.</p>
+            <p className="source-path"><strong>Record path</strong><span>{reviewPreview.recordPath}</span></p>
+            <p className="source-path"><strong>Index path</strong><span>{reviewPreview.indexPath}</span></p>
+            <p className="helper"><strong>Sensitive-data warning:</strong> Quality Review records may contain job-posting, evidence, and generated-document content. Confirm only if the saved repository is appropriate for that data.</p>
+            <div className="actions"><button className="primary" type="button" onClick={() => void confirmQualityReview()} disabled={!desktop || reviewBusy}>Confirm Quality Review</button>
+              <button type="button" onClick={cancelQualityReviewPreview} disabled={reviewBusy}>Cancel preview</button></div>
+          </section>}
         </section>
       </section> : <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
         {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}

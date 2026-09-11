@@ -23,3 +23,11 @@ _Avoid_: Signal, factor
 **Evidence**:
 A traceable local-source excerpt or linked web source that supports a Criterion. Absence of Evidence is unknown, not evidence of absence.
 _Avoid_: Proof, citation
+
+**Quality Review**:
+A human assessment of an Evaluation or Generated Document, recording quality scores, notes, timing, generation strategy, and the exact output reviewed. Multiple Quality Reviews may be linked to one Evaluation.
+_Avoid_: Feedback, rating, benchmark result
+
+**Quality Benchmark**:
+The versioned set of Quality Reviews used to compare generation strategies while protecting Evaluation accuracy and Generated Document factuality, relevance, and usability.
+_Avoid_: Test fixture, sample output

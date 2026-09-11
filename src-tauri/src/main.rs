@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod opencode;
+mod quality_reviews;
 mod setup;
 mod sources;
 mod storage;
 
 use setup::{Config, Diagnostic, Loaded, Store};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Instant};
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::watch;
@@ -142,6 +143,43 @@ async fn configured_pool(store: &Store) -> Result<sqlx::PgPool, storage::Storage
 }
 
 #[tauri::command]
+async fn preview_quality_review(
+    request: quality_reviews::QualityReviewRequest,
+    store: tauri::State<'_, Store>,
+    previews: tauri::State<'_, quality_reviews::PendingQualityReviews>,
+) -> Result<quality_reviews::QualityReviewPreview, quality_reviews::QualityReviewError> {
+    let config = store
+        .load()
+        .config
+        .ok_or_else(quality_reviews::configuration_error)?;
+    let pool = storage::connect(&config)
+        .await
+        .map_err(quality_reviews::storage_error)?;
+    let result = quality_reviews::preview(&previews, &config, &pool, request).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn confirm_quality_review(
+    preview_id: String,
+    store: tauri::State<'_, Store>,
+    previews: tauri::State<'_, quality_reviews::PendingQualityReviews>,
+) -> Result<quality_reviews::QualityReviewConfirmation, quality_reviews::QualityReviewError> {
+    let pending = previews.take(&preview_id)?;
+    let config = store
+        .load()
+        .config
+        .ok_or_else(quality_reviews::configuration_error)?;
+    let pool = storage::connect(&config)
+        .await
+        .map_err(quality_reviews::storage_error)?;
+    let result = quality_reviews::confirm(&config, &pool, pending).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn create_evaluation(
     posting: String,
     paths: Vec<String>,
@@ -253,6 +291,7 @@ async fn execute_evaluation(
         .map(|(original, _)| original.clone())
         .collect::<Vec<_>>();
     let result = async {
+        let run_started = Instant::now();
         let run_result = opencode::run_trusted(
             config,
             &prompt,
@@ -266,6 +305,7 @@ async fn execute_evaluation(
             },
         )
         .await;
+        let duration_ms = i64::try_from(run_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         // This atomic handoff makes cancellation and acceptance mutually
         // exclusive: once acceptance begins, the Run is no longer cancellable.
         let completed_without_cancellation = active_runs.complete();
@@ -304,12 +344,14 @@ async fn execute_evaluation(
             storage::PersistRunRequest {
                 evaluation_id: evaluation.id.clone(),
                 prior_run_id,
+                purpose: "evaluation".into(),
                 prompt,
                 prompt_version: opencode::EVALUATION_PROMPT_VERSION.into(),
                 contract_version: opencode::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
                 effort: output.effort.unwrap_or("unresolved".into()),
                 lifecycle: run_lifecycle,
+                duration_ms: Some(duration_ms),
                 diagnostics: output
                     .diagnostics
                     .into_iter()
@@ -444,12 +486,16 @@ async fn retry_evaluation(
             return Err(error);
         }
     };
-    if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
+    if !evaluation
+        .runs
+        .iter()
+        .any(|run| run.id == prior_run_id && run.purpose == "evaluation")
+    {
         pool.close().await;
         active_runs.finish();
         return Err(storage::StorageError {
             code: "conflict",
-            message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
+            message: "The prior Run is not an Evaluation Run. Reload local history and retry from an Evaluation Run.",
         });
     }
     let result = execute_evaluation(
@@ -514,7 +560,9 @@ async fn generate_documents(
             &kinds,
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
+        let run_started = Instant::now();
         let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
+        let duration_ms = i64::try_from(run_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let cleanup = temporary.close();
         if cleanup.is_err() {
             return Err(storage::StorageError {
@@ -526,11 +574,23 @@ async fn generate_documents(
             code: "invalid",
             message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
         })?;
+        let lifecycle = output.lifecycle.to_string();
+        let contract_version = output.contract_version;
+        let model = output.resolved_model.unwrap_or("unresolved".into());
+        let effort = output.effort.unwrap_or("unresolved".into());
+        let diagnostics = output
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| storage::DiagnosticInput {
+                kind: diagnostic.stream.to_string(),
+                content: diagnostic.content,
+            })
+            .collect();
         let documents = output.documents.ok_or(storage::StorageError {
             code: "invalid",
             message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
         })?;
-        if output.lifecycle != "completed"
+        if lifecycle != "completed"
             || documents.len() != kinds.len()
             || documents.iter().any(|document| !kinds.contains(&document.kind))
         {
@@ -550,6 +610,19 @@ async fn generate_documents(
                 })
                 .collect(),
             request.replace_existing,
+            storage::PersistRunRequest {
+                evaluation_id: request.evaluation_id.clone(),
+                prior_run_id: None,
+                purpose: "document_generation".into(),
+                prompt,
+                prompt_version: opencode::DOCUMENTS_PROMPT_VERSION.into(),
+                contract_version: contract_version.into(),
+                model,
+                effort,
+                lifecycle,
+                duration_ms: Some(duration_ms),
+                diagnostics,
+            },
         )
         .await
     }
@@ -619,6 +692,7 @@ fn main() {
                 app.path().app_local_data_dir()?,
             ));
             app.manage(ActiveRuns::default());
+            app.manage(quality_reviews::PendingQualityReviews::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -627,6 +701,8 @@ fn main() {
             run_diagnostics,
             run_opencode,
             snapshot_sources,
+            preview_quality_review,
+            confirm_quality_review,
             create_evaluation,
             persist_run,
             start_evaluation,
@@ -695,12 +771,15 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveRuns::default())
+            .manage(quality_reviews::PendingQualityReviews::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
                 run_diagnostics,
                 run_opencode,
                 snapshot_sources,
+                preview_quality_review,
+                confirm_quality_review,
                 create_evaluation,
                 persist_run,
                 start_evaluation,
@@ -769,6 +848,32 @@ mod tests {
             )
             .unwrap_err()["code"],
             "configuration"
+        );
+        assert_eq!(
+            call(
+                "preview_quality_review",
+                json!({
+                    "request": {
+                        "evaluationId": "1",
+                        "target": { "kind": "evaluation" },
+                        "factuality": 5,
+                        "evidenceSupport": 5,
+                        "jobRelevance": 5,
+                        "usability": 5,
+                        "verdict": "ready",
+                    },
+                }),
+            )
+            .unwrap_err()["code"],
+            "configuration"
+        );
+        assert_eq!(
+            call(
+                "confirm_quality_review",
+                json!({ "previewId": "quality-review-1-1" }),
+            )
+            .unwrap_err()["code"],
+            "not_found"
         );
         // With no saved configuration this cannot connect to any database.
         let checks = call("run_diagnostics", json!({})).unwrap();
@@ -920,12 +1025,15 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveRuns::default())
+            .manage(quality_reviews::PendingQualityReviews::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
                 run_diagnostics,
                 run_opencode,
                 snapshot_sources,
+                preview_quality_review,
+                confirm_quality_review,
                 create_evaluation,
                 persist_run,
                 start_evaluation,

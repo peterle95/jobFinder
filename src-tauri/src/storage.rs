@@ -34,12 +34,16 @@ fn error(code: &'static str, message: &'static str) -> StorageError {
 pub struct PersistRunRequest {
     pub evaluation_id: String,
     pub prior_run_id: Option<String>,
+    #[serde(default = "evaluation_purpose")]
+    pub purpose: String,
     pub prompt: String,
     pub prompt_version: String,
     pub contract_version: String,
     pub model: String,
     pub effort: String,
     pub lifecycle: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
     #[serde(default)]
     pub diagnostics: Vec<DiagnosticInput>,
 }
@@ -95,6 +99,7 @@ pub struct Evaluation {
     pub posting: String,
     pub lifecycle: String,
     pub accepted_report: Option<serde_json::Value>,
+    pub accepted_run_id: Option<String>,
     pub created_at: String,
     pub snapshots: Vec<Snapshot>,
     pub runs: Vec<Run>,
@@ -127,6 +132,7 @@ pub struct Snapshot {
 pub struct Run {
     pub id: String,
     pub prior_run_id: Option<String>,
+    pub purpose: String,
     pub prompt: String,
     pub prompt_version: String,
     pub contract_version: String,
@@ -136,6 +142,7 @@ pub struct Run {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    pub duration_ms: Option<i64>,
     pub diagnostics: Vec<RunDiagnostic>,
 }
 
@@ -156,6 +163,11 @@ pub struct GeneratedDocument {
     pub generated_content: String,
     pub content: String,
     pub updated_at: String,
+    pub generation_run_id: Option<String>,
+}
+
+fn evaluation_purpose() -> String {
+    "evaluation".into()
 }
 
 pub fn validate_submission(posting: &str, snapshot_count: usize) -> Result<(), StorageError> {
@@ -253,6 +265,10 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
     let prior_run_id = request.prior_run_id.as_deref().map(id).transpose()?;
     let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
     if !valid_text(&request.prompt, 1024 * 1024)
+        || !matches!(
+            request.purpose.as_str(),
+            "evaluation" | "document_generation"
+        )
         || !valid_text(&request.prompt_version, 128)
         || !valid_text(&request.contract_version, 128)
         || !valid_text(&request.model, 256)
@@ -262,6 +278,8 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
             "queued" | "running" | "completed" | "failed" | "incomplete" | "cancelled"
         )
         || request.diagnostics.len() > 1024
+        || request.duration_ms.is_some_and(|duration| duration < 0)
+        || (request.purpose == "document_generation" && prior_run_id.is_some())
     {
         return Err(error("invalid", INVALID_MESSAGE));
     }
@@ -398,6 +416,7 @@ pub async fn create_evaluation(
         posting: request.posting,
         lifecycle: "submitted".into(),
         accepted_report: None,
+        accepted_run_id: None,
         created_at,
         snapshots,
         runs: Vec::new(),
@@ -409,6 +428,7 @@ async fn check_evaluation_link(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     evaluation_id: i64,
     prior_run_id: Option<i64>,
+    purpose: &str,
     lock: &str,
 ) -> Result<(), StorageError> {
     let query = format!("SELECT id FROM evaluations WHERE id = $1 {lock}");
@@ -425,15 +445,18 @@ async fn check_evaluation_link(
         ));
     }
     if let Some(prior_run_id) = prior_run_id {
-        let linked = sqlx::query("SELECT id FROM runs WHERE evaluation_id = $1 AND id = $2")
+        let linked = sqlx::query("SELECT purpose FROM runs WHERE evaluation_id = $1 AND id = $2")
             .bind(evaluation_id)
             .bind(prior_run_id)
             .fetch_optional(&mut **transaction)
             .await
-            .map_err(operation_error)?
-            .is_some();
-        if !linked {
+            .map_err(operation_error)?;
+        if linked.is_none() {
             return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
+        }
+        let prior_purpose: String = linked.unwrap().get(0);
+        if purpose == "evaluation" && prior_purpose != "evaluation" {
+            return Err(error("conflict", "The prior Run is not an Evaluation Run. Reload local history and retry from an Evaluation Run."));
         }
     }
     Ok(())
@@ -450,9 +473,10 @@ async fn insert_run(
         "completed" | "failed" | "incomplete" | "cancelled"
     );
     let started = request.lifecycle != "queued";
-    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN clock_timestamp() END, CASE WHEN $10 THEN clock_timestamp() END) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
+    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10 THEN clock_timestamp() END, CASE WHEN $11 THEN clock_timestamp() END, $12) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
         .bind(evaluation_id)
         .bind(prior_run_id)
+        .bind(&request.purpose)
         .bind(&request.prompt)
         .bind(&request.prompt_version)
         .bind(&request.contract_version)
@@ -461,6 +485,7 @@ async fn insert_run(
         .bind(&request.lifecycle)
         .bind(started)
         .bind(terminal)
+        .bind(request.duration_ms)
         .fetch_one(&mut **transaction)
         .await
         .map_err(operation_error)?;
@@ -491,6 +516,7 @@ async fn insert_run(
     Ok(Run {
         id: run_number,
         prior_run_id: request.prior_run_id,
+        purpose: request.purpose,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,
@@ -500,6 +526,7 @@ async fn insert_run(
         created_at,
         started_at,
         finished_at,
+        duration_ms: request.duration_ms,
         diagnostics,
     })
 }
@@ -511,6 +538,7 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         &mut transaction,
         evaluation_id,
         prior_run_id,
+        &request.purpose,
         "FOR KEY SHARE",
     )
     .await?;
@@ -535,15 +563,26 @@ pub async fn append_run_and_set_evaluation(
     {
         return Err(error("invalid", INVALID_MESSAGE));
     }
+    if request.purpose != "evaluation" {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
+    check_evaluation_link(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        &request.purpose,
+        "FOR UPDATE",
+    )
+    .await?;
     let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request).await?;
     // A recovery Run must not erase the Evaluation's prior accepted report.
     // Its own terminal state and diagnostics remain visible in the appended Run.
-    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report) WHERE id = $3")
+    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report), accepted_run_id = CASE WHEN accepted_report IS NULL AND $2 IS NOT NULL THEN $3 ELSE accepted_run_id END WHERE id = $4")
         .bind(evaluation_lifecycle)
         .bind(report.map(sqlx::types::Json))
+        .bind(id(&run.id)?)
         .bind(evaluation_id)
         .execute(&mut *transaction)
         .await
@@ -574,9 +613,18 @@ pub async fn persist_generated_documents(
     evaluation_id: &str,
     documents: Vec<GeneratedDocumentInput>,
     replace_existing: bool,
+    run_request: PersistRunRequest,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
     let evaluation_id = id(evaluation_id)?;
     let kinds = validate_document_inputs(&documents)?;
+    let (run_evaluation_id, prior_run_id) = validate_run(&run_request)?;
+    if run_evaluation_id != evaluation_id
+        || prior_run_id.is_some()
+        || run_request.purpose != "document_generation"
+        || run_request.lifecycle != "completed"
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     let accepted = sqlx::query(
         "SELECT id FROM evaluations WHERE id = $1 AND lifecycle = 'accepted' AND accepted_report IS NOT NULL FOR UPDATE",
@@ -604,12 +652,23 @@ pub async fn persist_generated_documents(
     {
         return Err(error("conflict", DOCUMENT_EXISTS_MESSAGE));
     }
+    let run = insert_run(&mut transaction, evaluation_id, None, run_request).await?;
+    let run_id = id(&run.id)?;
+    if replace_existing {
+        sqlx::query("DELETE FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2)")
+            .bind(evaluation_id)
+            .bind(&kinds)
+            .execute(&mut *transaction)
+            .await
+            .map_err(operation_error)?;
+    }
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
-        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, $2, $3, $3) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
+        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content, generation_run_id) VALUES ($1, $2, $3, $3, $4) RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
             .bind(evaluation_id)
             .bind(&document.kind)
             .bind(&document.content)
+            .bind(run_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(operation_error)?;
@@ -619,6 +678,7 @@ pub async fn persist_generated_documents(
             generated_content: row.get(2),
             content: row.get(3),
             updated_at: row.get(4),
+            generation_run_id: row.get(5),
         });
     }
     transaction.commit().await.map_err(operation_error)?;
@@ -634,7 +694,7 @@ pub async fn save_generated_document(
     let (evaluation_id, document_id) =
         validate_document_edit(evaluation_id, document_id, &content)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text")
+    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
         .bind(content)
         .bind(document_id)
         .bind(evaluation_id)
@@ -649,6 +709,7 @@ pub async fn save_generated_document(
         generated_content: row.get(2),
         content: row.get(3),
         updated_at: row.get(4),
+        generation_run_id: row.get(5),
     })
 }
 
@@ -657,7 +718,7 @@ pub async fn load_evaluation(
     evaluation_id: &str,
 ) -> Result<Evaluation, StorageError> {
     let evaluation_id = id(evaluation_id)?;
-    let row = sqlx::query("SELECT id::text, posting, lifecycle, accepted_report, created_at::text FROM evaluations WHERE id = $1")
+    let row = sqlx::query("SELECT id::text, posting, lifecycle, accepted_report, accepted_run_id::text, created_at::text FROM evaluations WHERE id = $1")
         .bind(evaluation_id)
         .fetch_optional(pool)
         .await
@@ -668,7 +729,7 @@ pub async fn load_evaluation(
         .fetch_all(pool)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text, duration_ms FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
         .bind(evaluation_id)
         .fetch_all(pool)
         .await
@@ -684,15 +745,17 @@ pub async fn load_evaluation(
         runs.push(Run {
             id: run_row.get(1),
             prior_run_id: run_row.get(2),
-            prompt: run_row.get(3),
-            prompt_version: run_row.get(4),
-            contract_version: run_row.get(5),
-            model: run_row.get(6),
-            effort: run_row.get(7),
-            lifecycle: run_row.get(8),
-            created_at: run_row.get(9),
-            started_at: run_row.get(10),
-            finished_at: run_row.get(11),
+            purpose: run_row.get(3),
+            prompt: run_row.get(4),
+            prompt_version: run_row.get(5),
+            contract_version: run_row.get(6),
+            model: run_row.get(7),
+            effort: run_row.get(8),
+            lifecycle: run_row.get(9),
+            created_at: run_row.get(10),
+            started_at: run_row.get(11),
+            finished_at: run_row.get(12),
+            duration_ms: run_row.get(13),
             diagnostics: diagnostic_rows
                 .into_iter()
                 .map(|diagnostic| RunDiagnostic {
@@ -704,7 +767,7 @@ pub async fn load_evaluation(
                 .collect(),
         });
     }
-    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
+    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text, generation_run_id::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
         .bind(evaluation_id)
         .fetch_all(pool)
         .await
@@ -714,7 +777,8 @@ pub async fn load_evaluation(
         posting: row.get(1),
         lifecycle: row.get(2),
         accepted_report: row.get(3),
-        created_at: row.get(4),
+        accepted_run_id: row.get(4),
+        created_at: row.get(5),
         snapshots: snapshot_rows
             .into_iter()
             .map(|snapshot| Snapshot {
@@ -734,6 +798,7 @@ pub async fn load_evaluation(
                 generated_content: document.get(2),
                 content: document.get(3),
                 updated_at: document.get(4),
+                generation_run_id: document.get(5),
             })
             .collect(),
     })
@@ -790,17 +855,26 @@ mod tests {
         PersistRunRequest {
             evaluation_id: evaluation_id.into(),
             prior_run_id,
+            purpose: "evaluation".into(),
             prompt: "frozen prompt".into(),
             prompt_version: "prompt.v1".into(),
             contract_version: "jobfinder.run.v1".into(),
             model: "test-model".into(),
             effort: "medium".into(),
             lifecycle: "completed".into(),
+            duration_ms: Some(12),
             diagnostics: vec![DiagnosticInput {
                 kind: "raw".into(),
                 content: vec![0, 255, b'\n'],
             }],
         }
+    }
+
+    fn document_run(evaluation_id: &str) -> PersistRunRequest {
+        let mut request = run(evaluation_id, None);
+        request.purpose = "document_generation".into();
+        request.prompt_version = "documents.v1".into();
+        request
     }
 
     #[test]
@@ -984,6 +1058,7 @@ mod tests {
                     content: "generated CV".into(),
                 }],
                 false,
+                document_run(&first.id),
             )
             .await
             .unwrap();
@@ -1005,6 +1080,7 @@ mod tests {
                         content: "generated CV retry".into(),
                     }],
                     false,
+                    document_run(&first.id),
                 )
                 .await
                 .unwrap_err()
@@ -1021,6 +1097,7 @@ mod tests {
                     content: "replacement CV".into(),
                 }],
                 true,
+                document_run(&first.id),
             )
             .await
             .unwrap();
@@ -1062,6 +1139,20 @@ mod tests {
                     .is_err()
             );
             assert!(
+                sqlx::query("UPDATE runs SET duration_ms = 999 WHERE id = $1")
+                    .bind(id(&first_run.id).unwrap())
+                    .execute(&exercise_pool)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                sqlx::query("UPDATE evaluations SET accepted_run_id = NULL WHERE id = $1")
+                    .bind(first_number)
+                    .execute(&exercise_pool)
+                    .await
+                    .is_err()
+            );
+            assert!(
                 sqlx::query("UPDATE diagnostics SET content = '\\x00' WHERE run_id = $1")
                     .bind(id(&first_run.id).unwrap())
                     .execute(&exercise_pool)
@@ -1074,12 +1165,27 @@ mod tests {
             let loaded = load_evaluation(&restarted, &first.id).await.unwrap();
             assert_eq!(loaded.posting, "immutable posting one");
             assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
-            assert_eq!(loaded.runs.len(), 2);
+            assert_eq!(
+                loaded.accepted_run_id.as_deref(),
+                Some(first_run.id.as_str())
+            );
+            assert_eq!(loaded.runs.len(), 4);
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
             assert_eq!(loaded.documents.len(), 1);
             assert_eq!(loaded.documents[0].kind, "cv");
             assert_eq!(loaded.documents[0].generated_content, "replacement CV");
             assert_eq!(loaded.documents[0].content, "replacement CV");
+            let generation_run_id = loaded.documents[0].generation_run_id.as_ref().unwrap();
+            assert!(loaded.runs.iter().any(|run| {
+                &run.id == generation_run_id && run.purpose == "document_generation"
+            }));
+            assert_eq!(
+                append_run(&restarted, run(&first.id, Some(generation_run_id.clone())))
+                    .await
+                    .unwrap_err()
+                    .code,
+                "conflict"
+            );
             let reloaded_second = load_evaluation(&restarted, &second.id).await.unwrap();
             assert!(reloaded_second.documents.is_empty());
             delete_evaluation(&restarted, &first.id).await.unwrap();
