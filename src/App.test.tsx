@@ -146,12 +146,28 @@ test('shows the recommendation details and document choices after an Evaluation 
   expect(screen.queryByLabelText('Run history')).toBeNull();
   expect(screen.queryByPlaceholderText('Paste the job posting text here')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeoutMs: null, onEvent: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, promptVersion: 'evaluation.v1', timeoutMs: null, onEvent: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Evaluate another job posting' }));
     expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
     expect((screen.getByPlaceholderText('Paste the job posting text here') as HTMLTextAreaElement).value).toBe('');
   });
+
+test('sends the inline-context prompt version when selected', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') return { id: '1', posting: 'Posting', lifecycle: 'failed', acceptedReport: null, acceptedRunId: null, createdAt: 'now', snapshots: [], runs: [], documents: [] };
+    if (command === 'list_evaluations') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  fireEvent.change(screen.getByLabelText('Evaluation prompt'), { target: { value: 'evaluation.v2' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ promptVersion: 'evaluation.v2' })));
+});
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {

@@ -15,8 +15,16 @@ use tokio::{
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub const EVALUATION_PROMPT_VERSION: &str = "evaluation.v1";
+pub const INLINE_EVALUATION_PROMPT_VERSION: &str = "evaluation.v2";
 pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
 pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
+
+pub fn is_evaluation_prompt_version(version: &str) -> bool {
+    matches!(
+        version,
+        EVALUATION_PROMPT_VERSION | INLINE_EVALUATION_PROMPT_VERSION
+    )
+}
 // ponytail: fixed status coefficients; per-criterion model only if thresholds matter.
 const SCORE_MEETS: f64 = 1.0;
 const SCORE_PARTIALLY: f64 = 0.5;
@@ -763,7 +771,49 @@ pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
 /// only the frozen copies under `frozen_dir`, cite the original `sources`
 /// identities in Evidence, mark missing Evidence as unknown, sum Criterion
 /// weights to 100, and never score protected characteristics.
-pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
+pub fn evaluation_prompt(
+    version: &str,
+    posting: &str,
+    frozen_dir: &str,
+    sources: &[(String, String)],
+    snapshots: &[crate::storage::Snapshot],
+) -> Option<String> {
+    match version {
+        EVALUATION_PROMPT_VERSION => Some(evaluation_prompt_v1(posting, frozen_dir, sources)),
+        INLINE_EVALUATION_PROMPT_VERSION => Some(evaluation_prompt_v2(posting, sources, snapshots)),
+        _ => None,
+    }
+}
+
+pub fn inline_evaluation_prompt_fits(
+    posting: &str,
+    sources: &[(String, String)],
+    contents: &[&[u8]],
+) -> bool {
+    if contents
+        .iter()
+        .any(|content| std::str::from_utf8(content).is_err())
+    {
+        return false;
+    }
+    let snapshots = contents
+        .iter()
+        .zip(sources)
+        .enumerate()
+        .map(
+            |(position, (content, (source_path, _)))| crate::storage::Snapshot {
+                position: position as i32,
+                source_path: source_path.clone(),
+                content: content.to_vec(),
+                byte_length: i64::try_from(content.len()).unwrap_or(i64::MAX),
+                modified_unix_ms: None,
+            },
+        )
+        .collect::<Vec<_>>();
+    evaluation_prompt_v2(posting, sources, &snapshots).len() <= MAX_PROMPT_BYTES
+}
+
+fn evaluation_prompt_v1(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
     let mut prompt = String::from(
         "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. List the frozen directory exactly once, then read each listed snapshot exactly once in full. Do not probe interpreters, inspect encodings, partially read files, or re-read snapshots. Negative examples: `python3 --version` failed because Python was not found; `Get-Content -TotalCount 200` followed by a full `Get-Content` wasted a snapshot re-read. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }. Report sources are external http/https links only; use an empty array when there are none.\n",
     );
@@ -777,6 +827,25 @@ pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, St
         prompt.push_str(" -> ");
         prompt.push_str(frozen);
         prompt.push('\n');
+    }
+    prompt
+}
+
+fn evaluation_prompt_v2(
+    posting: &str,
+    sources: &[(String, String)],
+    snapshots: &[crate::storage::Snapshot],
+) -> String {
+    let mut prompt = String::from(
+        "Evaluate the job posting against the inline frozen career-material snapshots below. Make zero tool calls. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }. Report sources are external http/https links only; use an empty array when there are none.\nPosting:\n",
+    );
+    prompt.push_str(posting);
+    prompt.push_str("\nFrozen snapshots (original identity -> content):\n");
+    for ((original, _), snapshot) in sources.iter().zip(snapshots) {
+        prompt.push_str(original);
+        prompt.push_str("\n---\n");
+        prompt.push_str(&String::from_utf8_lossy(&snapshot.content));
+        prompt.push_str("\n---\n");
     }
     prompt
 }
@@ -1421,9 +1490,11 @@ mod tests {
     #[test]
     fn saved_executable_is_selected_without_path_lookup() {
         let temp = tempfile::tempdir().unwrap();
-        let configured_path = temp
-            .path()
-            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        let configured_path = temp.path().join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
         std::fs::write(&configured_path, b"fixture").unwrap();
         let config = Config {
             repository: String::new(),
@@ -1445,9 +1516,11 @@ mod tests {
     #[test]
     fn blank_settings_use_path_but_missing_configured_paths_do_not() {
         let temp = tempfile::tempdir().unwrap();
-        let executable = temp
-            .path()
-            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        let executable = temp.path().join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
         std::fs::write(&executable, b"fixture").unwrap();
         let blank = Config {
             repository: String::new(),
@@ -1464,7 +1537,11 @@ mod tests {
         missing.opencode_executable = temp
             .path()
             .join("missing")
-            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" })
+            .join(if cfg!(windows) {
+                "opencode.exe"
+            } else {
+                "opencode"
+            })
             .to_string_lossy()
             .into_owned();
         assert_eq!(
@@ -1887,10 +1964,13 @@ mod tests {
     #[test]
     fn evaluation_prompt_prescribes_single_pass_frozen_snapshot_reads() {
         let prompt = evaluation_prompt(
+            EVALUATION_PROMPT_VERSION,
             "posting",
             "C:\\work\\jobfinder-frozen-1",
             &[("career/profile.md".into(), "snapshot-0.bin".into())],
-        );
+            &[],
+        )
+        .unwrap();
         assert!(prompt.contains("posting"));
         assert!(prompt.contains("career/profile.md"));
         assert!(prompt.contains("snapshot-0.bin"));
@@ -1902,6 +1982,29 @@ mod tests {
         assert!(prompt.contains("`Get-Content -TotalCount 200` followed by a full `Get-Content` wasted a snapshot re-read"));
         assert!(prompt.contains("unknown"));
         assert!(prompt.contains("protected") || prompt.contains("Do not consider"));
+    }
+
+    #[test]
+    fn inline_evaluation_prompt_embeds_snapshots_and_forbids_tools() {
+        let snapshots = vec![crate::storage::Snapshot {
+            position: 0,
+            source_path: "career/profile.md".into(),
+            content: b"Built jobFinder.".to_vec(),
+            byte_length: 16,
+            modified_unix_ms: None,
+        }];
+        let prompt = evaluation_prompt(
+            INLINE_EVALUATION_PROMPT_VERSION,
+            "posting",
+            "unused",
+            &[("career/profile.md".into(), "snapshot-0.bin".into())],
+            &snapshots,
+        )
+        .unwrap();
+        assert!(prompt.contains("Make zero tool calls"));
+        assert!(prompt.contains("career/profile.md"));
+        assert!(prompt.contains("Built jobFinder."));
+        assert!(evaluation_prompt("evaluation.v3", "", "", &[], &[]).is_none());
     }
 
     #[test]

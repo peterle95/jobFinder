@@ -262,6 +262,7 @@ async fn execute_evaluation(
     config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
+    prompt_version: &str,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     cancellation: watch::Receiver<bool>,
@@ -285,8 +286,14 @@ async fn execute_evaluation(
         }
     };
     let prompt_started = Instant::now();
-    let prompt =
-        opencode::evaluation_prompt(&evaluation.posting, &frozen.to_string_lossy(), &mapping);
+    let prompt = opencode::evaluation_prompt(
+        prompt_version,
+        &evaluation.posting,
+        &frozen.to_string_lossy(),
+        &mapping,
+        &evaluation.snapshots,
+    )
+    .expect("validated prompt version");
     let prompt_build_ms = i64::try_from(prompt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let identities = mapping
         .iter()
@@ -351,7 +358,7 @@ async fn execute_evaluation(
                 prior_run_id,
                 purpose: "evaluation".into(),
                 prompt,
-                prompt_version: opencode::EVALUATION_PROMPT_VERSION.into(),
+                prompt_version: prompt_version.into(),
                 contract_version: opencode::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
                 effort: output.effort.unwrap_or("unresolved".into()),
@@ -388,12 +395,21 @@ async fn start_evaluation(
     posting: String,
     paths: Vec<String>,
     timeout_ms: Option<u64>,
+    prompt_version: Option<String>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
     validate_timeout(timeout_ms)?;
+    let prompt_version =
+        prompt_version.unwrap_or_else(|| opencode::EVALUATION_PROMPT_VERSION.into());
+    if !opencode::is_evaluation_prompt_version(&prompt_version) {
+        return Err(storage::StorageError {
+            code: "invalid",
+            message: "The Evaluation prompt version is invalid. Choose the control or inline-context version and retry.",
+        });
+    }
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid source boundary before starting an Evaluation.",
@@ -415,6 +431,23 @@ async fn start_evaluation(
             });
         }
     };
+    if prompt_version == opencode::INLINE_EVALUATION_PROMPT_VERSION {
+        let source_mapping = snapshots
+            .iter()
+            .map(|snapshot| (snapshot.source_path.clone(), String::new()))
+            .collect::<Vec<_>>();
+        let contents = snapshots
+            .iter()
+            .map(|snapshot| snapshot.content.as_slice())
+            .collect::<Vec<_>>();
+        if !opencode::inline_evaluation_prompt_fits(&posting, &source_mapping, &contents) {
+            active_runs.finish();
+            return Err(storage::StorageError {
+                code: "invalid",
+                message: "The inline Evaluation prompt requires UTF-8 source files and must not exceed 1 MiB. Select smaller text files, or use the control prompt.",
+            });
+        }
+    }
     let pool = match storage::connect(&config).await {
         Ok(pool) => pool,
         Err(error) => {
@@ -443,6 +476,7 @@ async fn start_evaluation(
         &config,
         evaluation,
         None,
+        &prompt_version,
         timeout_ms,
         on_event,
         cancellation,
@@ -472,11 +506,20 @@ async fn retry_evaluation(
     evaluation_id: String,
     prior_run_id: String,
     timeout_ms: Option<u64>,
+    prompt_version: Option<String>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     validate_timeout(timeout_ms)?;
+    let prompt_version =
+        prompt_version.unwrap_or_else(|| opencode::EVALUATION_PROMPT_VERSION.into());
+    if !opencode::is_evaluation_prompt_version(&prompt_version) {
+        return Err(storage::StorageError {
+            code: "invalid",
+            message: "The Evaluation prompt version is invalid. Choose the control or inline-context version and retry.",
+        });
+    }
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before retrying an Evaluation.",
@@ -509,11 +552,32 @@ async fn retry_evaluation(
             message: "The prior Run is not an Evaluation Run. Reload local history and retry from an Evaluation Run.",
         });
     }
+    if prompt_version == opencode::INLINE_EVALUATION_PROMPT_VERSION {
+        let mapping = evaluation
+            .snapshots
+            .iter()
+            .map(|snapshot| (snapshot.source_path.clone(), String::new()))
+            .collect::<Vec<_>>();
+        let contents = evaluation
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.content.as_slice())
+            .collect::<Vec<_>>();
+        if !opencode::inline_evaluation_prompt_fits(&evaluation.posting, &mapping, &contents) {
+            pool.close().await;
+            active_runs.finish();
+            return Err(storage::StorageError {
+                code: "invalid",
+                message: "The inline Evaluation prompt requires UTF-8 source files and must not exceed 1 MiB. Select the control prompt and retry.",
+            });
+        }
+    }
     let result = execute_evaluation(
         &pool,
         &config,
         evaluation,
         Some(prior_run_id),
+        &prompt_version,
         timeout_ms,
         on_event,
         cancellation,
@@ -772,9 +836,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
         let working = temp.path().join("working");
-        let opencode_executable = temp
-            .path()
-            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        let opencode_executable = temp.path().join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
         let app = tauri::test::mock_builder()
@@ -854,11 +920,7 @@ mod tests {
             "configuration"
         );
         assert_eq!(
-            call(
-                "load_evaluation",
-                json!({ "evaluationId": "missing" }),
-            )
-            .unwrap_err()["code"],
+            call("load_evaluation", json!({ "evaluationId": "missing" }),).unwrap_err()["code"],
             "configuration"
         );
         assert_eq!(
@@ -1014,9 +1076,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
         let working = temp.path().join("working");
-        let opencode_executable = temp
-            .path()
-            .join(if cfg!(windows) { "opencode.exe" } else { "opencode" });
+        let opencode_executable = temp.path().join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
         let source_bytes: &[u8] = b"frozen evidence";

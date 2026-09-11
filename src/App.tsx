@@ -56,6 +56,7 @@ export default function App() {
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
   const [posting, setPosting] = useState('');
+  const [promptVersion, setPromptVersion] = useState<'evaluation.v1' | 'evaluation.v2'>('evaluation.v1');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [history, setHistory] = useState<EvaluationHistory[]>([]);
@@ -180,7 +181,7 @@ export default function App() {
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); resetQualityReview();
-    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
+    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths, promptVersion });
   }
 
   function startAnotherEvaluation() {
@@ -192,7 +193,7 @@ export default function App() {
   async function retryEvaluation() {
     const priorRun = evaluation?.runs.at(-1);
     if (!evaluation || !priorRun) return;
-    await runEvaluation('retry_evaluation', { evaluationId: evaluation.id, priorRunId: priorRun.id });
+    await runEvaluation('retry_evaluation', { evaluationId: evaluation.id, priorRunId: priorRun.id, promptVersion });
   }
 
   async function cancelEvaluation() {
@@ -485,6 +486,10 @@ export default function App() {
         <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
+        <label>Evaluation prompt<select value={promptVersion} onChange={event => setPromptVersion(event.target.value as typeof promptVersion)}>
+          <option value="evaluation.v1">Control: read frozen files</option>
+          <option value="evaluation.v2">Variant: inline frozen context</option>
+        </select></label>
         <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || documentBusy || !desktop || !posting.trim() || !savedConfig || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
           {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
           {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
