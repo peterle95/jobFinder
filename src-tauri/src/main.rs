@@ -284,8 +284,10 @@ async fn execute_evaluation(
             return Err(error);
         }
     };
+    let prompt_started = Instant::now();
     let prompt =
         opencode::evaluation_prompt(&evaluation.posting, &frozen.to_string_lossy(), &mapping);
+    let prompt_build_ms = i64::try_from(prompt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
     let identities = mapping
         .iter()
         .map(|(original, _)| original.clone())
@@ -321,6 +323,7 @@ async fn execute_evaluation(
             "cancelled" => "cancelled",
             _ => "incomplete",
         };
+        let normalization_started = Instant::now();
         let report = if run_lifecycle == "completed" {
             output
                 .report
@@ -338,6 +341,8 @@ async fn execute_evaluation(
         } else {
             output.report = report.clone();
         }
+        let normalization_ms =
+            i64::try_from(normalization_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let _ = on_event.send(opencode::finished_event(&output));
         storage::append_run_and_set_evaluation(
             pool,
@@ -352,6 +357,12 @@ async fn execute_evaluation(
                 effort: output.effort.unwrap_or("unresolved".into()),
                 lifecycle: run_lifecycle,
                 duration_ms: Some(duration_ms),
+                stage_timings: Some(storage::RunStageTimings {
+                    prompt_build_ms,
+                    model_run_ms: duration_ms,
+                    normalization_ms,
+                    persistence_ms: 0,
+                }),
                 diagnostics: output
                     .diagnostics
                     .into_iter()
@@ -621,6 +632,7 @@ async fn generate_documents(
                 effort,
                 lifecycle,
                 duration_ms: Some(duration_ms),
+                stage_timings: None,
                 diagnostics,
             },
         )

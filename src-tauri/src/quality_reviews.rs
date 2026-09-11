@@ -851,7 +851,23 @@ fn render_record(
         Some(duration) => output.push_str(&format!("\n- Measured duration: `{duration}` ms\n")),
         None => output.push_str("\n- Measured duration: unavailable (not retained).\n"),
     }
-    output.push_str("- Stage timings: unavailable (per-stage timings were not retained).\n");
+    match &run.stage_timings {
+        Some(timings) => {
+            output.push_str(&format!(
+                "- Prompt build: `{}` ms\n",
+                timings.prompt_build_ms
+            ));
+            output.push_str(&format!("- Model run: `{}` ms\n", timings.model_run_ms));
+            output.push_str(&format!(
+                "- Normalization: `{}` ms\n",
+                timings.normalization_ms
+            ));
+            output.push_str(&format!("- Persistence: `{}` ms\n", timings.persistence_ms));
+        }
+        None => {
+            output.push_str("- Stage timings: unavailable (per-stage timings were not retained).\n")
+        }
+    }
 
     output.push_str("\n## Exact prompt\n");
     append_block(&mut output, "Prompt", "text", &run.prompt);
@@ -1132,6 +1148,12 @@ mod tests {
                     started_at: Some("2026-09-11T12:00:01Z".into()),
                     finished_at: Some("2026-09-11T12:00:03Z".into()),
                     duration_ms: Some(2_000),
+                    stage_timings: Some(crate::storage::RunStageTimings {
+                        prompt_build_ms: 10,
+                        model_run_ms: 1_900,
+                        normalization_ms: 20,
+                        persistence_ms: 70,
+                    }),
                     diagnostics: vec![
                         RunDiagnostic {
                             position: 0,
@@ -1161,6 +1183,7 @@ mod tests {
                     started_at: Some("2026-09-11T12:01:01Z".into()),
                     finished_at: Some("2026-09-11T12:01:03Z".into()),
                     duration_ms: Some(2_000),
+                    stage_timings: None,
                     diagnostics: Vec::new(),
                 },
             ],
@@ -1245,6 +1268,10 @@ mod tests {
             "00ff",
             "evaluation.v1",
             "Measured duration: `2000` ms",
+            "Prompt build: `10` ms",
+            "Model run: `1900` ms",
+            "Normalization: `20` ms",
+            "Persistence: `70` ms",
             "Factuality: `5/5`",
             "Ready ~~ with notes",
         ] {
@@ -1307,6 +1334,8 @@ mod tests {
         ] {
             assert!(document_record.contains(expected), "missing {expected}");
         }
+        assert!(document_record
+            .contains("Stage timings: unavailable (per-stage timings were not retained)."));
         let index = fs::read_to_string(second_confirmation.index_path).unwrap();
         assert!(index.contains("# Manual introduction"));
         assert!(index.contains(

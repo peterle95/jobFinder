@@ -8,7 +8,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     PgPool, Row,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -44,6 +44,8 @@ pub struct PersistRunRequest {
     pub lifecycle: String,
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub stage_timings: Option<RunStageTimings>,
     #[serde(default)]
     pub diagnostics: Vec<DiagnosticInput>,
 }
@@ -143,7 +145,17 @@ pub struct Run {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub duration_ms: Option<i64>,
+    pub stage_timings: Option<RunStageTimings>,
     pub diagnostics: Vec<RunDiagnostic>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStageTimings {
+    pub prompt_build_ms: i64,
+    pub model_run_ms: i64,
+    pub normalization_ms: i64,
+    pub persistence_ms: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -279,6 +291,13 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
         )
         || request.diagnostics.len() > 1024
         || request.duration_ms.is_some_and(|duration| duration < 0)
+        || request.stage_timings.as_ref().is_some_and(|timings| {
+            timings.prompt_build_ms < 0
+                || timings.model_run_ms < 0
+                || timings.normalization_ms < 0
+                || timings.persistence_ms < 0
+        })
+        || (request.purpose == "document_generation" && request.stage_timings.is_some())
         || (request.purpose == "document_generation" && prior_run_id.is_some())
     {
         return Err(error("invalid", INVALID_MESSAGE));
@@ -527,12 +546,15 @@ async fn insert_run(
         started_at,
         finished_at,
         duration_ms: request.duration_ms,
+        stage_timings: None,
         diagnostics,
     })
 }
 
 pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run, StorageError> {
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let persistence_started = Instant::now();
+    let stage_timings = request.stage_timings.clone();
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(
         &mut transaction,
@@ -543,8 +565,38 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
     )
     .await?;
     let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request).await?;
+    let stage_timings =
+        insert_stage_timings(&mut transaction, &run, stage_timings, persistence_started).await?;
     transaction.commit().await.map_err(operation_error)?;
-    Ok(run)
+    Ok(Run {
+        stage_timings,
+        ..run
+    })
+}
+
+async fn insert_stage_timings(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run: &Run,
+    stage_timings: Option<RunStageTimings>,
+    persistence_started: Instant,
+) -> Result<Option<RunStageTimings>, StorageError> {
+    let stage_timings = stage_timings.map(|mut timings| {
+        timings.persistence_ms =
+            i64::try_from(persistence_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        timings
+    });
+    if let Some(timings) = &stage_timings {
+        sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+            .bind(id(&run.id)?)
+            .bind(timings.prompt_build_ms)
+            .bind(timings.model_run_ms)
+            .bind(timings.normalization_ms)
+            .bind(timings.persistence_ms)
+            .execute(&mut **transaction)
+            .await
+            .map_err(operation_error)?;
+    }
+    Ok(stage_timings)
 }
 
 /// Atomic terminal write: one Run plus its diagnostics and the owning
@@ -567,6 +619,8 @@ pub async fn append_run_and_set_evaluation(
         return Err(error("invalid", INVALID_MESSAGE));
     }
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let persistence_started = Instant::now();
+    let stage_timings = request.stage_timings.clone();
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(
         &mut transaction,
@@ -587,8 +641,13 @@ pub async fn append_run_and_set_evaluation(
         .execute(&mut *transaction)
         .await
         .map_err(operation_error)?;
+    let stage_timings =
+        insert_stage_timings(&mut transaction, &run, stage_timings, persistence_started).await?;
     transaction.commit().await.map_err(operation_error)?;
-    Ok(run)
+    Ok(Run {
+        stage_timings,
+        ..run
+    })
 }
 
 pub async fn generated_documents_exist(
@@ -729,7 +788,7 @@ pub async fn load_evaluation(
         .fetch_all(pool)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text, duration_ms FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT runs.id, runs.id::text, prior_run_id::text, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text, duration_ms, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms FROM runs LEFT JOIN run_stage_timings ON run_stage_timings.run_id = runs.id WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
         .bind(evaluation_id)
         .fetch_all(pool)
         .await
@@ -756,6 +815,14 @@ pub async fn load_evaluation(
             started_at: run_row.get(11),
             finished_at: run_row.get(12),
             duration_ms: run_row.get(13),
+            stage_timings: run_row.get::<Option<i64>, _>(14).map(|prompt_build_ms| {
+                RunStageTimings {
+                    prompt_build_ms,
+                    model_run_ms: run_row.get(15),
+                    normalization_ms: run_row.get(16),
+                    persistence_ms: run_row.get(17),
+                }
+            }),
             diagnostics: diagnostic_rows
                 .into_iter()
                 .map(|diagnostic| RunDiagnostic {
@@ -863,6 +930,12 @@ mod tests {
             effort: "medium".into(),
             lifecycle: "completed".into(),
             duration_ms: Some(12),
+            stage_timings: Some(RunStageTimings {
+                prompt_build_ms: 1,
+                model_run_ms: 2,
+                normalization_ms: 3,
+                persistence_ms: 0,
+            }),
             diagnostics: vec![DiagnosticInput {
                 kind: "raw".into(),
                 content: vec![0, 255, b'\n'],
@@ -874,6 +947,7 @@ mod tests {
         let mut request = run(evaluation_id, None);
         request.purpose = "document_generation".into();
         request.prompt_version = "documents.v1".into();
+        request.stage_timings = None;
         request
     }
 
@@ -1145,6 +1219,13 @@ mod tests {
                     .await
                     .is_err()
             );
+            assert!(sqlx::query(
+                "UPDATE run_stage_timings SET prompt_build_ms = 999 WHERE run_id = $1"
+            )
+            .bind(id(&first_run.id).unwrap())
+            .execute(&exercise_pool)
+            .await
+            .is_err());
             assert!(
                 sqlx::query("UPDATE evaluations SET accepted_run_id = NULL WHERE id = $1")
                     .bind(first_number)
@@ -1170,6 +1251,18 @@ mod tests {
                 Some(first_run.id.as_str())
             );
             assert_eq!(loaded.runs.len(), 4);
+            assert_eq!(
+                loaded.runs[0].stage_timings.as_ref().map(|timings| (
+                    timings.prompt_build_ms,
+                    timings.model_run_ms,
+                    timings.normalization_ms,
+                )),
+                Some((1, 2, 3))
+            );
+            assert!(loaded
+                .runs
+                .iter()
+                .any(|run| run.purpose == "document_generation" && run.stage_timings.is_none()));
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
             assert_eq!(loaded.documents.len(), 1);
             assert_eq!(loaded.documents[0].kind, "cv");
