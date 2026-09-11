@@ -60,14 +60,14 @@ struct Invocation {
     arguments: Vec<OsString>,
 }
 
-fn run_invocation(executable: &Path, working_directory: &Path) -> Invocation {
+fn run_invocation(executable: &Path, working_directory: &Path, model: Option<&str>, variant: Option<&str>) -> Invocation {
+    let mut arguments = vec!["run".into(), "--format".into(), "json".into()];
+    if let Some(model) = model { arguments.extend(["--model".into(), model.into()]); }
+    if let Some(variant) = variant { arguments.extend(["--variant".into(), variant.into()]); }
     Invocation {
         executable: executable.to_owned(),
         current_directory: working_directory.to_owned(),
-        arguments: ["run", "--format", "json"]
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        arguments,
     }
 }
 
@@ -85,6 +85,8 @@ pub struct RunRequest {
     pub prompt: String,
     pub source_paths: Vec<String>,
     pub timeout_ms: Option<u64>,
+    pub model: Option<String>,
+    pub variant: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1087,6 +1089,8 @@ where
         request.timeout_ms.map(Duration::from_millis),
         source_paths,
         None,
+        request.model.as_deref(),
+        request.variant.as_deref(),
         publish,
     )
     .await
@@ -1099,6 +1103,8 @@ pub async fn run_trusted<F>(
     config: &Config,
     prompt: &str,
     timeout_ms: Option<u64>,
+    model: Option<&str>,
+    variant: Option<&str>,
     trusted_sources: Vec<String>,
     cancellation: Option<watch::Receiver<bool>>,
     publish: F,
@@ -1113,6 +1119,8 @@ where
             .iter()
             .any(|path| path.trim().is_empty() || path.len() > 32_768)
         || timeout_ms == Some(0)
+        || model.is_some_and(|value| value.trim().is_empty() || value.len() > 256)
+        || variant.is_some_and(|value| value.trim().is_empty() || value.len() > 256)
     {
         return Err(adapter_error(
             "invalid",
@@ -1125,6 +1133,8 @@ where
         timeout_ms.map(Duration::from_millis),
         trusted_sources,
         cancellation,
+        model,
+        variant,
         publish,
     )
     .await
@@ -1136,6 +1146,8 @@ async fn run_inner<F>(
     timeout: Option<Duration>,
     source_paths: Vec<String>,
     mut cancellation: Option<watch::Receiver<bool>>,
+    model: Option<&str>,
+    variant: Option<&str>,
     mut publish: F,
 ) -> Result<RunOutput, AdapterError>
 where
@@ -1203,7 +1215,7 @@ where
         ..Default::default()
     };
     let process = execute(
-        run_invocation(&executable, Path::new(&config.working_directory)),
+        run_invocation(&executable, Path::new(&config.working_directory), model, variant),
         Some(prompt.as_bytes()),
         timeout,
         cancellation,
@@ -1474,7 +1486,7 @@ mod tests {
 
     #[test]
     fn invocation_is_pinned_uses_the_saved_directory_and_keeps_prompt_off_arguments() {
-        let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"));
+        let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"), None, None);
         assert_eq!(invocation.executable, Path::new(r"C:\bin\opencode.exe"));
         assert_eq!(invocation.current_directory, Path::new(r"C:\work"));
         assert_eq!(
@@ -1876,6 +1888,8 @@ mod tests {
                 password_env: String::new(),
             },
             "prompt",
+            None,
+            None,
             None,
             vec!["career/profile.md".into()],
             Some(receiver),

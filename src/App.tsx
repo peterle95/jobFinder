@@ -57,6 +57,9 @@ export default function App() {
   const [notice, setNotice] = useState('Loading local setup...');
   const [posting, setPosting] = useState('');
   const [promptVersion, setPromptVersion] = useState<'evaluation.v1' | 'evaluation.v2'>('evaluation.v1');
+  const [model, setModel] = useState('');
+  const [variant, setVariant] = useState('');
+  const [timeoutMs, setTimeoutMs] = useState('');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [history, setHistory] = useState<EvaluationHistory[]>([]);
@@ -165,7 +168,10 @@ export default function App() {
     setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
-      const result = await invoke<Evaluation>(command, { ...arguments_, timeoutMs: null, onEvent });
+      const result = await invoke<Evaluation>(command, {
+        ...arguments_, model: model.trim() || null, variant: variant.trim() || null,
+        timeoutMs: timeoutMs ? Number(timeoutMs) : null, onEvent,
+      });
       setEvaluation(result);
       resetQualityReview();
       await refreshHistory();
@@ -490,6 +496,12 @@ export default function App() {
           <option value="evaluation.v1">Control: read frozen files</option>
           <option value="evaluation.v2">Variant: inline frozen context</option>
         </select></label>
+        <div className="fields">
+          <label>Model (optional)<input value={model} placeholder="provider/model" autoComplete="off" spellCheck={false} onChange={event => setModel(event.target.value)} /></label>
+          <label>Effort variant (optional)<input value={variant} placeholder="minimal, high, max" autoComplete="off" spellCheck={false} onChange={event => setVariant(event.target.value)} /></label>
+          <label>Timeout (seconds, optional)<input type="number" min="1" step="1" value={timeoutMs ? String(Number(timeoutMs) / 1000) : ''} onChange={event => setTimeoutMs(event.target.value ? String(Number(event.target.value) * 1000) : '')} /></label>
+        </div>
+        <p className="helper">Blank values retain the configured OpenCode model and effort with no timeout. A timeout cancels the whole model run after the selected limit.</p>
         <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || documentBusy || !desktop || !posting.trim() || !savedConfig || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
           {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
           {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}

@@ -264,6 +264,8 @@ async fn execute_evaluation(
     prior_run_id: Option<String>,
     prompt_version: &str,
     timeout_ms: Option<u64>,
+    model: Option<&str>,
+    variant: Option<&str>,
     on_event: Channel<opencode::RunEvent>,
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
@@ -305,6 +307,8 @@ async fn execute_evaluation(
             config,
             &prompt,
             timeout_ms,
+            model,
+            variant,
             identities.clone(),
             Some(cancellation),
             |event| {
@@ -395,6 +399,8 @@ async fn start_evaluation(
     posting: String,
     paths: Vec<String>,
     timeout_ms: Option<u64>,
+    model: Option<String>,
+    variant: Option<String>,
     prompt_version: Option<String>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
@@ -478,6 +484,8 @@ async fn start_evaluation(
         None,
         &prompt_version,
         timeout_ms,
+        model.as_deref(),
+        variant.as_deref(),
         on_event,
         cancellation,
         &active_runs,
@@ -506,6 +514,8 @@ async fn retry_evaluation(
     evaluation_id: String,
     prior_run_id: String,
     timeout_ms: Option<u64>,
+    model: Option<String>,
+    variant: Option<String>,
     prompt_version: Option<String>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
@@ -579,6 +589,8 @@ async fn retry_evaluation(
         Some(prior_run_id),
         &prompt_version,
         timeout_ms,
+        model.as_deref(),
+        variant.as_deref(),
         on_event,
         cancellation,
         &active_runs,
@@ -636,7 +648,7 @@ async fn generate_documents(
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
         let run_started = Instant::now();
-        let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
+        let run_result = opencode::run_trusted(&config, &prompt, None, None, None, identities, None, |_| {}).await;
         let duration_ms = i64::try_from(run_started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let cleanup = temporary.close();
         if cleanup.is_err() {
