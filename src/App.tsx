@@ -61,7 +61,7 @@ export default function App() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [view, setView] = useState<'evaluation' | 'settings' | 'history'>('evaluation');
   const desktop = isTauri();
 
   async function refresh() {
@@ -170,6 +170,12 @@ export default function App() {
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
+  function startAnotherEvaluation() {
+    setEvaluation(null); setPosting(''); setRunEvents([]); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+    setEvalNotice('Enter a job posting, then start the Evaluation against the saved sources.');
+    setView('evaluation');
+  }
+
   async function retryEvaluation() {
     const priorRun = evaluation?.runs.at(-1);
     if (!evaluation || !priorRun) return;
@@ -192,7 +198,8 @@ export default function App() {
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluationId });
       setEvaluation(selected);
-      setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
+      setEvalNotice(`Evaluation ${selected.lifecycle} loaded.`);
+      setView('evaluation');
     } catch {
       setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
     } finally { setEvalBusy(false); }
@@ -273,6 +280,15 @@ export default function App() {
       <div className="actions"><button className="primary" disabled={busy || documentBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
     </form>
     <p className="notice" role="status">{notice}</p>
+    {savedConfig && <section className="settings-sources" aria-labelledby="sources-title" aria-busy={busy}>
+      <p className="eyebrow">Sources</p><h3 id="sources-title">Saved source boundary</h3>
+      <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
+      <h3>Explicit career materials</h3>
+      {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
+      <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
+      {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
+      <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting.</p>
+    </section>}
     <section className="settings-checks" aria-labelledby="settings-checks-title" aria-busy={busy}>
       <p className="eyebrow">Readiness</p><h3 id="settings-checks-title">Saved settings checks</h3>
       <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
@@ -283,14 +299,69 @@ export default function App() {
     </section>
   </section>;
 
+  const historyPage = <section className="glass history-page" aria-labelledby="history-title" aria-busy={evalBusy}>
+    <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop || !savedConfig}>Refresh</button></div>
+    {!savedConfig ? <p className="helper">Save settings to access local Evaluation history.</p> : historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
+      <button type="button" className={evaluation?.id === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => void selectEvaluation(item.id)} disabled={evalBusy || documentBusy} aria-pressed={evaluation?.id === item.id}>
+        <span className="history-title">{item.title || `Evaluation ${item.id}`}</span><span className={`status ${item.lifecycle}`}>{item.lifecycle}</span>
+        <small>{new Date(item.createdAt).toLocaleString()}</small>
+        {item.score !== null && item.recommendation && <span className="history-score">{item.score}/100 - {item.recommendation}</span>}
+      </button>
+    </li>)}</ol> : <p className="helper">No Evaluations saved yet. Start with a new brief.</p>}
+  </section>;
+
+  const report = evaluation?.acceptedReport;
+
   return <div className="shell">
-    {settingsOpen ? <>
-      <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button className="settings-button" type="button" onClick={() => setSettingsOpen(false)}>Back to jobFinder</button></header>
-      <main id="main">{settings}</main>
-    </> : <>
-      <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button className="settings-button" type="button" onClick={() => setSettingsOpen(true)} aria-label="Open settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.67 2.76h4.66l.48 2.22c.65.27 1.26.63 1.81 1.08l2.17-.68 2.33 4.04-1.69 1.5c.07.37.1.73.1 1.08s-.03.71-.1 1.08l1.69 1.5-2.33 4.04-2.17-.68c-.55.45-1.16.81-1.81 1.08l-.48 2.22H9.67l-.48-2.22a8.15 8.15 0 0 1-1.81-1.08l-2.17.68-2.33-4.04 1.69-1.5a6.4 6.4 0 0 1 0-2.16l-1.69-1.5 2.33-4.04 2.17.68a8.15 8.15 0 0 1 1.81-1.08l.48-2.22Z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Settings</span></button></header>
-      <main id="main">
-      <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+    <header>
+      <a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a>
+      <div className="header-actions">
+        <button type="button" onClick={() => setView('history')}>Evaluation history</button>
+        {report && <button className="primary" type="button" onClick={startAnotherEvaluation} disabled={evalBusy || documentBusy}>Evaluate another job posting</button>}
+        <button className="settings-button" type="button" onClick={() => setView('settings')} aria-label="Open settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.67 2.76h4.66l.48 2.22c.65.27 1.26.63 1.81 1.08l2.17-.68 2.33 4.04-1.69 1.5c.07.37.1.73.1 1.08s-.03.71-.1 1.08l1.69 1.5-2.33 4.04-2.17-.68c-.55.45-1.16.81-1.81 1.08l-.48 2.22H9.67l-.48-2.22a8.15 8.15 0 0 1-1.81-1.08l-2.17.68-2.33-4.04 1.69-1.5a6.4 6.4 0 0 1 0-2.16l-1.69-1.5 2.33-4.04 2.17.68a8.15 8.15 0 0 1 1.81-1.08l.48-2.22Z"/><circle cx="12" cy="12" r="3.2"/></svg><span>Settings</span></button>
+        {view !== 'evaluation' && <button type="button" onClick={() => setView('evaluation')}>Back to jobFinder</button>}
+      </div>
+    </header>
+    <main id="main">
+      {view === 'settings' ? settings : view === 'history' ? historyPage : report && evaluation ? <section className="glass recommendation" aria-labelledby="recommendation-title">
+        <div className="score-block"><div className="score">{report.score}<small>/100</small></div>
+           <div><p className="eyebrow">Recommendation</p><h2 id="recommendation-title">{report.recommendation}</h2></div></div>
+        <h3>Criteria &amp; traceable evidence</h3>
+        <ul className="criteria">{report.criteria.map((criterion, index) => <li key={index} className="criterion">
+          <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+          <p>{criterion.rationale}</p>
+          {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
+            <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
+            {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
+            {item.url && <a href={item.url}>{item.url}</a>}
+          </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
+        </li>)}</ul>
+        {[['Strengths', report.strengths], ['Gaps', report.gaps], ['Uncertainty', report.uncertainty], ['Conflicts', report.conflicts], ['Actions', report.actions]].map(([heading, items]) => (
+          (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
+            <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
+        ))}
+        {report.sources.length > 0 && <div><h3>Linked sources</h3>
+          <ul className="source-list">{report.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
+        <section className="generated-documents" aria-label="Generated documents"><h3>Proposed documents</h3>
+          <p className="helper">Create editable documents from this recommendation.</p>
+          <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
+            <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
+            <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>
+          {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
+            <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
+          {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
+          {evaluation.documents.map(document => {
+            const draft = documentDrafts[document.id] ?? document.content;
+            const editing = document.id in documentDrafts;
+            const label = documentName(document.kind);
+            return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+              <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
+              <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
+                <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
+            </section>;
+          })}
+        </section>
+      </section> : <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
         {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
         <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
@@ -308,81 +379,8 @@ export default function App() {
           <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}
           {run.diagnostics?.map(diagnostic => <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
         </li>)}</ul></section> : null}
-        {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
-          <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
-            <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
-              <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs.at(-1)?.lifecycle} - {evaluation.runs.at(-1)?.model} - {evaluation.runs.at(-1)?.effort}</small></div></div>
-          <h3>Criteria & traceable evidence</h3>
-          <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
-            <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
-            <p>{criterion.rationale}</p>
-            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
-              <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
-              {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
-              {item.url && <a href={item.url}>{item.url}</a>}
-            </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
-          </li>)}</ul>
-          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
-            (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
-              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
-          ))}
-          {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
-            <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
-          <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
-            <p className="helper">Generate only from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
-            <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
-              <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
-              <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>
-            {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
-              <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
-            {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
-            {evaluation.documents.map(document => {
-              const draft = documentDrafts[document.id] ?? document.content;
-              const editing = document.id in documentDrafts;
-              const label = documentName(document.kind);
-              return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
-                <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
-                <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                  <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
-              </section>;
-            })}
-          </section>
-        </article>}
-      </section>
-      <div className="layout">
-        <aside className="rail">
-           {savedConfig && <section className="glass history" aria-labelledby="history-title" aria-busy={evalBusy}>
-             <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop}>Refresh</button></div>
-              {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
-                <button type="button" className={evaluation?.id === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => void selectEvaluation(item.id)} disabled={evalBusy || documentBusy} aria-pressed={evaluation?.id === item.id}>
-                  <span className="history-title">{item.title || `Evaluation ${item.id}`}</span><span className={`status ${item.lifecycle}`}>{item.lifecycle}</span>
-                 <small>{new Date(item.createdAt).toLocaleString()}</small>
-                  {item.score !== null && item.recommendation && <span className="history-score">{item.score}/100 - {item.recommendation}</span>}
-                </button>
-               </li>)}</ol> : <p className="helper">No Evaluations saved yet. Start with a new brief below.</p>}
-           </section>}
-           {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
-            <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
-            <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
-            <h3>Explicit career materials</h3>
-            {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
-            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
-            {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
-            <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
-          </section>}
-          <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
-            <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
-            <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
-            <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
-              <p>{item.message}</p>
-            </li>)}</ul>
-            <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
-          </section>
-        </aside>
-      </div>
-      </main>
-    </>}
+      </section>}
+    </main>
     <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }

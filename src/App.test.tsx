@@ -67,7 +67,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
 });
 
-test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
+test('reviews the saved source boundary in Settings before creating snapshots through the desktop command', async () => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
@@ -75,8 +75,10 @@ test('reviews the saved source boundary before creating snapshots through the de
     throw new Error('Unexpected command');
   });
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
   expect(await screen.findByRole('heading', { name: 'Saved source boundary' })).toBeTruthy();
-  expect(screen.getAllByText(config.careerMaterialPaths[0])).toHaveLength(1);
+  expect(screen.getByRole('heading', { name: 'Saved settings checks' })).toBeTruthy();
+  expect(screen.getAllByText(config.careerMaterialPaths[0])).toHaveLength(2);
   expect(invoke).not.toHaveBeenCalledWith('snapshot_sources', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Check selected sources' }));
   expect(await screen.findByText('cv.md - 2 bytes')).toBeTruthy();
@@ -108,7 +110,7 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(invoke).not.toHaveBeenCalled();
 });
 
-test('starts an Evaluation from the posting and renders the accepted report with provenance', async () => {
+test('shows the recommendation details and document choices after an Evaluation finishes', async () => {
   const report = {
     score: 100, recommendation: 'Strong match',
     criteria: [{ title: 'Relevant experience', weight: 100, status: 'meets', rationale: 'The frozen source supports the requirement.',
@@ -132,18 +134,23 @@ test('starts an Evaluation from the posting and renders the accepted report with
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Senior engineer posting' } });
   expect(start.disabled).toBe(false);
   fireEvent.click(start);
-  expect(await screen.findByText('Strong match')).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'Strong match' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Proposed documents' })).toBeTruthy();
   expect(screen.getByText('Relevant experience - 100%')).toBeTruthy();
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
+  expect(screen.getByText('Relevant experience')).toBeTruthy();
+  expect(screen.getByText('Confirm scope in interview')).toBeTruthy();
+  expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
+  expect(screen.queryByLabelText('Evaluation source snapshots')).toBeNull();
+  expect(screen.queryByLabelText('Run history')).toBeNull();
+  expect(screen.queryByPlaceholderText('Paste the job posting text here')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeoutMs: null, onEvent: {},
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
-      evaluationId: '1', priorRunId: '1', timeoutMs: null, onEvent: {},
-    }));
-    expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Evaluate another job posting' }));
+    expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+    expect((screen.getByPlaceholderText('Paste the job posting text here') as HTMLTextAreaElement).value).toBe('');
   });
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
@@ -209,16 +216,18 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
     throw new Error('Unexpected command');
   });
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Evaluation history' }));
   expect(await screen.findByRole('heading', { name: 'Evaluation history' })).toBeTruthy();
   for (const lifecycle of ['accepted', 'incomplete', 'cancelled', 'failed', 'submitted']) {
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluationId: '1' }));
-  expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  expect(screen.getByLabelText('Generated documents')).toBeTruthy();
   expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Accepted posting');
-  expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
+  expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
+  expect(screen.queryByLabelText('Evaluation source snapshots')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Evaluation history' }));
   fireEvent.click(screen.getByRole('button', { name: /incomplete posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluationId: '2' }));
   expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
@@ -257,11 +266,11 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     throw new Error('Unexpected command');
   });
   render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Evaluation history' }));
   await screen.findByRole('heading', { name: 'Evaluation history' });
   fireEvent.click(screen.getByRole('button', { name: /first posting/i }));
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
@@ -275,16 +284,16 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Evaluation history' }));
   await waitFor(() => expect((screen.getByRole('button', { name: /second posting/i }) as HTMLButtonElement).disabled).toBe(true));
-   fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
-   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
-   expect(screen.queryByRole('button', { name: 'Start Evaluation' })).toBeNull();
-   expect(screen.queryByRole('button', { name: 'Retry latest Run' })).toBeNull();
-   fireEvent.click(screen.getByRole('button', { name: 'Back to jobFinder' }));
-   fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
+  fireEvent.click(screen.getByRole('button', { name: 'Open settings' }));
+  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Start Evaluation' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry latest Run' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to jobFinder' }));
   rejectFirstGeneration(new Error('protected'));
   await screen.findByRole('button', { name: 'Replace cover letter' });
+  fireEvent.click(screen.getByRole('button', { name: 'Evaluation history' }));
   fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
