@@ -765,7 +765,7 @@ pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
 /// weights to 100, and never score protected characteristics.
 pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
     let mut prompt = String::from(
-        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }. Report sources are external http/https links only; use an empty array when there are none.\n",
+        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. List the frozen directory exactly once, then read each listed snapshot exactly once in full. Do not probe interpreters, inspect encodings, partially read files, or re-read snapshots. Negative examples: `python3 --version` failed because Python was not found; `Get-Content -TotalCount 200` followed by a full `Get-Content` wasted a snapshot re-read. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }. Report sources are external http/https links only; use an empty array when there are none.\n",
     );
     prompt.push_str("Posting:\n");
     prompt.push_str(posting);
@@ -1885,7 +1885,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluation_prompt_freezes_sources_and_bans_protected_scoring() {
+    fn evaluation_prompt_prescribes_single_pass_frozen_snapshot_reads() {
         let prompt = evaluation_prompt(
             "posting",
             "C:\\work\\jobfinder-frozen-1",
@@ -1894,6 +1894,12 @@ mod tests {
         assert!(prompt.contains("posting"));
         assert!(prompt.contains("career/profile.md"));
         assert!(prompt.contains("snapshot-0.bin"));
+        assert!(prompt.contains("List the frozen directory exactly once"));
+        assert!(prompt.contains("read each listed snapshot exactly once in full"));
+        assert!(prompt.contains("Do not probe interpreters"));
+        assert!(prompt.contains("Do not probe interpreters, inspect encodings, partially read files, or re-read snapshots"));
+        assert!(prompt.contains("`python3 --version` failed because Python was not found"));
+        assert!(prompt.contains("`Get-Content -TotalCount 200` followed by a full `Get-Content` wasted a snapshot re-read"));
         assert!(prompt.contains("unknown"));
         assert!(prompt.contains("protected") || prompt.contains("Do not consider"));
     }
