@@ -146,7 +146,7 @@ test('shows the recommendation details and document choices after an Evaluation 
   expect(screen.queryByLabelText('Run history')).toBeNull();
   expect(screen.queryByPlaceholderText('Paste the job posting text here')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, promptVersion: 'evaluation.v1', model: null, variant: null, timeoutMs: null, onEvent: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, promptVersion: 'evaluation.v2', model: null, variant: null, timeoutMs: null, onEvent: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Evaluate another job posting' }));
     expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();

@@ -235,7 +235,7 @@ fn frozen_snapshot_mapping(
 ) -> Result<Vec<(String, String)>, storage::StorageError> {
     let mut mapping = Vec::with_capacity(snapshots.len());
     for (position, snapshot) in snapshots.iter().enumerate() {
-        let relative = format!("snapshot-{position}.bin");
+        let relative = format!("snapshot-{position}.txt");
         std::fs::write(frozen.join(&relative), &snapshot.content).map_err(|_| {
             storage::StorageError {
                 code: "unavailable",
@@ -408,8 +408,8 @@ async fn start_evaluation(
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
     validate_timeout(timeout_ms)?;
-    let prompt_version =
-        prompt_version.unwrap_or_else(|| opencode::EVALUATION_PROMPT_VERSION.into());
+    let prompt_version = prompt_version
+        .unwrap_or_else(|| opencode::DEFAULT_EVALUATION_PROMPT_VERSION.into());
     if !opencode::is_evaluation_prompt_version(&prompt_version) {
         return Err(storage::StorageError {
             code: "invalid",
@@ -522,8 +522,8 @@ async fn retry_evaluation(
     active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     validate_timeout(timeout_ms)?;
-    let prompt_version =
-        prompt_version.unwrap_or_else(|| opencode::EVALUATION_PROMPT_VERSION.into());
+    let prompt_version = prompt_version
+        .unwrap_or_else(|| opencode::DEFAULT_EVALUATION_PROMPT_VERSION.into());
     if !opencode::is_evaluation_prompt_version(&prompt_version) {
         return Err(storage::StorageError {
             code: "invalid",
@@ -838,6 +838,23 @@ mod tests {
     }
 
     #[test]
+    fn frozen_snapshots_use_text_filenames() {
+        let temporary = tempfile::tempdir().unwrap();
+        let snapshots = vec![storage::Snapshot {
+            position: 0,
+            source_path: "career/profile.md".into(),
+            content: b"Frozen CV".to_vec(),
+            byte_length: 9,
+            modified_unix_ms: None,
+        }];
+
+        let mapping = frozen_snapshot_mapping(temporary.path(), &snapshots).unwrap();
+
+        assert_eq!(mapping, vec![("career/profile.md".into(), "snapshot-0.txt".into())]);
+        assert_eq!(std::fs::read(temporary.path().join("snapshot-0.txt")).unwrap(), b"Frozen CV");
+    }
+
+    #[test]
     fn zero_timeout_is_rejected_before_any_evaluation_is_created() {
         assert_eq!(validate_timeout(Some(0)).unwrap_err().code, "invalid");
         assert!(validate_timeout(None).is_ok());
@@ -965,7 +982,7 @@ mod tests {
         let checks = call("run_diagnostics", json!({})).unwrap();
         assert_eq!(checks[0]["status"], "missing");
         assert_eq!(checks[1]["id"], "opencode");
-        assert!(checks[1]["message"].as_str().unwrap().contains("1.18.30"));
+        assert!(checks[1]["message"].as_str().unwrap().contains("1.18.31"));
         assert_eq!(checks[2]["status"], "missing");
         assert_eq!(checks[3]["status"], "missing");
         assert!(checks[3]["message"]
@@ -1187,7 +1204,7 @@ mod tests {
             if evaluation["acceptedReport"]["score"] != 100 {
                 return Err("expected aggregated score 100".into());
             }
-            if evaluation["runs"][0]["promptVersion"] != "evaluation.v1" {
+            if evaluation["runs"][0]["promptVersion"] != "evaluation.v2" {
                 return Err("expected versioned prompt".into());
             }
             if evaluation["runs"][0]["lifecycle"] != "completed" {

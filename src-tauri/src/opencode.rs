@@ -16,8 +16,9 @@ use tokio::{
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub const EVALUATION_PROMPT_VERSION: &str = "evaluation.v1";
 pub const INLINE_EVALUATION_PROMPT_VERSION: &str = "evaluation.v2";
+pub const DEFAULT_EVALUATION_PROMPT_VERSION: &str = INLINE_EVALUATION_PROMPT_VERSION;
 pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
-pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
+pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.31";
 
 pub fn is_evaluation_prompt_version(version: &str) -> bool {
     matches!(
@@ -351,7 +352,7 @@ impl ContractState {
     }
 
     fn consume_text(&mut self, text: &str) {
-        let value = match serde_json::from_str::<Value>(text) {
+        let mut value = match serde_json::from_str::<Value>(text) {
             Ok(value) => value,
             Err(_) if text.contains("\"contractVersion\"") => {
                 self.failure.get_or_insert("malformed_output");
@@ -364,6 +365,10 @@ impl ContractState {
             .is_some_and(|object| object.contains_key("contractVersion"))
         {
             return;
+        }
+        // OpenCode 1.18.31 reports its numeric effort level as a JSON number.
+        if value["effort"].is_u64() {
+            value["effort"] = Value::String(value["effort"].to_string());
         }
         let Ok(payload) = serde_json::from_value::<FinalPayload>(value) else {
             self.failure.get_or_insert("malformed_output");
@@ -739,9 +744,9 @@ pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
             id: "opencode",
             status: "missing",
             message: if config.is_some_and(|config| !config.opencode_executable.trim().is_empty()) {
-                "The saved OpenCode executable was not found. Choose an installed OpenCode 1.18.30 executable and save settings again. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
+                "The saved OpenCode executable was not found. Choose an installed OpenCode 1.18.31 executable and save settings again. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
             } else {
-                "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
+                "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.31 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed."
             },
         };
     };
@@ -749,22 +754,22 @@ pub async fn diagnostic(config: Option<&Config>) -> Diagnostic {
         Ok(_) => Diagnostic {
             id: "opencode",
             status: "ready",
-            message: "OpenCode 1.18.30 matches the pinned one-shot JSON adapter. Model/provider configuration remains external and is inherited when a Run starts.",
+            message: "OpenCode 1.18.31 matches the pinned one-shot JSON adapter. Model/provider configuration remains external and is inherited when a Run starts.",
         },
         Err(("incompatible_version", _)) => Diagnostic {
             id: "opencode",
             status: "invalid",
-            message: "OpenCode is installed but its version is unsupported. Install OpenCode 1.18.30 and retry; jobFinder fails closed on other CLI contracts.",
+            message: "OpenCode is installed but its version is unsupported. Install OpenCode 1.18.31 and retry; jobFinder fails closed on other CLI contracts.",
         },
         Err(("process_failed", _)) => Diagnostic {
             id: "opencode",
             status: "invalid",
-            message: "OpenCode --version exited unsuccessfully. Repair or install OpenCode 1.18.30 and retry. Output is withheld.",
+            message: "OpenCode --version exited unsuccessfully. Repair or install OpenCode 1.18.31 and retry. Output is withheld.",
         },
         Err(_) => Diagnostic {
             id: "opencode",
             status: "unavailable",
-            message: "OpenCode could not complete the bounded compatibility check. Check executable permissions, install OpenCode 1.18.30, and retry.",
+            message: "OpenCode could not complete the bounded compatibility check. Check executable permissions, install OpenCode 1.18.31, and retry.",
         },
     }
 }
@@ -1585,6 +1590,21 @@ mod tests {
     }
 
     #[test]
+    fn numeric_effort_from_opencode_is_retained_as_text() {
+        let mut numeric_effort = payload(CONTRACT_VERSION);
+        numeric_effort["effort"] = json!(1);
+        let output = fixture_output(
+            &[run_events(&[numeric_effort.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+
+        assert_eq!(output.lifecycle, "completed");
+        assert_eq!(output.effort.as_deref(), Some("1"));
+    }
+
+    #[test]
     fn authorized_local_report_sources_are_accepted_but_not_linked() {
         let mut local_source = payload(CONTRACT_VERSION);
         local_source["report"]["sources"][0]["url"] = json!("career/profile.md");
@@ -1981,13 +2001,13 @@ mod tests {
             EVALUATION_PROMPT_VERSION,
             "posting",
             "C:\\work\\jobfinder-frozen-1",
-            &[("career/profile.md".into(), "snapshot-0.bin".into())],
+            &[("career/profile.md".into(), "snapshot-0.txt".into())],
             &[],
         )
         .unwrap();
         assert!(prompt.contains("posting"));
         assert!(prompt.contains("career/profile.md"));
-        assert!(prompt.contains("snapshot-0.bin"));
+        assert!(prompt.contains("snapshot-0.txt"));
         assert!(prompt.contains("List the frozen directory exactly once"));
         assert!(prompt.contains("read each listed snapshot exactly once in full"));
         assert!(prompt.contains("Do not probe interpreters"));
@@ -2011,7 +2031,7 @@ mod tests {
             INLINE_EVALUATION_PROMPT_VERSION,
             "posting",
             "unused",
-            &[("career/profile.md".into(), "snapshot-0.bin".into())],
+            &[("career/profile.md".into(), "snapshot-0.txt".into())],
             &snapshots,
         )
         .unwrap();
@@ -2037,7 +2057,7 @@ mod tests {
                 "actions": []
             }),
             "C:\\work\\jobfinder-frozen-documents-1",
-            &[(source_path.into(), "snapshot-0.bin".into())],
+            &[(source_path.into(), "snapshot-0.txt".into())],
             &["cv".into(), "cover_letter".into()],
         );
         assert!(prompt.contains("Use only the frozen files"));
@@ -2046,7 +2066,7 @@ mod tests {
         assert!(prompt.contains("- cover_letter"));
         assert!(prompt.contains("Do not include report"));
         assert!(!prompt.contains(source_path));
-        assert!(prompt.contains("snapshot-0.bin"));
+        assert!(prompt.contains("snapshot-0.txt"));
         assert!(!prompt.contains("\"criteria\""));
         assert!(!prompt.contains("\"source\""));
     }

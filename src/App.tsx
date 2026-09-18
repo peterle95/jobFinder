@@ -56,7 +56,7 @@ export default function App() {
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
   const [posting, setPosting] = useState('');
-  const [promptVersion, setPromptVersion] = useState<'evaluation.v1' | 'evaluation.v2'>('evaluation.v1');
+  const [promptVersion, setPromptVersion] = useState<'evaluation.v1' | 'evaluation.v2'>('evaluation.v2');
   const [model, setModel] = useState('');
   const [variant, setVariant] = useState('');
   const [timeoutMs, setTimeoutMs] = useState('');
@@ -493,8 +493,8 @@ export default function App() {
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
         <label>Evaluation prompt<select value={promptVersion} onChange={event => setPromptVersion(event.target.value as typeof promptVersion)}>
+          <option value="evaluation.v2">Default: inline frozen context</option>
           <option value="evaluation.v1">Control: read frozen files</option>
-          <option value="evaluation.v2">Variant: inline frozen context</option>
         </select></label>
         <div className="fields">
           <label>Model (optional)<input value={model} placeholder="provider/model" autoComplete="off" spellCheck={false} onChange={event => setModel(event.target.value)} /></label>
