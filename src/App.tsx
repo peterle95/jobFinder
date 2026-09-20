@@ -213,8 +213,11 @@ export default function App() {
       });
       setReplaceKinds([]);
       setDocumentNotice('Generated Documents saved. Original generated versions are retained with each editable document.');
-    } catch {
-      if (!replaceExisting) {
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
+        setReplaceKinds([]);
+        setDocumentNotice('Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
+      } else if (!replaceExisting) {
         setReplaceKinds(kinds);
         setDocumentNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
       } else setDocumentNotice('Generated Documents could not be replaced. Existing content remains unchanged.');
@@ -251,7 +254,7 @@ export default function App() {
     <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Evaluation</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
-        <p>Connect your local tools, then run your first Evaluation. Your career materials stay untouched; scoring is deterministic and decision support only, never a hiring decision.</p></section>
+        <p>Jev evaluates, OpenCode writes, Rust scores. Your career files stay untouched; selected career text leaves this device for TypeSafe. Scoring is deterministic decision support, never a hiring decision.</p></section>
       <div className="layout">
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
@@ -299,7 +302,7 @@ export default function App() {
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -346,7 +349,7 @@ export default function App() {
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
            <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
-             <p className="helper">Generate only from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
+              <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
              <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
                <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
                <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>

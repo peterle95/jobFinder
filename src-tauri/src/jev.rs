@@ -1,0 +1,632 @@
+use crate::{
+    evaluation,
+    opencode::{RunDiagnostic, RunEvent, RunEventDetail, RunOutput},
+    setup::Diagnostic,
+    storage::Snapshot,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::sync::watch;
+
+const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+#[derive(Serialize)]
+pub struct Batch {
+    pub state: Value,
+    pub model: String,
+    pub questions: BTreeMap<String, Question>,
+}
+
+#[derive(Serialize)]
+pub struct Question {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub instructions: Value,
+    pub criteria: BTreeMap<String, Value>,
+}
+
+impl Question {
+    pub fn new(instructions: Value, options: &[(&str, &str)]) -> Self {
+        Self {
+            kind: "choice".into(),
+            instructions,
+            criteria: options
+                .iter()
+                .map(|(key, desc)| (key.to_string(), json!(desc)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub choice: String,
+    pub probabilities: BTreeMap<String, f64>,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub model: String,
+    pub answers: BTreeMap<String, Answer>,
+    pub usage: BTreeMap<String, u64>,
+}
+
+pub fn validate(bytes: &[u8], batch: &Batch) -> Result<Response, &'static str> {
+    let response: Response = serde_json::from_slice(bytes).map_err(|_| "malformed_output")?;
+    if response.model.trim().is_empty()
+        || response.model.len() > 256
+        || !response
+            .model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._/".contains(&c))
+        || response
+            .usage
+            .keys()
+            .any(|key| !matches!(key.as_str(), "input_tokens" | "output_tokens"))
+        || response.answers.len() != batch.questions.len()
+    {
+        return Err("malformed_output");
+    }
+    for (id, question) in &batch.questions {
+        let answer = response.answers.get(id).ok_or("incomplete_output")?;
+        if answer.kind != "choice"
+            || !question.criteria.contains_key(&answer.choice)
+            || !answer.confidence.is_finite()
+            || !(0.0..=1.0).contains(&answer.confidence)
+            || answer.probabilities.len() != question.criteria.len()
+            || !question
+                .criteria
+                .keys()
+                .all(|key| answer.probabilities.contains_key(key))
+            || answer
+                .probabilities
+                .values()
+                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+            || (answer.probabilities.values().sum::<f64>() - 1.0).abs() > 0.0001
+            || answer
+                .probabilities
+                .values()
+                .any(|p| *p > answer.probabilities[&answer.choice] + 0.000001)
+        {
+            return Err("malformed_output");
+        }
+    }
+    Ok(response)
+}
+
+async fn request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    key: &str,
+    batch: &Batch,
+) -> Result<Response, &'static str> {
+    let body = serde_json::to_vec(batch).map_err(|_| "invalid")?;
+    // Bounded serialized payload, including repeated per-question retrieval.
+    if body.len() > 2 * 1024 * 1024 {
+        return Err("request_overflow");
+    }
+    for attempt in 0..=3u32 {
+        let mut response = client
+            .post(endpoint)
+            .bearer_auth(key)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .map_err(|_| "unavailable")?;
+        match response.status().as_u16() {
+            401 => return Err("invalid_key"),
+            422 => return Err("invalid_request"),
+            429 | 529 if attempt < 3 => {
+                let jitter = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_millis()
+                    % 200;
+                drop(response);
+                tokio::time::sleep(Duration::from_millis(
+                    250 * (1u64 << attempt) + u64::from(jitter),
+                ))
+                .await;
+                continue;
+            }
+            200 => {}
+            _ => return Err("unavailable"),
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE as u64)
+        {
+            return Err("response_overflow");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| "unavailable")? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE {
+                return Err("response_overflow");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let response = validate(&bytes, batch)?;
+        if !key.is_empty() && response.model.contains(key) {
+            return Err("malformed_output");
+        }
+        return Ok(response);
+    }
+    Err("unavailable")
+}
+
+fn client() -> Result<reqwest::Client, &'static str> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "unavailable")
+}
+
+fn fake(batch: &Batch, mode: &str) -> Result<Response, &'static str> {
+    match mode {
+        "failure" | "rate_limit" => return Err("unavailable"),
+        "malformed" => return Err("malformed_output"),
+        "incomplete" => return Err("incomplete_output"),
+        "success" | "low_confidence" => {}
+        _ => return Err("invalid_fake_mode"),
+    }
+    let answers: BTreeMap<_, _> = batch
+        .questions
+        .iter()
+        .map(|(id, q)| {
+            let choice = if q.criteria.contains_key("must_have") {
+                "must_have".to_owned()
+            } else if q.criteria.contains_key("meets") {
+                "meets".to_owned()
+            } else if q.criteria.contains_key("explicit") {
+                "unknown".into()
+            } else {
+                q.criteria
+                    .keys()
+                    .find(|key| key.as_str() != "none")
+                    .cloned()
+                    .unwrap_or("none".into())
+            };
+            (
+                id.clone(),
+                Answer {
+                    kind: "choice".into(),
+                    probabilities: q
+                        .criteria
+                        .keys()
+                        .map(|k| (k.clone(), if k == &choice { 1.0 } else { 0.0 }))
+                        .collect(),
+                    choice,
+                    confidence: if mode == "low_confidence" { 0.5 } else { 1.0 },
+                },
+            )
+        })
+        .collect();
+    validate(
+        &serde_json::to_vec(&Response {
+            model: "fake-jev".into(),
+            answers,
+            usage: BTreeMap::new(),
+        })
+        .unwrap(),
+        batch,
+    )
+}
+
+async fn decide(
+    client: &reqwest::Client,
+    key: &str,
+    batch: &Batch,
+    mode: Option<&str>,
+) -> Result<Response, &'static str> {
+    match mode {
+        Some(mode) => fake(batch, mode),
+        None => request(client, ENDPOINT, key, batch).await,
+    }
+}
+
+fn event(detail: RunEventDetail) -> RunEvent {
+    RunEvent {
+        contract_version: evaluation::CONTRACT_VERSION,
+        detail,
+    }
+}
+
+pub fn output(outcome: &'static str) -> RunOutput {
+    RunOutput {
+        contract_version: evaluation::CONTRACT_VERSION,
+        lifecycle: match outcome {
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            "incomplete_output" => "incomplete",
+            _ => "failed",
+        },
+        outcome,
+        exit_code: None,
+        resolved_model: None,
+        effort: Some("structured-decision".into()),
+        report: None,
+        documents: None,
+        diagnostics: Vec::new(),
+    }
+}
+
+async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow_and_update() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub async fn evaluate<F>(
+    posting: &str,
+    snapshots: &[Snapshot],
+    timeout_ms: Option<u64>,
+    cancellation: watch::Receiver<bool>,
+    publish: F,
+) -> RunOutput
+where
+    F: FnMut(RunEvent),
+{
+    evaluate_with_mode(
+        posting,
+        snapshots,
+        timeout_ms,
+        cancellation,
+        publish,
+        std::env::var("JOBFINDER_FAKE_JEV").ok(),
+    )
+    .await
+}
+
+async fn evaluate_with_mode<F>(
+    posting: &str,
+    snapshots: &[Snapshot],
+    timeout_ms: Option<u64>,
+    mut cancellation: watch::Receiver<bool>,
+    mut publish: F,
+    mode: Option<String>,
+) -> RunOutput
+where
+    F: FnMut(RunEvent),
+{
+    publish(event(RunEventDetail::Started));
+    let mut diagnostics = Vec::new();
+    let work = async {
+        let key = if mode.is_some() {
+            String::new()
+        } else {
+            std::env::var("JEV_API")
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or("missing_key")?
+        };
+        let client = client()?;
+        let requirements = evaluation::requirements(posting);
+        let (chunks, unsupported) = evaluation::chunks(snapshots);
+        let mut classes = BTreeMap::new();
+        let mut matches = BTreeMap::new();
+        let mut model = "not_called".to_string();
+        if !requirements.is_empty() {
+            let response = decide(
+                &client,
+                &key,
+                &evaluation::classification(&requirements),
+                mode.as_deref(),
+            )
+            .await?;
+            diagnostics.push(RunDiagnostic {
+                stream: "jev",
+                content: serde_json::to_vec(&response).unwrap(),
+            });
+            model = response.model;
+            classes = response.answers;
+            publish(event(RunEventDetail::Activity {
+                timestamp: 0,
+                activity: "classified",
+            }));
+            let batch = evaluation::matching(&requirements, &classes, &chunks);
+            if !batch.questions.is_empty() {
+                let response = decide(&client, &key, &batch, mode.as_deref()).await?;
+                diagnostics.push(RunDiagnostic {
+                    stream: "jev",
+                    content: serde_json::to_vec(&response).unwrap(),
+                });
+                model = response.model;
+                matches = response.answers;
+                publish(event(RunEventDetail::Activity {
+                    timestamp: 0,
+                    activity: "matched",
+                }));
+            }
+        }
+        let report =
+            evaluation::build_report(&requirements, &chunks, &classes, &matches, unsupported)
+                .ok_or("rejected_output")?;
+        let mut result = output("completed");
+        result.resolved_model = Some(model);
+        result.report = Some(report);
+        Ok::<_, &'static str>(result)
+    };
+    let mut result = tokio::select! {
+        biased;
+        _ = cancelled(&mut cancellation) => output("cancelled"),
+        result = tokio::time::timeout(Duration::from_millis(timeout_ms.unwrap_or(240_000)), work) => match result {
+            Ok(Ok(output)) => output,
+            Ok(Err(reason)) => output(reason),
+            Err(_) => output("timed_out"),
+        }
+    };
+    result.diagnostics = diagnostics;
+    result
+}
+
+pub async fn diagnostic() -> Diagnostic {
+    let Some(key) = std::env::var("JEV_API")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+    else {
+        return Diagnostic { id: "jev", status: "missing", message: "Set the secret JEV_API environment variable outside the repository and restart jobFinder. Jev evaluates; OpenCode is optional for documents." };
+    };
+    let batch = Batch {
+        state: json!("connection check"),
+        model: "jev-latest".into(),
+        questions: BTreeMap::from([(
+            "check".into(),
+            Question::new(json!("Choose ready."), &[("ready", "Connection check")]),
+        )]),
+    };
+    let result = match client() {
+        Ok(client) => request(&client, ENDPOINT, &key, &batch).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(_) => Diagnostic { id: "jev", status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
+        Err("invalid_key") => Diagnostic { id: "jev", status: "invalid", message: "Jev rejected JEV_API. Replace the external key and restart jobFinder; the key and server response are withheld." },
+        Err("invalid_request" | "malformed_output" | "incomplete_output") => Diagnostic { id: "jev", status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(_) => Diagnostic { id: "jev", status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn batch() -> Batch {
+        Batch {
+            state: json!("Rust"),
+            model: "jev-latest".into(),
+            questions: BTreeMap::from([(
+                "r0".into(),
+                Question::new(
+                    json!("Match?"),
+                    &[("meets", "Evidence"), ("unknown", "No evidence")],
+                ),
+            )]),
+        }
+    }
+
+    fn response() -> Value {
+        json!({"model": "jev-1.13.0", "answers": {"r0": {"type": "choice", "choice": "meets", "probabilities": {"meets": 0.9, "unknown": 0.1}, "confidence": 0.8}}, "usage": {"input_tokens": 12, "output_tokens": 4}})
+    }
+
+    #[test]
+    fn rejects_incompatible_incomplete_and_malformed_decisions() {
+        let valid = response();
+        assert!(validate(&serde_json::to_vec(&valid).unwrap(), &batch()).is_ok());
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("type", json!("noul")),
+            ("choice", json!("invented")),
+            ("confidence", json!(-0.1)),
+            ("confidence", json!(1.1)),
+            ("probabilities", json!({"meets": 0.2, "unknown": 0.1})),
+            ("probabilities", json!({"meets": 0.2, "unknown": 0.8})),
+            ("probabilities", json!({"meets": 1.2, "unknown": -0.2})),
+            ("probabilities", json!({"meets": 1.0, "invented": 0.0})),
+        ] {
+            let mut value_copy = valid.clone();
+            value_copy["answers"]["r0"][field] = value;
+            invalid.push(value_copy);
+        }
+        let mut missing = valid.clone();
+        missing["answers"] = json!({});
+        invalid.push(missing);
+        let mut unknown = valid.clone();
+        unknown["answers"]["other"] = unknown["answers"]["r0"].clone();
+        invalid.push(unknown);
+        for key in ["model", "usage", "answers"] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            invalid.push(missing);
+        }
+        for value in invalid {
+            assert!(
+                validate(&serde_json::to_vec(&value).unwrap(), &batch()).is_err(),
+                "accepted {value}"
+            );
+        }
+        assert!(validate(b"{bad", &batch()).is_err());
+    }
+
+    async fn server(
+        statuses: Vec<u16>,
+        body: String,
+        declared_length: Option<usize>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    let mut buffer = [0; 8192];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if bytes.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                let header = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    declared_length.unwrap_or(body.len())
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+            requests
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn transport_bounds_retries_status_errors_and_response_bytes() {
+        let client = client().unwrap();
+        for (statuses, expected) in [
+            (vec![429, 529, 200], None),
+            (vec![429; 4], Some("unavailable")),
+            (vec![401], Some("invalid_key")),
+            (vec![422], Some("invalid_request")),
+            (vec![500], Some("unavailable")),
+        ] {
+            let (url, server) = server(statuses.clone(), response().to_string(), None).await;
+            let result = request(&client, &url, "test-key", &batch()).await;
+            if let Some(expected) = expected {
+                assert_eq!(result.unwrap_err(), expected);
+            } else {
+                assert!(result.is_ok());
+            }
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), statuses.len());
+            for request in requests {
+                assert!(request
+                    .to_lowercase()
+                    .contains("authorization: bearer test-key"));
+                assert!(!request
+                    .split("\r\n\r\n")
+                    .nth(1)
+                    .unwrap()
+                    .contains("test-key"));
+            }
+        }
+        let (url, task) = server(vec![200], "x".into(), Some(MAX_RESPONSE + 1)).await;
+        assert_eq!(
+            request(&client, &url, "key", &batch()).await.unwrap_err(),
+            "response_overflow"
+        );
+        task.await.unwrap();
+        let (url, task) = server(vec![200], "{bad".into(), None).await;
+        assert_eq!(
+            request(&client, &url, "key", &batch()).await.unwrap_err(),
+            "malformed_output"
+        );
+        task.await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let short_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(20))
+            .build()
+            .unwrap();
+        assert_eq!(
+            request(&short_client, &format!("http://{address}"), "key", &batch())
+                .await
+                .unwrap_err(),
+            "unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_pipeline_is_independent_of_opencode_and_cancellation_wins() {
+        let snapshots = [Snapshot {
+            position: 0,
+            source_path: "frozen.md".into(),
+            content: b"Built Rust systems".to_vec(),
+            byte_length: 18,
+            modified_unix_ms: None,
+        }];
+        for (mode, lifecycle) in [
+            ("success", "completed"),
+            ("low_confidence", "completed"),
+            ("failure", "failed"),
+            ("rate_limit", "failed"),
+            ("malformed", "failed"),
+            ("incomplete", "incomplete"),
+        ] {
+            let (_sender, receiver) = watch::channel(false);
+            let result = evaluate_with_mode(
+                "Rust systems",
+                &snapshots,
+                None,
+                receiver,
+                |_| {},
+                Some(mode.into()),
+            )
+            .await;
+            assert_eq!(result.lifecycle, lifecycle);
+            assert_eq!(result.contract_version, "jobfinder.jev.v1");
+            assert_eq!(result.effort.as_deref(), Some("structured-decision"));
+            if lifecycle == "completed" {
+                assert_eq!(
+                    result.report.unwrap()["score"],
+                    if mode == "success" { 100 } else { 0 }
+                );
+                assert_eq!(result.resolved_model.as_deref(), Some("fake-jev"));
+                assert_eq!(result.diagnostics.len(), 2);
+                assert!(result
+                    .diagnostics
+                    .iter()
+                    .all(|d| !String::from_utf8_lossy(&d.content).contains("frozen.md")));
+            }
+        }
+        let (_sender, receiver) = watch::channel(true);
+        let result = evaluate_with_mode(
+            "Rust systems",
+            &snapshots,
+            None,
+            receiver,
+            |_| {},
+            Some("success".into()),
+        )
+        .await;
+        assert_eq!(result.lifecycle, "cancelled");
+        assert!(result.report.is_none());
+        let (sender, mut receiver) = watch::channel(false);
+        let waiter = tokio::spawn(async move { cancelled(&mut receiver).await });
+        sender.send_replace(false);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(!waiter.is_finished());
+        sender.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

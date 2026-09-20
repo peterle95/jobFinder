@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod evaluation;
+mod jev;
 mod opencode;
 mod setup;
 mod sources;
@@ -26,7 +28,9 @@ fn finalize_output(
     if completed_without_cancellation {
         output
     } else {
-        opencode::cancelled_output(output.diagnostics)
+        let mut cancelled = jev::output("cancelled");
+        cancelled.diagnostics = output.diagnostics;
+        cancelled
     }
 }
 
@@ -91,12 +95,13 @@ fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
 #[tauri::command]
 async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    let (opencode, postgres, migrations) = tokio::join!(
+    let (opencode, postgres, migrations, jev) = tokio::join!(
         opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
-        setup::migrations(loaded.config.as_ref())
+        setup::migrations(loaded.config.as_ref()),
+        jev::diagnostic()
     );
-    Ok(vec![loaded.diagnostic, opencode, postgres, migrations])
+    Ok(vec![loaded.diagnostic, opencode, postgres, migrations, jev])
 }
 
 #[tauri::command]
@@ -187,10 +192,6 @@ async fn persist_run(
     result
 }
 
-fn frozen_dir(working: &str, evaluation_tag: &str) -> std::path::PathBuf {
-    std::path::Path::new(working).join(format!("jobfinder-frozen-{evaluation_tag}"))
-}
-
 fn frozen_snapshot_mapping(
     frozen: &std::path::Path,
     snapshots: &[storage::Snapshot],
@@ -221,7 +222,7 @@ fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError
 
 async fn execute_evaluation(
     pool: &sqlx::PgPool,
-    config: &Config,
+    _config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
     timeout_ms: Option<u64>,
@@ -229,36 +230,18 @@ async fn execute_evaluation(
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    // The model reads a temporary copy of persisted snapshots, never live paths.
-    let frozen = frozen_dir(&config.working_directory, &evaluation.id);
-    if std::fs::create_dir_all(&frozen).is_err() {
-        active_runs.finish();
-        return Err(storage::StorageError {
-            code: "unavailable",
-            message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-        });
-    }
-    let mapping = match frozen_snapshot_mapping(&frozen, &evaluation.snapshots) {
-        Ok(mapping) => mapping,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&frozen);
-            active_runs.finish();
-            return Err(error);
-        }
-    };
-    let prompt =
-        opencode::evaluation_prompt(&evaluation.posting, &frozen.to_string_lossy(), &mapping);
-    let identities = mapping
+    let prompt = format!("evaluation.jev.v1: classify up to 64 posting segments; match top-6 of up to 100 frozen text chunks; host evidence, confidence >= 0.70, weights 3/1/1. Selected snapshots: {}.", evaluation.snapshots.len());
+    let identities = evaluation
+        .snapshots
         .iter()
-        .map(|(original, _)| original.clone())
+        .map(|snapshot| snapshot.source_path.clone())
         .collect::<Vec<_>>();
     let result = async {
-        let run_result = opencode::run_trusted(
-            config,
-            &prompt,
+        let output = jev::evaluate(
+            &evaluation.posting,
+            &evaluation.snapshots,
             timeout_ms,
-            identities.clone(),
-            Some(cancellation),
+            cancellation,
             |event| {
                 if !matches!(&event.detail, opencode::RunEventDetail::Finished { .. }) {
                     let _ = on_event.send(event);
@@ -269,10 +252,6 @@ async fn execute_evaluation(
         // This atomic handoff makes cancellation and acceptance mutually
         // exclusive: once acceptance begins, the Run is no longer cancellable.
         let completed_without_cancellation = active_runs.complete();
-        let output = run_result.map_err(|_| storage::StorageError {
-            code: "invalid",
-            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
-        })?;
         let mut output = finalize_output(output, completed_without_cancellation);
         let mut run_lifecycle = output.lifecycle.to_string();
         let mut evaluation_lifecycle = match run_lifecycle.as_str() {
@@ -285,7 +264,7 @@ async fn execute_evaluation(
             output
                 .report
                 .as_ref()
-                .and_then(|value| opencode::normalize_accepted_report(value, &identities))
+                .and_then(|value| evaluation::normalize_accepted_report(value, &identities))
         } else {
             None
         };
@@ -305,8 +284,8 @@ async fn execute_evaluation(
                 evaluation_id: evaluation.id.clone(),
                 prior_run_id,
                 prompt,
-                prompt_version: opencode::EVALUATION_PROMPT_VERSION.into(),
-                contract_version: opencode::CONTRACT_VERSION.into(),
+                prompt_version: evaluation::PROMPT_VERSION.into(),
+                contract_version: evaluation::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
                 effort: output.effort.unwrap_or("unresolved".into()),
                 lifecycle: run_lifecycle,
@@ -326,11 +305,11 @@ async fn execute_evaluation(
         storage::load_evaluation(pool, &evaluation.id).await
     }
     .await;
-    let _ = std::fs::remove_dir_all(&frozen);
     result
 }
 
-#[tauri::command]
+// Preserve the Evaluation desk's snake_case IPC arguments explicitly.
+#[tauri::command(rename_all = "snake_case")]
 async fn start_evaluation(
     posting: String,
     paths: Vec<String>,
@@ -414,7 +393,7 @@ fn cancel_active_evaluation(
     }
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn retry_evaluation(
     evaluation_id: String,
     prior_run_id: String,
@@ -526,6 +505,12 @@ async fn generate_documents(
             code: "invalid",
             message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
         })?;
+        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
+            return Err(storage::StorageError {
+                code: "opencode_unavailable",
+                message: "Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.",
+            });
+        }
         let documents = output.documents.ok_or(storage::StorageError {
             code: "invalid",
             message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
@@ -572,7 +557,7 @@ async fn save_generated_document(
     result
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn load_evaluation(
     evaluation_id: String,
     store: tauri::State<'_, Store>,
@@ -862,7 +847,7 @@ mod tests {
         let working = temp.path().join("working");
         std::fs::create_dir(&sources).unwrap();
         std::fs::create_dir(&working).unwrap();
-        let source_bytes: &[u8] = b"frozen evidence";
+        let source_bytes: &[u8] = b"Senior engineer posting frozen evidence";
         std::fs::write(sources.join("cv.md"), source_bytes).unwrap();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let captured = events.clone();
@@ -917,6 +902,7 @@ mod tests {
             )
             .map(|response| response.deserialize().unwrap())
         };
+        let opencode_missing = opencode::diagnostic().await.status == "missing";
         let outcome = (|| -> Result<(), String> {
             let config = json!({
                 "repository": sources, "workingDirectory": working,
@@ -930,7 +916,7 @@ mod tests {
             {
                 return Err("save_config was not ready".into());
             }
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             let evaluation = call(
                 "start_evaluation",
                 json!({
@@ -941,7 +927,7 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if evaluation["lifecycle"] != "accepted" {
                 return Err(format!(
                     "expected accepted, got {}",
@@ -951,7 +937,10 @@ mod tests {
             if evaluation["acceptedReport"]["score"] != 100 {
                 return Err("expected aggregated score 100".into());
             }
-            if evaluation["runs"][0]["promptVersion"] != "evaluation.v1" {
+            if evaluation["runs"][0]["promptVersion"] != "evaluation.jev.v1"
+                || evaluation["runs"][0]["contractVersion"] != "jobfinder.jev.v1"
+                || evaluation["runs"][0]["effort"] != "structured-decision"
+            {
                 return Err("expected versioned prompt".into());
             }
             if evaluation["runs"][0]["lifecycle"] != "completed" {
@@ -991,6 +980,14 @@ mod tests {
                 != source_bytes
             {
                 return Err("generation setup changed the source file".into());
+            }
+            if opencode_missing {
+                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": ["cv"], "replaceExisting": false}})).unwrap_err();
+                if unavailable["code"] != "opencode_unavailable" {
+                    return Err(
+                        "missing OpenCode did not return clean document-only guidance".into(),
+                    );
+                }
             }
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let documents = call(
@@ -1064,7 +1061,7 @@ mod tests {
             }) {
                 return Err("generated document save did not persist".into());
             }
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             let second_accepted = call(
                 "start_evaluation",
                 json!({
@@ -1075,7 +1072,7 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if second_accepted["lifecycle"] != "accepted" {
                 return Err("second Evaluation was not accepted".into());
             }
@@ -1094,7 +1091,9 @@ mod tests {
             }
             // Retry uses the persisted Evaluation, including the posting and
             // frozen snapshots, rather than the live source file.
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            std::fs::write(sources.join("cv.md"), b"live content changed")
+                .map_err(|error| error.to_string())?;
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             let retried = call(
                 "retry_evaluation",
                 json!({
@@ -1105,17 +1104,16 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if retried["runs"].as_array().map_or(0, Vec::len) != 2
                 || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
-                || retried["snapshots"][0]["content"]
-                    != json!([
-                        102, 114, 111, 122, 101, 110, 32, 101, 118, 105, 100, 101, 110, 99, 101
-                    ])
+                || retried["snapshots"][0]["content"] != json!(source_bytes)
+                || retried["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"]
+                    != std::str::from_utf8(source_bytes).unwrap()
             {
                 return Err("retry did not preserve the prior frozen inputs and link".into());
             }
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "failure");
+            std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
             let failed_retry = call(
                 "retry_evaluation",
                 json!({
@@ -1126,14 +1124,14 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed_retry["lifecycle"] != "accepted"
                 || failed_retry["runs"][2]["lifecycle"] != "failed"
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());
             }
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "failure");
+            std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
             let failed = call(
                 "start_evaluation",
                 json!({
@@ -1144,11 +1142,11 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed["lifecycle"] != "failed" || !failed["acceptedReport"].is_null() {
                 return Err(format!("failure must persist without a report: {failed}"));
             }
-            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "incomplete");
+            std::env::set_var("JOBFINDER_FAKE_JEV", "incomplete");
             let incomplete = call(
                 "start_evaluation",
                 json!({
@@ -1159,7 +1157,7 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
             if incomplete["lifecycle"] != "incomplete" || !incomplete["acceptedReport"].is_null() {
                 return Err(format!(
                     "incomplete output must persist without a report: {incomplete}"
@@ -1175,6 +1173,7 @@ mod tests {
         .expect("drop only the generated disposable database");
         admin.close().await;
         std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+        std::env::remove_var("JOBFINDER_FAKE_JEV");
         if !password_env.is_empty() {
             std::env::remove_var("JOBFINDER_TEST_DB_PASSWORD");
         }

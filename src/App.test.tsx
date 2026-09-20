@@ -7,7 +7,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Chan
 const config: Config = { repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', passwordEnv: '' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
-  { id: 'opencode', status: 'missing', message: 'Install OpenCode. Adapter compatibility is deferred to #11.' },
+  { id: 'opencode', status: 'missing', message: 'Install OpenCode 1.18.30 for documents only.' },
+  { id: 'jev', status: 'ready', message: 'Jev authenticated successfully.' },
   { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
   { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
 ];
@@ -30,7 +31,8 @@ test('launches the production setup shell and shows actionable first-run diagnos
   render(<App />);
   expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
   expect(await screen.findByText(/migrations apply automatically/)).toBeTruthy();
-  expect(screen.getByText('Install OpenCode. Adapter compatibility is deferred to #11.')).toBeTruthy();
+  expect(screen.getByText('Install OpenCode 1.18.30 for documents only.')).toBeTruthy();
+  expect(screen.getByText('Jev authenticated successfully.')).toBeTruthy();
   expect(screen.getByText('Start the local PostgreSQL service.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
 });
@@ -98,7 +100,7 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(invoke).not.toHaveBeenCalled();
 });
 
-test('starts an Evaluation from the posting and renders the accepted report with provenance', async () => {
+test('starts a Jev Evaluation with OpenCode missing and renders the accepted report with provenance', async () => {
   const report = {
     score: 100, recommendation: 'Strong match',
     criteria: [{ title: 'Relevant experience', weight: 100, status: 'meets', rationale: 'The frozen source supports the requirement.',
@@ -107,12 +109,13 @@ test('starts an Evaluation from the posting and renders the accepted report with
   };
   const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
-    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }], documents: [] };
+    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v1', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
-    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low', diagnostics: [] }] };
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v1', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'generate_documents') throw { code: 'opencode_unavailable', message: 'SECRET must not render' };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -134,6 +137,10 @@ test('starts an Evaluation from the posting and renders the accepted report with
       evaluation_id: '1', prior_run_id: '1', timeout_ms: null, on_event: {},
     }));
     expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+    expect(await screen.findByText('Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
+    expect(document.body.textContent).not.toContain('SECRET');
   });
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {

@@ -9,7 +9,7 @@ The immutable record of one submitted job posting, its selected input-file snaps
 _Avoid_: Job, request, session
 
 **Run**:
-One attempt to process an Evaluation through OpenCode, retaining its specific prompt, model, effort, lifecycle, and diagnostics. A retry is a new Run linked to the prior Run.
+One attempt to process an Evaluation, retaining its request description, decision-engine identity, lifecycle, and diagnostics. A retry is a new Run linked to the prior Run.
 _Avoid_: Evaluation attempt, execution
 
 **Generated Document**:

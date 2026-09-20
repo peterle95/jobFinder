@@ -1,0 +1,3 @@
+# Jev decides fit; OpenCode generates documents
+
+Evaluation uses two bounded TypeSafe/Jev decision batches instead of an OpenCode generative workflow to reduce orchestration overhead and keep report construction, evidence excerpts, weights, and scores under Rust control (#23). OpenCode remains optional for CVs and cover letters; the immutable Evaluation, snapshot, Run, and PostgreSQL persistence boundaries remain the same. This trades generative flexibility and binary-document reading for text-only extraction and lexical retrieval, and sends selected career text to TypeSafe rather than relying on the user's OpenCode provider configuration.

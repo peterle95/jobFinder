@@ -14,31 +14,8 @@ use tokio::{
 };
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
-pub const EVALUATION_PROMPT_VERSION: &str = "evaluation.v1";
 pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
 pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
-// ponytail: fixed status coefficients; per-criterion model only if thresholds matter.
-const SCORE_MEETS: f64 = 1.0;
-const SCORE_PARTIALLY: f64 = 0.5;
-const PROTECTED_TERMS: &[&str] = &[
-    "age",
-    "gender",
-    "sex",
-    "race",
-    "ethnicity",
-    "ethnic",
-    "religion",
-    "religious",
-    "disability",
-    "disabled",
-    "sexual orientation",
-    "marital",
-    "pregnancy",
-    "pregnant",
-    "national origin",
-    "citizenship",
-    "genetic",
-];
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -151,7 +128,6 @@ struct FinalPayload {
     contract_version: String,
     resolved_model: String,
     effort: String,
-    report: Option<Report>,
     documents: Option<Vec<GeneratedDocumentOutput>>,
 }
 
@@ -160,63 +136,6 @@ struct FinalPayload {
 pub struct GeneratedDocumentOutput {
     pub kind: String,
     pub content: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Report {
-    score: u8,
-    recommendation: String,
-    criteria: Vec<Criterion>,
-    strengths: Vec<String>,
-    gaps: Vec<String>,
-    uncertainty: Vec<String>,
-    conflicts: Vec<String>,
-    actions: Vec<String>,
-    sources: Vec<ReportSource>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Criterion {
-    title: String,
-    weight: u8,
-    status: CriterionStatus,
-    rationale: String,
-    evidence: Vec<Evidence>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CriterionStatus {
-    Meets,
-    PartiallyMeets,
-    Misses,
-    Unknown,
-    Conflicts,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Evidence {
-    kind: EvidenceKind,
-    source: String,
-    excerpt: Option<String>,
-    url: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EvidenceKind {
-    Local,
-    External,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReportSource {
-    title: String,
-    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,7 +154,6 @@ struct RawEvent {
 
 #[derive(Default)]
 struct ContractState {
-    source_paths: Vec<String>,
     session_id: Option<String>,
     stdout_buffer: Vec<u8>,
     final_payload: Option<FinalPayload>,
@@ -359,11 +277,7 @@ impl ContractState {
             self.failure.get_or_insert("malformed_output");
             return;
         };
-        let valid_result = match (&payload.report, &payload.documents) {
-            (Some(report), None) => valid_report(report, &self.source_paths),
-            (None, Some(documents)) => valid_documents(documents),
-            _ => false,
-        };
+        let valid_result = payload.documents.as_deref().is_some_and(valid_documents);
         if payload.contract_version != CONTRACT_VERSION {
             self.failure.get_or_insert("incompatible_output");
         } else if payload.resolved_model.trim().is_empty()
@@ -393,63 +307,6 @@ fn valid_documents(documents: &[GeneratedDocumentOutput]) -> bool {
                 .iter()
                 .all(|prior| prior.kind != document.kind)
         })
-}
-
-fn valid_report(report: &Report, source_paths: &[String]) -> bool {
-    let valid_text = |text: &str, limit: usize| !text.trim().is_empty() && text.len() <= limit;
-    let valid_list =
-        |items: &[String]| items.len() <= 64 && items.iter().all(|item| valid_text(item, 4096));
-    report.score <= 100
-        && valid_text(&report.recommendation, 256)
-        && !report.criteria.is_empty()
-        && report.criteria.len() <= 64
-        && report
-            .criteria
-            .iter()
-            .map(|criterion| usize::from(criterion.weight))
-            .sum::<usize>()
-            == 100
-        && report.criteria.iter().all(|criterion| {
-            valid_text(&criterion.title, 256)
-                && criterion.weight > 0
-                && valid_text(&criterion.rationale, 4096)
-                && criterion.evidence.len() <= 64
-                && (matches!(&criterion.status, CriterionStatus::Unknown)
-                    || !criterion.evidence.is_empty())
-                && criterion.evidence.iter().all(|evidence| {
-                    valid_text(&evidence.source, 32_768)
-                        && evidence
-                            .excerpt
-                            .as_deref()
-                            .is_none_or(|excerpt| valid_text(excerpt, 16_384))
-                        && evidence
-                            .url
-                            .as_deref()
-                            .is_none_or(|url| valid_url(url) && url.len() <= 4096)
-                        && match evidence.kind {
-                            EvidenceKind::Local => {
-                                evidence.excerpt.is_some()
-                                    && evidence.url.is_none()
-                                    && source_paths.contains(&evidence.source)
-                            }
-                            EvidenceKind::External => evidence.url.is_some(),
-                        }
-                })
-        })
-        && valid_list(&report.strengths)
-        && valid_list(&report.gaps)
-        && valid_list(&report.uncertainty)
-        && valid_list(&report.conflicts)
-        && valid_list(&report.actions)
-        && report.sources.len() <= 64
-        && report.sources.iter().all(|source| {
-            valid_text(&source.title, 512) && valid_url(&source.url) && source.url.len() <= 4096
-        })
-}
-
-fn valid_url(url: &str) -> bool {
-    url::Url::parse(url)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
 fn valid_part(event: &RawEvent, expected: &str) -> bool {
@@ -743,28 +600,6 @@ pub async fn diagnostic() -> Diagnostic {
     }
 }
 
-/// Fixed versioned prompt for the first Evaluation path. The model must read
-/// only the frozen copies under `frozen_dir`, cite the original `sources`
-/// identities in Evidence, mark missing Evidence as unknown, sum Criterion
-/// weights to 100, and never score protected characteristics.
-pub fn evaluation_prompt(posting: &str, frozen_dir: &str, sources: &[(String, String)]) -> String {
-    let mut prompt = String::from(
-        "Evaluate the job posting against the frozen career-material copies. Read only the frozen files; do not read live source paths. Cite original source identities in local Evidence. Mark missing Evidence as unknown, never as negative. Use weighted Criteria totaling 100. Do not consider age, gender, sex, race, ethnicity, religion, disability, sexual orientation, marital status, pregnancy, national origin, citizenship, or genetic information in any Criterion, weight, score, or recommendation. Emit exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and report { score, recommendation, criteria [{ title, weight, status (meets|partially_meets|misses|unknown|conflicts), rationale, evidence [{ kind (local|external), source, excerpt?, url? }] }], strengths, gaps, uncertainty, conflicts, actions, sources [{ title, url }] }.\n",
-    );
-    prompt.push_str("Posting:\n");
-    prompt.push_str(posting);
-    prompt.push_str("\nFrozen directory:\n");
-    prompt.push_str(frozen_dir);
-    prompt.push_str("\nSources (original identity -> frozen relative path):\n");
-    for (original, frozen) in sources {
-        prompt.push_str(original);
-        prompt.push_str(" -> ");
-        prompt.push_str(frozen);
-        prompt.push('\n');
-    }
-    prompt
-}
-
 /// Fixed prompt for Generated Documents. It passes a compact accepted-report
 /// summary and frozen relative filenames; OpenCode must read only the
 /// temporary frozen files and return Markdown in the document envelope.
@@ -809,108 +644,7 @@ pub fn documents_prompt(
     prompt
 }
 
-/// Deterministic host-side aggregation: meets=1, partially_meets=0.5, all
-/// other statuses contribute 0. Score is round(sum(weight * coefficient)).
-pub fn aggregated_score(report: &Value) -> Option<u8> {
-    let criteria = report.get("criteria")?.as_array()?;
-    let mut total = 0.0;
-    for criterion in criteria {
-        let weight = criterion.get("weight")?.as_u64()? as f64;
-        let coefficient = match criterion.get("status")?.as_str()? {
-            "meets" => SCORE_MEETS,
-            "partially_meets" => SCORE_PARTIALLY,
-            _ => 0.0,
-        };
-        total += weight * coefficient;
-    }
-    let rounded = total.round();
-    if !(0.0..=100.0).contains(&rounded) {
-        return None;
-    }
-    Some(rounded as u8)
-}
-
-fn has_protected_characteristic(report: &Report) -> bool {
-    report.criteria.iter().any(|criterion| {
-        let title = criterion.title.to_lowercase();
-        PROTECTED_TERMS.iter().any(|term| title.contains(term))
-    })
-}
-
-/// Product-owned recommendation thresholds. The host derives the persisted
-/// recommendation from the aggregated score; the adapter's wording is kept
-/// only for schema compatibility.
-pub fn recommendation_for(score: u8) -> &'static str {
-    match score {
-        80..=100 => "Strong match",
-        60..=79 => "Good match",
-        40..=59 => "Partial match",
-        20..=39 => "Weak match",
-        _ => "Insufficient evidence",
-    }
-}
-
-/// Host-side acceptance: schema-valid, provenance-bound, and free of
-/// protected-characteristic Criteria. The persisted score and recommendation
-/// are recomputed here, never trusted from the adapter. Fail closed.
-pub fn normalize_accepted_report(report: &Value, source_paths: &[String]) -> Option<Value> {
-    let parsed = serde_json::from_value::<Report>(report.clone()).ok()?;
-    if !valid_report(&parsed, source_paths) || has_protected_characteristic(&parsed) {
-        return None;
-    }
-    let score = aggregated_score(report)?;
-    let mut normalized = report.clone();
-    normalized["score"] = score.into();
-    normalized["recommendation"] = recommendation_for(score).into();
-    Some(normalized)
-}
-
-fn fake_report(source_paths: &[String]) -> Value {
-    if source_paths.is_empty() {
-        serde_json::json!({
-            "score": 0,
-            "recommendation": "Insufficient evidence",
-            "criteria": [{
-                "title": "Available evidence",
-                "weight": 100,
-                "status": "unknown",
-                "rationale": "No sources were selected, so fit is unknown rather than negative.",
-                "evidence": []
-            }],
-            "strengths": [],
-            "gaps": [],
-            "uncertainty": ["No career materials were provided."],
-            "conflicts": [],
-            "actions": ["Select career materials and retry."],
-            "sources": []
-        })
-    } else {
-        serde_json::json!({
-            "score": 100,
-            "recommendation": "Strong match",
-            "criteria": [{
-                "title": "Relevant experience",
-                "weight": 100,
-                "status": "meets",
-                "rationale": "The frozen source supports the requirement.",
-                "evidence": [{
-                    "kind": "local",
-                    "source": source_paths[0],
-                    "excerpt": "Frozen excerpt.",
-                    "url": null
-                }]
-            }],
-            "strengths": ["Relevant experience"],
-            "gaps": [],
-            "uncertainty": [],
-            "conflicts": [],
-            "actions": ["Confirm scope in interview"],
-            "sources": []
-        })
-    }
-}
-
-fn fake_output(source_paths: &[String], mode: &str, prompt: &str) -> RunOutput {
+fn fake_output(mode: &str, prompt: &str) -> RunOutput {
     if mode == "failure" {
         return failed_output("process_failed", Some(1), Vec::new());
     }
@@ -929,7 +663,7 @@ fn fake_output(source_paths: &[String], mode: &str, prompt: &str) -> RunOutput {
                 .collect(),
         )
     } else {
-        None
+        return failed_output("malformed_output", None, Vec::new());
     };
     RunOutput {
         contract_version: CONTRACT_VERSION,
@@ -938,7 +672,7 @@ fn fake_output(source_paths: &[String], mode: &str, prompt: &str) -> RunOutput {
         exit_code: Some(0),
         resolved_model: Some("fake-model".into()),
         effort: Some("low".into()),
-        report: documents.is_none().then(|| fake_report(source_paths)),
+        report: None,
         documents,
         diagnostics: vec![RunDiagnostic {
             stream: "stdout",
@@ -997,7 +731,7 @@ where
     .await
 }
 
-/// Orchestrated Evaluation path: sources are already frozen snapshots, so
+/// Orchestrated document path: sources are already frozen snapshots, so
 /// filesystem re-authorization is skipped. Identities are used only for
 /// Evidence provenance validation. Prompt/timeout validation is shared.
 pub async fn run_trusted<F>(
@@ -1039,7 +773,7 @@ async fn run_inner<F>(
     config: &Config,
     prompt: &str,
     timeout: Option<Duration>,
-    source_paths: Vec<String>,
+    _source_paths: Vec<String>,
     mut cancellation: Option<watch::Receiver<bool>>,
     mut publish: F,
 ) -> Result<RunOutput, AdapterError>
@@ -1051,7 +785,7 @@ where
     // sets JOBFINDER_FAKE_OPENCODE; E2E tests set success/failure.
     if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
         if mode == "success" || mode == "failure" {
-            let output = fake_output(&source_paths, &mode, prompt);
+            let output = fake_output(&mode, prompt);
             publish(event(RunEventDetail::Activity {
                 timestamp: 0,
                 activity: "text",
@@ -1083,7 +817,7 @@ where
             tokio::time::sleep(Duration::from_millis(25)).await;
             // Test seam: emulate a non-cooperative process that reports a
             // valid result after cancellation was requested.
-            let output = fake_output(&source_paths, "success", prompt);
+            let output = fake_output("success", prompt);
             publish(finished_event(&output));
             return Ok(output);
         }
@@ -1103,10 +837,7 @@ where
         publish(finished_event(&output));
         return Ok(output);
     }
-    let mut state = ContractState {
-        source_paths,
-        ..Default::default()
-    };
+    let mut state = ContractState::default();
     let process = execute(
         run_invocation(&executable, Path::new(&config.working_directory)),
         Some(prompt.as_bytes()),
@@ -1148,14 +879,17 @@ where
 }
 
 pub fn finished_event(output: &RunOutput) -> RunEvent {
-    event(RunEventDetail::Finished {
-        lifecycle: output.lifecycle,
-        outcome: output.outcome,
-        exit_code: output.exit_code,
-        resolved_model: output.resolved_model.clone(),
-        effort: output.effort.clone(),
-        report: output.report.clone(),
-    })
+    RunEvent {
+        contract_version: output.contract_version,
+        detail: RunEventDetail::Finished {
+            lifecycle: output.lifecycle,
+            outcome: output.outcome,
+            exit_code: output.exit_code,
+            resolved_model: output.resolved_model.clone(),
+            effort: output.effort.clone(),
+            report: output.report.clone(),
+        },
+    }
 }
 
 fn finish(
@@ -1193,16 +927,13 @@ fn finish(
     } else {
         None
     };
-    let (resolved_model, effort, report, documents) = match payload {
+    let (resolved_model, effort, documents) = match payload {
         Some(payload) => (
             Some(payload.resolved_model),
             Some(payload.effort),
-            payload
-                .report
-                .map(|report| serde_json::to_value(report).unwrap()),
             payload.documents,
         ),
-        None => (None, None, None, None),
+        None => (None, None, None),
     };
     RunOutput {
         contract_version: CONTRACT_VERSION,
@@ -1211,7 +942,7 @@ fn finish(
         exit_code,
         resolved_model,
         effort,
-        report,
+        report: None,
         documents,
         diagnostics,
     }
@@ -1252,6 +983,7 @@ fn failed_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evaluation::{aggregated_score, normalize_accepted_report};
     use serde_json::json;
 
     fn text_event(text: String) -> Vec<u8> {
@@ -1305,10 +1037,7 @@ mod tests {
         exit_code: Option<i32>,
         timed_out: bool,
     ) -> RunOutput {
-        let mut state = ContractState {
-            source_paths: vec!["career/profile.md".into()],
-            ..Default::default()
-        };
+        let mut state = ContractState::default();
         for chunk in stdout {
             state.push_stdout(chunk, &mut |_| {});
         }
@@ -1377,6 +1106,12 @@ mod tests {
         })
     }
 
+    fn transport_payload(version: &str) -> Value {
+        let mut value = documents_payload();
+        value["contractVersion"] = json!(version);
+        value
+    }
+
     #[test]
     fn invocation_is_pinned_uses_the_saved_directory_and_keeps_prompt_off_arguments() {
         let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"));
@@ -1396,7 +1131,7 @@ mod tests {
     fn supported_fixture_produces_only_a_validated_completed_contract() {
         let stream = run_events(&[
             "I will prepare the report without exposing raw transport.".into(),
-            payload(CONTRACT_VERSION).to_string(),
+            transport_payload(CONTRACT_VERSION).to_string(),
         ]);
         let split = vec![stream[..17].to_vec(), stream[17..].to_vec()];
         let output = fixture_output(&split, &[vec![0, 255]], Some(0), false);
@@ -1405,7 +1140,8 @@ mod tests {
         assert_eq!(output.outcome, "completed");
         assert_eq!(output.resolved_model.as_deref(), Some("provider/model"));
         assert_eq!(output.effort.as_deref(), Some("high"));
-        assert_eq!(output.report.as_ref().unwrap()["score"], 82);
+        assert_eq!(output.documents.as_ref().unwrap()[0].content, "# CV");
+        assert!(output.report.is_none());
         assert_eq!(output.diagnostics.len(), 3);
         assert_eq!(output.diagnostics[2].content, vec![0, 255]);
     }
@@ -1419,7 +1155,9 @@ mod tests {
         );
 
         let unsupported = fixture_output(
-            &[run_events(&[payload("jobfinder.run.v2").to_string()])],
+            &[run_events(&[
+                transport_payload("jobfinder.run.v2").to_string()
+            ])],
             &[],
             Some(0),
             false,
@@ -1442,7 +1180,7 @@ mod tests {
             ("incomplete", "incomplete_output")
         );
 
-        let valid = run_events(&[payload(CONTRACT_VERSION).to_string()]);
+        let valid = run_events(&[transport_payload(CONTRACT_VERSION).to_string()]);
         let failed = fixture_output(&[valid.clone()], &[], Some(9), false);
         assert_eq!(
             (failed.outcome, failed.exit_code),
@@ -1457,14 +1195,14 @@ mod tests {
 
     #[test]
     fn duplicate_or_incomplete_final_payload_is_rejected() {
-        let valid = payload(CONTRACT_VERSION).to_string();
+        let valid = transport_payload(CONTRACT_VERSION).to_string();
         let duplicate = fixture_output(&[run_events(&[valid.clone(), valid])], &[], Some(0), false);
         assert_eq!(duplicate.outcome, "malformed_output");
 
         let missing_model = run_events(&[json!({
             "contractVersion": CONTRACT_VERSION,
             "effort": "high",
-            "report": payload(CONTRACT_VERSION)["report"]
+            "documents": documents_payload()["documents"]
         })
         .to_string()]);
         let incomplete = fixture_output(&[missing_model], &[], Some(0), false);
@@ -1680,32 +1418,14 @@ mod tests {
     async fn late_fixture_can_complete_after_a_cancellation_signal() {
         let (sender, receiver) = watch::channel(false);
         sender.send_replace(true);
-        std::env::set_var("JOBFINDER_FAKE_OPENCODE", "late");
-        let output = run_trusted(
-            &Config {
-                repository: "C:\\sources".into(),
-                working_directory: "C:\\working".into(),
-                career_material_paths: Vec::new(),
-                db_host: "127.0.0.1".into(),
-                db_port: 5432,
-                db_name: "test".into(),
-                db_user: "test".into(),
-                password_env: String::new(),
-            },
-            "prompt",
-            None,
-            vec!["career/profile.md".into()],
-            Some(receiver),
-            |_| {},
-        )
-        .await
-        .unwrap();
-        std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+        wait_for_cancellation(&mut Some(receiver)).await;
+        let output = fake_output("success", "Requested document kinds:\n- cv\n");
         assert_eq!(
             (output.lifecycle, output.outcome),
             ("completed", "completed")
         );
-        assert!(output.report.is_some());
+        assert!(output.documents.is_some());
+        assert!(output.report.is_none());
     }
 
     #[test]
@@ -1773,17 +1493,13 @@ mod tests {
     }
 
     #[test]
-    fn evaluation_prompt_freezes_sources_and_bans_protected_scoring() {
-        let prompt = evaluation_prompt(
-            "posting",
-            "C:\\work\\jobfinder-frozen-1",
-            &[("career/profile.md".into(), "snapshot-0.bin".into())],
-        );
-        assert!(prompt.contains("posting"));
-        assert!(prompt.contains("career/profile.md"));
-        assert!(prompt.contains("snapshot-0.bin"));
-        assert!(prompt.contains("unknown"));
-        assert!(prompt.contains("protected") || prompt.contains("Do not consider"));
+    fn jev_questions_use_frozen_text_and_ban_protected_inference() {
+        let requirements = crate::evaluation::requirements("Rust delivery");
+        let batch = crate::evaluation::classification(&requirements);
+        let serialized = serde_json::to_string(&batch).unwrap();
+        assert!(serialized.contains("Rust delivery"));
+        assert!(serialized.contains("protected"));
+        assert!(!serialized.contains("snapshot-0.bin"));
     }
 
     #[test]
