@@ -1,6 +1,6 @@
 use crate::{
     jev::{Answer, Batch, Question},
-    storage::Snapshot,
+    storage::{normalize_qualification, QualificationVerdict, Snapshot},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +48,22 @@ struct Criterion {
     status: CriterionStatus,
     rationale: String,
     evidence: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qualification: Option<QualificationResolution>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationResolution {
+    verdict: QualificationVerdict,
+    source: QualificationSource,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum QualificationSource {
+    Remembered,
+    ConfirmedByYou,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -105,7 +121,12 @@ pub(crate) fn valid_report(report: &Report, source_paths: &[String]) -> bool {
             text(&c.title, 8000)
                 && text(&c.rationale, 4096)
                 && c.evidence.len() <= 64
-                && (matches!(c.status, CriterionStatus::Unknown) || !c.evidence.is_empty())
+                && match &c.qualification {
+                    Some(qualification) => matches!((qualification.verdict, &c.status),
+                        (QualificationVerdict::Have, CriterionStatus::Meets)
+                        | (QualificationVerdict::HaveNot, CriterionStatus::Misses)),
+                    None => matches!(c.status, CriterionStatus::Unknown) || !c.evidence.is_empty(),
+                }
                 && c.evidence.iter().all(|e| {
                     text(&e.source, 32_768)
                         && e.excerpt.as_deref().is_none_or(|s| text(s, 16_384))
@@ -451,12 +472,27 @@ pub fn weights(raw: &[u32]) -> Vec<u8> {
     result
 }
 
+#[cfg(test)]
 pub fn build_report(
     requirements: &[CandidateRequirement],
     chunks: &[CareerChunk],
     classes: &BTreeMap<String, Answer>,
     matches: &BTreeMap<String, Answer>,
     unsupported: bool,
+) -> Option<Value> {
+    build_report_with_qualifications(requirements, chunks, classes, matches, unsupported, &BTreeMap::new(), &BTreeMap::new())
+}
+
+/// Qualification maps use normalize_qualification keys. Evaluation-local choices
+/// win over remembered verdicts; neither input is mutated or written to storage.
+pub fn build_report_with_qualifications(
+    requirements: &[CandidateRequirement],
+    chunks: &[CareerChunk],
+    classes: &BTreeMap<String, Answer>,
+    matches: &BTreeMap<String, Answer>,
+    unsupported: bool,
+    remembered: &BTreeMap<String, QualificationVerdict>,
+    confirmations: &BTreeMap<String, QualificationVerdict>,
 ) -> Option<Value> {
     let selected = requirements
         .iter()
@@ -527,6 +563,17 @@ pub fn build_report(
             .filter(|(s, _)| status == "conflicts" || *s == status)
             .take(if status == "conflicts" { 6 } else { 1 })
             .map(|(_, chunk)| *chunk);
+        let key = normalize_qualification(&r.text);
+        let qualification = confirmations.get(&key).map(|&verdict| QualificationResolution {
+            verdict, source: QualificationSource::ConfirmedByYou,
+        }).or_else(|| remembered.get(&key).map(|&verdict| QualificationResolution {
+            verdict, source: QualificationSource::Remembered,
+        }));
+        let status = match qualification.as_ref().map(|q| q.verdict) {
+            Some(QualificationVerdict::Have) => "meets",
+            Some(QualificationVerdict::HaveNot) => "misses",
+            None => status,
+        };
         let (rationale, list) = match status {
             "meets" => ("Selected career material contains direct evidence relevant to this requirement.", "strengths"),
             "partially_meets" => ("Selected career material contains related evidence, but it does not fully demonstrate this requirement.", "uncertainty"),
@@ -534,12 +581,21 @@ pub fn build_report(
             "conflicts" => ("Selected career materials contain conflicting evidence for this requirement.", "conflicts"),
             _ => ("Selected career materials do not provide enough evidence for this requirement.", "uncertainty"),
         };
-        let evidence = if status == "unknown" {
+        let rationale = match qualification.as_ref().map(|q| &q.source) {
+            Some(QualificationSource::Remembered) => "Remembered qualification: your saved verdict resolves this exact requirement.",
+            Some(QualificationSource::ConfirmedByYou) => "Confirmed by you for this Evaluation.",
+            None => rationale,
+        };
+        let evidence = if status == "unknown" || qualification.is_some() {
             vec![]
         } else {
             evidence.map(|c| json!({"kind": "local", "source": c.source_path, "excerpt": c.text, "url": null})).collect()
         };
-        report["criteria"].as_array_mut()?.push(json!({"title": r.text, "weight": weight, "status": status, "rationale": rationale, "evidence": evidence}));
+        let mut criterion = json!({"title": r.text, "weight": weight, "status": status, "rationale": rationale, "evidence": evidence});
+        if let Some(qualification) = qualification {
+            criterion["qualification"] = serde_json::to_value(qualification).ok()?;
+        }
+        report["criteria"].as_array_mut()?.push(criterion);
         report[list].as_array_mut()?.push(json!(r.text));
         if matches!(status, "unknown" | "partially_meets") {
             report["actions"]
@@ -659,6 +715,44 @@ mod tests {
             choice: choice.into(),
             confidence,
             probabilities: BTreeMap::from([(choice.into(), 1.0)]),
+        }
+    }
+
+    #[test]
+    fn exact_qualifications_resolve_both_versions_and_evaluation_choices_win() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        let remembered = BTreeMap::from([("german b2".into(), Have), ("rust systems".into(), HaveNot)]);
+        for version in [Version::V1, Version::V2] {
+            let posting = "Requirements:\nGERMAN, B2!\nRust systems\nGerman B2 certification";
+            let requirements = if version == Version::V2 { filter::prepare(posting).0 } else { requirements(posting) };
+            let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
+            let report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
+            assert_eq!(report["criteria"][0]["status"], "meets");
+            assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
+            assert_eq!(report["criteria"][1]["status"], "misses");
+            assert_eq!(report["criteria"][2]["status"], "unknown");
+            assert_eq!(report["score"], 34);
+            assert_eq!(report["recommendation"], "Weak match");
+            assert_eq!(report["strengths"], json!(["GERMAN, B2!"]));
+            assert_eq!(report["gaps"], json!(["Rust systems"]));
+            assert_eq!(report["actions"], json!(["Verify evidence for: German B2 certification"]));
+            assert!(normalize_accepted_report(&report, &[]).is_some());
+
+            let choices = BTreeMap::from([("german b2".into(), HaveNot), ("rust systems".into(), Have)]);
+            let overridden = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &choices).unwrap();
+            assert_eq!(overridden["criteria"][0]["status"], "misses");
+            assert_eq!(overridden["criteria"][1]["status"], "meets");
+            assert_eq!(overridden["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+            assert_eq!(overridden["criteria"][0]["weight"], 34);
+            assert_eq!(remembered["german b2"], Have);
+            assert_eq!(remembered["rust systems"], HaveNot);
+
+            let mut invalid = report;
+            invalid["criteria"][0]["status"] = json!("unknown");
+            assert!(normalize_accepted_report(&invalid, &[]).is_none());
+            invalid["criteria"][0]["status"] = json!("meets");
+            invalid["criteria"][0]["title"] = json!("Citizenship");
+            assert!(normalize_accepted_report(&invalid, &[]).is_none());
         }
     }
 

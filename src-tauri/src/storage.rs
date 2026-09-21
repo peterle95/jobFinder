@@ -158,6 +158,70 @@ pub struct GeneratedDocument {
     pub updated_at: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub enum QualificationVerdict {
+    Have,
+    HaveNot,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberedQualification {
+    pub normalized_statement: String,
+    pub verdict: QualificationVerdict,
+    pub updated_at: String,
+}
+
+pub fn normalize_qualification(statement: &str) -> String {
+    statement.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn qualification_key(statement: &str) -> Result<String, StorageError> {
+    let invalid = || error("invalid", "Enter a qualification containing letters or numbers, with at most 8000 input bytes and 2000 normalized bytes.");
+    if statement.len() > 8000 {
+        return Err(invalid());
+    }
+    let key = normalize_qualification(statement);
+    // ponytail: 2000-byte keys fit PostgreSQL's B-tree limit; hash-backed uniqueness if longer statements are needed.
+    if key.is_empty() || key.len() > 2000 {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
+pub async fn remember_qualification(
+    pool: &PgPool,
+    statement: &str,
+    verdict: QualificationVerdict,
+) -> Result<RememberedQualification, StorageError> {
+    let key = qualification_key(statement)?;
+    let row = sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ($1, $2) ON CONFLICT (normalized_statement) DO UPDATE SET verdict = EXCLUDED.verdict, updated_at = clock_timestamp() RETURNING normalized_statement, verdict, updated_at::text")
+        .bind(key).bind(verdict).fetch_one(pool).await.map_err(operation_error)?;
+    Ok(RememberedQualification {
+        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
+    })
+}
+
+pub async fn list_remembered_qualifications(pool: &PgPool) -> Result<Vec<RememberedQualification>, StorageError> {
+    let rows = sqlx::query("SELECT normalized_statement, verdict, updated_at::text FROM remembered_qualifications ORDER BY normalized_statement")
+        .fetch_all(pool).await.map_err(operation_error)?;
+    Ok(rows.into_iter().map(|row| RememberedQualification {
+        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
+    }).collect())
+}
+
+pub async fn delete_remembered_qualification(pool: &PgPool, statement: &str) -> Result<(), StorageError> {
+    sqlx::query("DELETE FROM remembered_qualifications WHERE normalized_statement = $1")
+        .bind(qualification_key(statement)?).execute(pool).await.map_err(operation_error)?;
+    Ok(())
+}
+
 pub fn validate_submission(posting: &str, snapshot_count: usize) -> Result<(), StorageError> {
     if posting.trim().is_empty() || posting.len() > 1024 * 1024 || snapshot_count > 64 {
         return Err(error("invalid", INVALID_MESSAGE));
@@ -863,6 +927,46 @@ mod tests {
                 .code,
             "invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn postgres_remembered_qualifications_latest_wins_and_delete() {
+        let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
+            eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; remembered qualification integration coverage was not run.");
+            return;
+        };
+        let options: PgConnectOptions = url.parse().unwrap();
+        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
+        let database = format!("jobfinder_qualifications_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        admin.execute(format!("CREATE DATABASE \"{database}\"").as_str()).await.unwrap();
+        let pool = connect_with_options(options.database(&database)).await.unwrap();
+        let exercise_pool = pool.clone();
+        let outcome = tokio::spawn(async move {
+            assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
+            let remembered = remember_qualification(&exercise_pool, "  German—B2! ", QualificationVerdict::Have).await.unwrap();
+            assert_eq!(remembered.normalized_statement, "german b2");
+            assert_eq!(remembered.verdict, QualificationVerdict::Have);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let updated = remember_qualification(&exercise_pool, "GERMAN,  B2", QualificationVerdict::HaveNot).await.unwrap();
+            assert_ne!(updated.updated_at, remembered.updated_at);
+            assert_eq!(updated.verdict, QualificationVerdict::HaveNot);
+            assert_eq!(list_remembered_qualifications(&exercise_pool).await.unwrap(), vec![updated]);
+            assert!(sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ('german b2', 'have')")
+                .execute(&exercise_pool).await.is_err());
+            for invalid in ["...".to_string(), "x".repeat(2001), " ".repeat(8001)] {
+                assert_eq!(remember_qualification(&exercise_pool, &invalid, QualificationVerdict::Have).await.unwrap_err().code, "invalid");
+            }
+            let retained = remember_qualification(&exercise_pool, "SQL systems", QualificationVerdict::Have).await.unwrap();
+            delete_remembered_qualification(&exercise_pool, "German B2.").await.unwrap();
+            delete_remembered_qualification(&exercise_pool, "German B2").await.unwrap();
+            assert_eq!(list_remembered_qualifications(&exercise_pool).await.unwrap(), vec![retained]);
+            delete_remembered_qualification(&exercise_pool, "SQL systems").await.unwrap();
+            assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
+        }).await;
+        pool.close().await;
+        admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();
+        admin.close().await;
+        outcome.expect("Remembered qualification integration assertions failed");
     }
 
     #[tokio::test]

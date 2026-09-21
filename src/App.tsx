@@ -32,7 +32,8 @@ type RequirementFilter = {
 };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
-type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[] };
+type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
+  qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you' } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
@@ -634,12 +635,13 @@ function EvaluationApp() {
           <h3>Criteria & traceable evidence</h3>
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
             <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+            {criterion.qualification && <span className="badge">{criterion.qualification.source === 'remembered' ? 'remembered' : 'confirmed by you'}</span>}
             <p>{criterion.rationale}</p>
             {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
               <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
               {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
               {item.url && <a href={item.url}>{item.url}</a>}
-            </li>)}</ul> : <p className="helper">Unknown: no supporting excerpt available. This is not negative evidence.</p>}
+            </li>)}</ul> : <p className="helper">{criterion.qualification ? 'Resolved from your verdict; no source excerpt is claimed.' : 'Unknown: no supporting excerpt available. This is not negative evidence.'}</p>}
           </li>)}</ul>
           {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>

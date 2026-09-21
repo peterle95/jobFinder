@@ -192,6 +192,25 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
     expect(document.body.textContent).not.toContain('SECRET');
   });
 
+test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s report', async version => {
+  const criterion = { title: 'German B2', weight: 100, status: 'meets', rationale: 'Your saved verdict resolves this requirement.',
+    evidence: [], qualification: { source: 'remembered', verdict: 'have' } };
+  const evaluation = { id: '27', posting: 'German B2', lifecycle: 'accepted', createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '27', lifecycle: 'completed', promptVersion: `evaluation.jev.${version}`, model: 'fake-jev', effort: 'structured-decision' }],
+    acceptedReport: { score: 100, recommendation: 'Strong match', criteria: [criterion], strengths: ['German B2'], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] } };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await openEvaluationInMain('27');
+  expect(await screen.findByText('remembered')).toBeTruthy();
+  expect(screen.getByText('meets')).toBeTruthy();
+  expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
+});
+
 test('selects V2 and shows readable filter decisions while running and after history reload', async () => {
   const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
     { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },

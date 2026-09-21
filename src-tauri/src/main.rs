@@ -168,6 +168,34 @@ async fn configured_pool(store: &Store) -> Result<sqlx::PgPool, storage::Storage
 }
 
 #[tauri::command]
+async fn remember_qualification(
+    statement: String,
+    verdict: storage::QualificationVerdict,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::RememberedQualification, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::remember_qualification(&pool, &statement, verdict).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn list_remembered_qualifications(store: tauri::State<'_, Store>) -> Result<Vec<storage::RememberedQualification>, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::list_remembered_qualifications(&pool).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn delete_remembered_qualification(statement: String, store: tauri::State<'_, Store>) -> Result<(), storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::delete_remembered_qualification(&pool, &statement).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn create_evaluation(
     posting: String,
     paths: Vec<String>,
@@ -259,10 +287,18 @@ async fn execute_evaluation(
         .map(|snapshot| snapshot.source_path.clone())
         .collect::<Vec<_>>();
     let result = async {
+        let remembered = match storage::list_remembered_qualifications(pool).await {
+            Ok(qualifications) => qualifications.into_iter().map(|q| (q.normalized_statement, q.verdict)).collect(),
+            Err(error) => {
+                active_runs.finish();
+                return Err(error);
+            }
+        };
         let output = jev::evaluate(
             &evaluation.posting,
             &evaluation.snapshots,
             version,
+            &remembered,
             timeout_ms,
             cancellation,
             |event| {
@@ -729,6 +765,9 @@ fn main() {
             load_evaluation,
             list_evaluations,
             delete_evaluation,
+            remember_qualification,
+            list_remembered_qualifications,
+            delete_remembered_qualification,
             open_history_window,
             open_settings_window,
             open_filter_window

@@ -315,6 +315,7 @@ pub async fn evaluate<F>(
     posting: &str,
     snapshots: &[Snapshot],
     version: evaluation::Version,
+    remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
     timeout_ms: Option<u64>,
     cancellation: watch::Receiver<bool>,
     publish: F,
@@ -326,6 +327,7 @@ where
         posting,
         snapshots,
         version,
+        remembered,
         timeout_ms,
         cancellation,
         publish,
@@ -338,6 +340,7 @@ async fn evaluate_with_mode<F>(
     posting: &str,
     snapshots: &[Snapshot],
     version: evaluation::Version,
+    remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
     timeout_ms: Option<u64>,
     mut cancellation: watch::Receiver<bool>,
     mut publish: F,
@@ -430,7 +433,7 @@ where
             }
         }
         let report =
-            evaluation::build_report(&requirements, &chunks, &classes, &matches, unsupported)
+            evaluation::build_report_with_qualifications(&requirements, &chunks, &classes, &matches, unsupported, remembered, &BTreeMap::new())
                 .ok_or("rejected_output")?;
         let mut result = output("completed");
         result.resolved_model = Some(model);
@@ -691,7 +694,7 @@ mod tests {
         for (version, count, score) in [(evaluation::Version::V1, 3, 66), (evaluation::Version::V2, 1, 100)] {
             let (_sender, receiver) = watch::channel(false);
             let mut events = Vec::new();
-            let result = evaluate_with_mode(posting, &snapshots, version, None, receiver,
+            let result = evaluate_with_mode(posting, &snapshots, version, &BTreeMap::new(), None, receiver,
                 |event| events.push(event), Some("success".into())).await;
             assert_eq!(result.lifecycle, "completed");
             let report = result.report.unwrap();
@@ -709,14 +712,40 @@ mod tests {
         }
         let (_sender, receiver) = watch::channel(false);
         let failed = evaluate_with_mode(posting, &snapshots, evaluation::Version::V2,
-            None, receiver, |_| {}, Some("failure".into())).await;
+            &BTreeMap::new(), None, receiver, |_| {}, Some("failure".into())).await;
         assert_eq!(failed.lifecycle, "failed");
         assert_eq!(failed.diagnostics[0].stream, "requirement_filter");
         let (_sender, receiver) = watch::channel(false);
         let empty = evaluate_with_mode("Benefits:\nFree lunch", &snapshots, evaluation::Version::V2,
-            None, receiver, |_| {}, Some("failure".into())).await;
+            &BTreeMap::new(), None, receiver, |_| {}, Some("failure".into())).await;
         assert_eq!(empty.resolved_model.as_deref(), Some("not_called"));
         assert_eq!(empty.report.unwrap()["recommendation"], "Insufficient evidence");
+    }
+
+    #[tokio::test]
+    async fn remembered_qualifications_change_scoring_not_jev_inputs_or_v2_filter() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        let remembered = BTreeMap::from([("german b2".into(), Have), ("rust systems".into(), HaveNot)]);
+        let posting = "Requirements:\nGerman B2\nRust systems\nBenefits:\nFree lunch";
+        for version in [evaluation::Version::V1, evaluation::Version::V2] {
+            let (_sender, receiver) = watch::channel(false);
+            let original = evaluate_with_mode(posting, &[], version, &BTreeMap::new(), None, receiver,
+                |_| {}, Some("success".into())).await;
+            let (_sender, receiver) = watch::channel(false);
+            let resolved = evaluate_with_mode(posting, &[], version, &remembered, None, receiver,
+                |_| {}, Some("success".into())).await;
+            assert_eq!(resolved.lifecycle, "completed");
+            let report = resolved.report.unwrap();
+            assert_eq!(report["criteria"][0]["status"], "meets");
+            assert_eq!(report["criteria"][1]["status"], "misses");
+            assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
+            assert_eq!(report["score"], if version == evaluation::Version::V2 { 50 } else { 34 });
+            assert_eq!(original.diagnostics.len(), resolved.diagnostics.len());
+            for (before, after) in original.diagnostics.iter().zip(&resolved.diagnostics) {
+                assert_eq!(before.stream, after.stream);
+                assert_eq!(before.content, after.content);
+            }
+        }
     }
 
     #[tokio::test]
@@ -741,6 +770,7 @@ mod tests {
                 "Rust systems",
                 &snapshots,
                 evaluation::Version::V1,
+                &BTreeMap::new(),
                 None,
                 receiver,
                 |_| {},
@@ -768,6 +798,7 @@ mod tests {
             "Rust systems",
             &snapshots,
             evaluation::Version::V1,
+            &BTreeMap::new(),
             None,
             receiver,
             |_| {},
