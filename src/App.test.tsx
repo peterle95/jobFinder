@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
+import App, { FILTER_REQUEST_EVENT, FILTER_UPDATED_EVENT, OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -205,6 +205,7 @@ test('selects V2 and shows readable filter decisions while running and after his
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'start_evaluation') return new Promise<typeof evaluation>(resolve => { finish = resolve; });
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
+    if (command === 'open_filter_window') return undefined;
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
@@ -216,19 +217,86 @@ test('selects V2 and shows readable filter decisions while running and after his
   expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ evaluation_version: 'v2' }));
   act(() => { vi.mocked(Channel).mock.calls.at(-1)?.[0]?.({ type: 'requirementsFiltered', contractVersion: 'jobfinder.jev.v1', filter }); });
   expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
-  expect(screen.getByText('Retained for comparison.')).toBeTruthy();
-  fireEvent.click(screen.getByText('Excluded items and reasons (1)'));
-  expect(screen.getByText('Employer benefit, not a qualification.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'View filter details' })).toBeTruthy();
+  expect(screen.queryByText('Retained for comparison.')).toBeNull();
+  expect(screen.queryByText('Employer benefit, not a qualification.')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
+  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_UPDATED_EVENT, { filter }));
   await act(async () => { finish(evaluation); });
   expect(screen.getAllByRole('region', { name: 'V2 requirement filter' })).toHaveLength(1);
+  expect(screen.queryByText('Retained for comparison.')).toBeNull();
   view.unmount();
   vi.mocked(listen).mockClear();
+  vi.mocked(emit).mockClear();
+  vi.mocked(invoke).mockClear();
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
+    if (command === 'open_filter_window') return undefined;
+    throw new Error('Unexpected command');
+  });
   render(<App />);
   await openEvaluationInMain('2');
   expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'View filter details' })).toBeTruthy();
+  expect(screen.queryByText('Retained for comparison.')).toBeNull();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(evaluation.posting);
+  fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
   fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', expect.objectContaining({ evaluation_id: '2', prior_run_id: '2' })));
+});
+
+test('filter detail window requests the live filter and renders retained and excluded reasons', async () => {
+  const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
+    { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
+    { requirement: { id: 'r1', text: 'Free lunch', heading: 'Benefits' }, included: false, reason: 'Employer benefit, not a qualification.' },
+  ] };
+  window.location.hash = '#/filter';
+  render(<App />);
+  expect(await screen.findByText('Waiting for filter details...')).toBeTruthy();
+  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_REQUEST_EVENT));
+  const call = await waitFor(() => {
+    const found = vi.mocked(listen).mock.calls.find(([event]) => event === FILTER_UPDATED_EVENT);
+    expect(found).toBeTruthy();
+    return found as unknown as [string, (event: { payload: { filter: typeof filter } }) => void];
+  });
+  act(() => { call[1]({ payload: { filter } }); });
+  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect(screen.getByText('Rust experience')).toBeTruthy();
+  expect(screen.getByText('Retained for comparison.')).toBeTruthy();
+  fireEvent.click(screen.getByText('Excluded items and reasons (1)'));
+  expect(screen.getByText('Employer benefit, not a qualification.')).toBeTruthy();
+});
+
+test('main window answers a filter request with the pending filter', async () => {
+  const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
+    { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
+  ] };
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision',
+      diagnostics: [{ position: 0, kind: 'requirement_filter', content: Array.from(new TextEncoder().encode(JSON.stringify(filter))), recordedAt: 'now' }] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'open_filter_window') return undefined;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await openEvaluationInMain('2');
+  await screen.findByText('1 retained for Jev · 0 excluded');
+  fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
+  const requestCall = await waitFor(() => {
+    const found = vi.mocked(listen).mock.calls.find(([event]) => event === FILTER_REQUEST_EVENT);
+    expect(found).toBeTruthy();
+    return found as unknown as [string, () => void];
+  });
+  vi.mocked(emit).mockClear();
+  requestCall[1]();
+  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_UPDATED_EVENT, { filter }));
 });
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {

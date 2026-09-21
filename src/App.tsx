@@ -1,10 +1,12 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
 export const SETTINGS_CHANGED_EVENT = 'jobfinder:settings-changed';
+export const FILTER_REQUEST_EVENT = 'jobfinder:filter-request';
+export const FILTER_UPDATED_EVENT = 'jobfinder:filter-updated';
 
 export type Config = {
   schemaVersion?: number;
@@ -322,7 +324,17 @@ function RequirementFilterPanel({ filter }: { filter: RequirementFilter }) {
   </section>;
 }
 
-function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
+function RequirementFilterSummary({ filter, onDetails }: { filter: RequirementFilter; onDetails: () => void }) {
+  const included = filter.items.filter(item => item.included).length;
+  const excluded = filter.items.filter(item => !item.included).length;
+  return <section aria-label="V2 requirement filter">
+    <h3>V2: CV-relevant requirements</h3>
+    <p>{included} retained for Jev · {excluded} excluded</p>
+    <button type="button" onClick={onDetails}>View filter details</button>
+  </section>;
+}
+
+function parseRequirementFilter(diagnostic: RunDiagnostic): RequirementFilter | null {
   try {
     const filter: RequirementFilter = JSON.parse(new TextDecoder().decode(new Uint8Array(diagnostic.content)));
     if (typeof filter.algorithm !== 'string' || typeof filter.truncated !== 'boolean' || !Array.isArray(filter.items)
@@ -330,10 +342,51 @@ function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
         && typeof item.requirement?.id === 'string' && typeof item.requirement.text === 'string' && typeof item.requirement.heading === 'string')) {
       throw new Error('Invalid filter');
     }
-    return <RequirementFilterPanel filter={filter} />;
+    return filter;
   } catch {
-    return <p className="helper">The saved requirement filter could not be displayed.</p>;
+    return null;
   }
+}
+
+function SavedRequirementFilter({ diagnostic, onDetails }: { diagnostic: RunDiagnostic; onDetails: (filter: RequirementFilter) => void }) {
+  const filter = parseRequirementFilter(diagnostic);
+  if (!filter) return <p className="helper">The saved requirement filter could not be displayed.</p>;
+  return <RequirementFilterSummary filter={filter} onDetails={() => onDetails(filter)} />;
+}
+
+function FilterApp() {
+  const [filter, setFilter] = useState<RequirementFilter | null>(null);
+  const [notice, setNotice] = useState('Waiting for filter details...');
+  const desktop = isTauri();
+
+  useEffect(() => {
+    if (!desktop) {
+      setNotice('Browser preview only. Open the desktop app to inspect filter details.');
+      return;
+    }
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      try {
+        unlisten = await listen<{ filter: RequirementFilter }>(FILTER_UPDATED_EVENT, event => {
+          setFilter(event.payload.filter);
+          setNotice('');
+        });
+      } catch { /* event bridge unavailable outside the desktop runtime */
+      }
+      try {
+        await emit(FILTER_REQUEST_EVENT);
+      } catch {
+        setNotice('Filter details could not be loaded. Keep the main window open and retry.');
+      }
+    })();
+    return () => unlisten?.();
+  }, [desktop]);
+
+  if (!desktop) return <div className="shell"><main id="main"><p className="notice" role="status">Browser preview only. Open the desktop app to inspect filter details.</p></main></div>;
+  return <div className="shell"><main id="main">
+    <p className="eyebrow">V2 filter details</p><h1>CV-relevant requirements</h1>
+    {filter ? <RequirementFilterPanel filter={filter} /> : <p className="notice" role="status">{notice}</p>}
+  </main></div>;
 }
 
 function EvaluationApp() {
@@ -349,6 +402,7 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const pendingFilter = useRef<RequirementFilter | null>(null);
   const desktop = isTauri();
 
   async function notifyHistoryChanged() {
@@ -385,6 +439,7 @@ function EvaluationApp() {
     if (!desktop) return;
     let unlistenOpen: (() => void) | undefined;
     let unlistenSettings: (() => void) | undefined;
+    let unlistenFilterRequest: (() => void) | undefined;
     (async () => {
       try {
         unlistenOpen = await listen<{ evaluation_id: string }>(OPEN_EVALUATION_EVENT, event => {
@@ -396,18 +451,26 @@ function EvaluationApp() {
         unlistenSettings = await listen(SETTINGS_CHANGED_EVENT, () => {
           setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
           setRunEvents([]);
+          pendingFilter.current = null;
           setEvalNotice('Settings updated. Enter a job posting, then start the Evaluation against the saved sources.');
           void loadSavedConfig();
         });
       } catch { /* event bridge unavailable outside the desktop runtime */
       }
+      try {
+        unlistenFilterRequest = await listen(FILTER_REQUEST_EVENT, () => {
+          if (pendingFilter.current) void emit(FILTER_UPDATED_EVENT, { filter: pendingFilter.current });
+        });
+      } catch { /* detail window refreshes manually when the event bridge is unavailable */
+      }
     })();
-    return () => { unlistenOpen?.(); unlistenSettings?.(); };
+    return () => { unlistenOpen?.(); unlistenSettings?.(); unlistenFilterRequest?.(); };
   }, [desktop]);
 
   async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
     setEvalBusy(true);
     setRunEvents([]);
+    pendingFilter.current = null;
     setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
@@ -447,6 +510,7 @@ function EvaluationApp() {
     setDocumentDrafts({});
     setDocumentNotice('');
     setReplaceKinds([]);
+    pendingFilter.current = null;
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
@@ -456,6 +520,20 @@ function EvaluationApp() {
     } catch {
       setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
     } finally { setEvalBusy(false); }
+  }
+
+  async function openFilterDetails(filter: RequirementFilter) {
+    pendingFilter.current = filter;
+    try {
+      await invoke('open_filter_window');
+    } catch {
+      setEvalNotice('Filter details could not be opened. Restart jobFinder and try again.');
+      return;
+    }
+    try {
+      await emit(FILTER_UPDATED_EVENT, { filter });
+    } catch { /* the detail window requests the filter when its event bridge is unavailable at open time */
+    }
   }
 
   const documentName = (kind: GeneratedDocument['kind']) => kind === 'cv' ? 'CV' : 'cover letter';
@@ -538,7 +616,7 @@ function EvaluationApp() {
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
            <p className="notice" role="status">{evalNotice}</p>
-           {evalBusy && runEvents.filter(event => event.filter).map((event, index) => <RequirementFilterPanel key={index} filter={event.filter!} />)}
+            {evalBusy && runEvents.filter(event => event.filter).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} onDetails={() => void openFilterDetails(event.filter!)} />)}
            {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
            </section>}
@@ -546,8 +624,8 @@ function EvaluationApp() {
           {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
              <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'} - {run.model} - {run.effort}
              {run.diagnostics?.map(diagnostic => diagnostic.kind === 'requirement_filter'
-               ? <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />
-               : <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
+                ? <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} onDetails={(filter) => void openFilterDetails(filter)} />
+                : <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
           </li>)}</ul></section> : null}
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
@@ -598,8 +676,10 @@ function EvaluationApp() {
 export default function App() {
   const [historyOnly] = useState(() => window.location.hash.startsWith('#/history'));
   const [settingsOnly] = useState(() => window.location.hash.startsWith('#/settings'));
+  const [filterOnly] = useState(() => window.location.hash.startsWith('#/filter'));
 
   if (historyOnly) return <HistoryApp />;
   if (settingsOnly) return <SettingsApp />;
+  if (filterOnly) return <FilterApp />;
   return <EvaluationApp />;
 }
