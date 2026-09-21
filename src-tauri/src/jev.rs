@@ -314,6 +314,7 @@ async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
 pub async fn evaluate<F>(
     posting: &str,
     snapshots: &[Snapshot],
+    version: evaluation::Version,
     timeout_ms: Option<u64>,
     cancellation: watch::Receiver<bool>,
     publish: F,
@@ -324,6 +325,7 @@ where
     evaluate_with_mode(
         posting,
         snapshots,
+        version,
         timeout_ms,
         cancellation,
         publish,
@@ -335,6 +337,7 @@ where
 async fn evaluate_with_mode<F>(
     posting: &str,
     snapshots: &[Snapshot],
+    version: evaluation::Version,
     timeout_ms: Option<u64>,
     mut cancellation: watch::Receiver<bool>,
     mut publish: F,
@@ -346,6 +349,17 @@ where
     publish(event(RunEventDetail::Started));
     let mut diagnostics = Vec::new();
     let work = async {
+        let requirements = if version == evaluation::Version::V2 {
+            let (requirements, filter) = evaluation::filter::prepare(posting);
+            diagnostics.push(RunDiagnostic {
+                stream: "requirement_filter",
+                content: serde_json::to_vec(&filter).unwrap(),
+            });
+            publish(event(RunEventDetail::RequirementsFiltered { filter }));
+            requirements
+        } else {
+            evaluation::requirements(posting)
+        };
         let key = if mode.is_some() {
             String::new()
         } else {
@@ -354,7 +368,6 @@ where
                 .ok_or("missing_key")?
         };
         let client = client()?;
-        let requirements = evaluation::requirements(posting);
         let (chunks, unsupported) = evaluation::chunks(snapshots);
         let mut classes = BTreeMap::new();
         let mut matches = BTreeMap::new();
@@ -671,6 +684,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_filters_before_jev_and_retains_readable_decisions_on_failure() {
+        let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(), byte_length: 18, modified_unix_ms: None }];
+        let posting = "Benefits:\nCompetitive salary\nRequirements:\nRust systems\nRust systems.";
+        for (version, count, score) in [(evaluation::Version::V1, 3, 66), (evaluation::Version::V2, 1, 100)] {
+            let (_sender, receiver) = watch::channel(false);
+            let mut events = Vec::new();
+            let result = evaluate_with_mode(posting, &snapshots, version, None, receiver,
+                |event| events.push(event), Some("success".into())).await;
+            assert_eq!(result.lifecycle, "completed");
+            let report = result.report.unwrap();
+            assert_eq!(report["criteria"].as_array().unwrap().len(), count);
+            assert_eq!(report["score"], score);
+            if version == evaluation::Version::V2 {
+                assert!(matches!(&events[1].detail, RunEventDetail::RequirementsFiltered { .. }));
+                let filter: Value = serde_json::from_slice(&result.diagnostics[0].content).unwrap();
+                assert_eq!(filter["items"].as_array().unwrap().iter().filter(|i| i["included"] == true).count(), 1);
+                // Classification request IDs in the saved provider response prove exclusions never reached Jev.
+                let classes: Value = serde_json::from_slice(&result.diagnostics[1].content).unwrap();
+                assert_eq!(classes["answers"].as_object().unwrap().len(), 1);
+                assert!(classes["answers"].get("r0").is_none());
+            }
+        }
+        let (_sender, receiver) = watch::channel(false);
+        let failed = evaluate_with_mode(posting, &snapshots, evaluation::Version::V2,
+            None, receiver, |_| {}, Some("failure".into())).await;
+        assert_eq!(failed.lifecycle, "failed");
+        assert_eq!(failed.diagnostics[0].stream, "requirement_filter");
+        let (_sender, receiver) = watch::channel(false);
+        let empty = evaluate_with_mode("Benefits:\nFree lunch", &snapshots, evaluation::Version::V2,
+            None, receiver, |_| {}, Some("failure".into())).await;
+        assert_eq!(empty.resolved_model.as_deref(), Some("not_called"));
+        assert_eq!(empty.report.unwrap()["recommendation"], "Insufficient evidence");
+    }
+
+    #[tokio::test]
     async fn fake_pipeline_is_independent_of_opencode_and_cancellation_wins() {
         let snapshots = [Snapshot {
             position: 0,
@@ -691,6 +740,7 @@ mod tests {
             let result = evaluate_with_mode(
                 "Rust systems",
                 &snapshots,
+                evaluation::Version::V1,
                 None,
                 receiver,
                 |_| {},
@@ -717,6 +767,7 @@ mod tests {
         let result = evaluate_with_mode(
             "Rust systems",
             &snapshots,
+            evaluation::Version::V1,
             None,
             receiver,
             |_| {},

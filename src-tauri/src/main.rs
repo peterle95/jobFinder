@@ -246,12 +246,13 @@ async fn execute_evaluation(
     _config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
+    version: evaluation::Version,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("evaluation.jev.v1: classify up to 64 posting segments; match top-6 of up to 100 frozen text chunks; host evidence, confidence >= 0.70, weights 3/1/1. Selected snapshots: {}.", evaluation.snapshots.len());
+    let prompt = format!("{}: {}classify up to 64 posting segments; match top-6 of up to 100 frozen text chunks; host evidence, confidence >= 0.70 (partial >= 0.50), weights 3/1/1. Selected snapshots: {}.", version.prompt_version(), if version == evaluation::Version::V2 { "cv-relevance.v2 local filter first (up to 2048 segments, exclude context and duplicates); " } else { "" }, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
@@ -261,6 +262,7 @@ async fn execute_evaluation(
         let output = jev::evaluate(
             &evaluation.posting,
             &evaluation.snapshots,
+            version,
             timeout_ms,
             cancellation,
             |event| {
@@ -305,7 +307,7 @@ async fn execute_evaluation(
                 evaluation_id: evaluation.id.clone(),
                 prior_run_id,
                 prompt,
-                prompt_version: evaluation::PROMPT_VERSION.into(),
+                prompt_version: version.prompt_version().into(),
                 contract_version: evaluation::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
                 effort: output.effort.unwrap_or("unresolved".into()),
@@ -334,6 +336,7 @@ async fn execute_evaluation(
 async fn start_evaluation(
     posting: String,
     paths: Vec<String>,
+    evaluation_version: Option<evaluation::Version>,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
@@ -390,6 +393,7 @@ async fn start_evaluation(
         &config,
         evaluation,
         None,
+        evaluation_version.unwrap_or_default(),
         timeout_ms,
         on_event,
         cancellation,
@@ -444,7 +448,8 @@ async fn retry_evaluation(
             return Err(error);
         }
     };
-    if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
+    let prior_run = evaluation.runs.iter().find(|run| run.id == prior_run_id);
+    if prior_run.is_none() {
         pool.close().await;
         active_runs.finish();
         return Err(storage::StorageError {
@@ -452,11 +457,17 @@ async fn retry_evaluation(
             message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
         });
     }
+    let version = if prior_run.unwrap().prompt_version == evaluation::Version::V2.prompt_version() {
+        evaluation::Version::V2
+    } else {
+        evaluation::Version::V1
+    };
     let result = execute_evaluation(
         &pool,
         &config,
         evaluation,
         Some(prior_run_id),
+        version,
         timeout_ms,
         on_event,
         cancellation,

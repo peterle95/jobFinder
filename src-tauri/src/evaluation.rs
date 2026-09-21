@@ -8,6 +8,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROMPT_VERSION: &str = "evaluation.jev.v1";
 pub const CONTRACT_VERSION: &str = "jobfinder.jev.v1";
+pub mod filter;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Version {
+    #[default]
+    V1,
+    V2,
+}
+
+impl Version {
+    pub fn prompt_version(self) -> &'static str {
+        match self {
+            Self::V1 => PROMPT_VERSION,
+            Self::V2 => "evaluation.jev.v2",
+        }
+    }
+}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Report {
@@ -124,7 +142,7 @@ pub const MIN_PARTIAL_CONFIDENCE: f64 = 0.50;
 const MAX_TEXT: usize = 2000;
 const MAX_STATE_BYTES: usize = 200_000;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct CandidateRequirement {
     pub id: String,
     pub text: String,
@@ -160,6 +178,10 @@ fn sentences(line: &str) -> Vec<&str> {
     if line.chars().count() <= 240 {
         return vec![line];
     }
+    split_sentences(line)
+}
+
+fn split_sentences(line: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
     for (i, c) in line.char_indices() {
@@ -173,6 +195,10 @@ fn sentences(line: &str) -> Vec<&str> {
 }
 
 pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
+    segments(posting, Version::V1)
+}
+
+fn segments(posting: &str, version: Version) -> Vec<CandidateRequirement> {
     let normalized = posting.replace("\r\n", "\n").replace('\r', "\n");
     let mut result = Vec::new();
     let mut heading = String::new();
@@ -181,7 +207,8 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        if line.len() <= 120 && (line.ends_with(':') || line.starts_with('#')) {
+        if line.len() <= 120 && (line.ends_with(':') || line.starts_with('#')
+            || (version == Version::V2 && filter::known_heading(line))) {
             heading = line.to_owned();
             continue;
         }
@@ -195,9 +222,11 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
         } else {
             line
         };
-        for sentence in sentences(line) {
+        let sentences = if version == Version::V2 { split_sentences(line) } else { sentences(line) };
+        for sentence in sentences {
             for text in pieces(sentence.trim(), MAX_TEXT) {
-                if text.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+                let minimum = if version == Version::V1 { 3 } else { 1 };
+                if text.chars().filter(|c| c.is_alphanumeric()).count() < minimum {
                     continue;
                 }
                 result.push(CandidateRequirement {
@@ -205,7 +234,7 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
                     text: text.to_owned(),
                     heading: heading.clone(),
                 });
-                if result.len() == 64 {
+                if result.len() == if version == Version::V1 { 64 } else { 2049 } {
                     return result;
                 }
             }

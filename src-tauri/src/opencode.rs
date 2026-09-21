@@ -78,6 +78,9 @@ pub struct RunEvent {
 )]
 pub enum RunEventDetail {
     Started,
+    RequirementsFiltered {
+        filter: crate::evaluation::filter::FilterReport,
+    },
     Activity {
         timestamp: u64,
         activity: &'static str,
@@ -448,7 +451,8 @@ where
     let owned_input = input.map(<[u8]>::to_vec);
     let input_task = tokio::spawn(async move {
         let Some(mut stdin) = stdin else {
-            return true;
+            // Version checks deliberately have no input pipe.
+            return false;
         };
         let result = if let Some(input) = owned_input {
             stdin.write_all(&input).await
@@ -1187,6 +1191,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "requires an installed OpenCode and authenticated provider"]
+    async fn installed_opencode_generates_documents_without_configuration() {
+        let working = tempfile::tempdir().unwrap();
+        std::fs::write(
+            working.path().join("profile.md"),
+            "Alex Example is a software developer with three years of Rust experience.",
+        ).unwrap();
+        let config = Config {
+            schema_version: 2,
+            repository: String::new(),
+            working_directory: working.path().to_string_lossy().into_owned(),
+            career_material_paths: Vec::new(),
+            db_host: String::new(),
+            db_port: 5432,
+            db_name: String::new(),
+            db_user: String::new(),
+            password_env: String::new(),
+        };
+        let prompt = documents_prompt(
+            "Seeking a Rust software developer. Keep both documents brief.",
+            &json!({"score": 100, "recommendation": "Strong match"}),
+            &config.working_directory,
+            &[("profile.md".into(), "profile.md".into())],
+            &["cv".into(), "cover_letter".into()],
+        );
+        let output = run_trusted(
+            &config, &prompt, Some(90_000), vec!["profile.md".into()], None, |_| {},
+        ).await.unwrap();
+        assert_eq!(output.outcome, "completed");
+        let documents = output.documents.unwrap();
+        assert_eq!(documents.len(), 2);
+        for kind in ["cv", "cover_letter"] {
+            assert!(documents.iter().any(|document| document.kind == kind && document.content.contains("Alex")));
+        }
+    }
+
     #[test]
     fn supported_fixture_produces_only_a_validated_completed_contract() {
         let stream = run_events(&[
@@ -1387,11 +1428,13 @@ mod tests {
         };
         let result = execute(fixture, None, Some(Duration::from_secs(3)), None, |_| {}).await;
         std::env::remove_var("JOBFINDER_ADAPTER_FIXTURE_DIRECTORY");
+        // Version checks and discovery use null stdin, which is not an I/O failure.
         assert!(matches!(
             result,
             ProcessResult::Finished {
                 exit_code: Some(0),
                 timed_out: false,
+                io_failed: false,
                 ..
             }
         ));

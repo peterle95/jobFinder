@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import App, { OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
 
@@ -177,7 +177,7 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, evaluation_version: 'v1', timeout_ms: null, on_event: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
@@ -189,6 +189,45 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
   });
+
+test('selects V2 and shows readable filter decisions while running and after history reload', async () => {
+  const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
+    { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
+    { requirement: { id: 'r1', text: 'Free lunch', heading: 'Benefits' }, included: false, reason: 'Employer benefit, not a qualification.' },
+  ] };
+  const evaluation = { id: '2', posting: 'Rust experience\nFree lunch', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision',
+      diagnostics: [{ position: 0, kind: 'requirement_filter', content: Array.from(new TextEncoder().encode(JSON.stringify(filter))), recordedAt: 'now' }] }] };
+  let finish!: (value: typeof evaluation) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'start_evaluation') return new Promise<typeof evaluation>(resolve => { finish = resolve; });
+    if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  fireEvent.click(screen.getByRole('button', { name: 'V2 — CV-relevant only' }));
+  expect(screen.getByRole('button', { name: 'V2 — CV-relevant only' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ evaluation_version: 'v2' }));
+  act(() => { vi.mocked(Channel).mock.calls.at(-1)?.[0]?.({ type: 'requirementsFiltered', contractVersion: 'jobfinder.jev.v1', filter }); });
+  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect(screen.getByText('Retained for comparison.')).toBeTruthy();
+  fireEvent.click(screen.getByText('Excluded items and reasons (1)'));
+  expect(screen.getByText('Employer benefit, not a qualification.')).toBeTruthy();
+  await act(async () => { finish(evaluation); });
+  expect(screen.getAllByRole('region', { name: 'V2 requirement filter' })).toHaveLength(1);
+  view.unmount();
+  vi.mocked(listen).mockClear();
+  render(<App />);
+  await openEvaluationInMain('2');
+  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(evaluation.posting);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', expect.objectContaining({ evaluation_id: '2', prior_run_id: '2' })));
+});
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {

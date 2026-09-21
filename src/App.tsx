@@ -24,7 +24,11 @@ export type Diagnostic = {
 };
 type Loaded = { config: Config | null; defaults?: Config; diagnostic: Diagnostic };
 type SourceSnapshot = { sourcePath: string; content: number[]; byteLength: number; modifiedUnixMs: number | null };
-type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string };
+type RequirementFilter = {
+  algorithm: string; truncated: boolean;
+  items: { requirement: { id: string; text: string; heading: string }; included: boolean; reason: string }[];
+};
+type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[] };
 type Report = {
@@ -301,10 +305,42 @@ function SettingsApp() {
   </div>;
 }
 
+function RequirementFilterPanel({ filter }: { filter: RequirementFilter }) {
+  const included = filter.items.filter(item => item.included);
+  const excluded = filter.items.filter(item => !item.included);
+  const list = (items: RequirementFilter['items']) => <ul className="criteria">{items.map(item => <li className="criterion" key={item.requirement.id}>
+    {item.requirement.heading && <small>{item.requirement.heading}</small>}
+    <p>{item.requirement.text}</p><p className="helper">{item.reason}</p>
+  </li>)}</ul>;
+  return <section aria-label="V2 requirement filter">
+    <h3>V2: CV-relevant requirements</h3>
+    <p>{included.length} retained for Jev · {excluded.length} excluded</p>
+    <p className="helper">Local filter: {filter.algorithm}. Jev classifies the retained items before comparing requirements with your frozen career materials. Missing CV keywords do not remove a requirement.</p>
+    {filter.truncated && <p role="alert">Only the first 2,048 posting segments were inspected. Shorten the posting to evaluate the remaining text.</p>}
+    {included.length ? list(included) : <p>No CV-relevant requirements retained. This cannot produce a meaningful match score.</p>}
+    {excluded.length > 0 && <details><summary>Excluded items and reasons ({excluded.length})</summary>{list(excluded)}</details>}
+  </section>;
+}
+
+function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
+  try {
+    const filter: RequirementFilter = JSON.parse(new TextDecoder().decode(new Uint8Array(diagnostic.content)));
+    if (typeof filter.algorithm !== 'string' || typeof filter.truncated !== 'boolean' || !Array.isArray(filter.items)
+      || !filter.items.every(item => typeof item?.included === 'boolean' && typeof item.reason === 'string'
+        && typeof item.requirement?.id === 'string' && typeof item.requirement.text === 'string' && typeof item.requirement.heading === 'string')) {
+      throw new Error('Invalid filter');
+    }
+    return <RequirementFilterPanel filter={filter} />;
+  } catch {
+    return <p className="helper">The saved requirement filter could not be displayed.</p>;
+  }
+}
+
 function EvaluationApp() {
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [busy, setBusy] = useState(true);
   const [posting, setPosting] = useState('');
+  const [evaluationVersion, setEvaluationVersion] = useState<'v1' | 'v2'>('v1');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [evalBusy, setEvalBusy] = useState(false);
@@ -383,14 +419,14 @@ function EvaluationApp() {
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
         : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; review the Run lifecycle.`);
     } catch {
-      setEvalNotice('The Evaluation could not complete. Verify PostgreSQL and OpenCode readiness, then retry.');
+      setEvalNotice('The Evaluation could not complete. Verify PostgreSQL and Jev readiness, then retry.');
     } finally { setEvalBusy(false); }
   }
 
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
+    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths, evaluation_version: evaluationVersion });
   }
 
   async function retryEvaluation() {
@@ -415,6 +451,7 @@ function EvaluationApp() {
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
       setEvaluation(selected);
+      setPosting(selected.posting);
       setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
     } catch {
       setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
@@ -489,18 +526,28 @@ function EvaluationApp() {
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
+          <div className="actions" role="group" aria-label="Evaluation version">
+            <button type="button" aria-pressed={evaluationVersion === 'v1'} className={evaluationVersion === 'v1' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v1')}>V1 — Original</button>
+            <button type="button" aria-pressed={evaluationVersion === 'v2'} className={evaluationVersion === 'v2' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v2')}>V2 — CV-relevant only</button>
+          </div>
+          <p className="helper">{evaluationVersion === 'v2'
+            ? 'V2 filters company background, benefits, application instructions, and duplicates before Jev. Retained and excluded items appear below when you start. Evidence thresholds and scoring stay the same.'
+            : 'V1 sends the original posting segments to Jev for classification.'} Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
            <p className="notice" role="status">{evalNotice}</p>
+           {evalBusy && runEvents.filter(event => event.filter).map((event, index) => <RequirementFilterPanel key={index} filter={event.filter!} />)}
            {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
            </section>}
           {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
           {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
-            <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.model} - {run.effort}
-            {run.diagnostics?.map(diagnostic => <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
+             <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'} - {run.model} - {run.effort}
+             {run.diagnostics?.map(diagnostic => diagnostic.kind === 'requirement_filter'
+               ? <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />
+               : <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
           </li>)}</ul></section> : null}
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
