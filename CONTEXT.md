@@ -31,3 +31,11 @@ _Avoid_: Vault, obsidian folder
 **Career Materials**:
 The read-only input files (for example the CV) selected from outside the writable working directory and snapshotted into an Evaluation.
 _Avoid_: CV, sources, attachments
+
+**Confirmation**:
+A per-item have / have-not verdict the user records on an Uncertainty or Actions item inside an Evaluation. Confirmations feed a recalculated Run; they never edit a sealed report.
+_Avoid_: Vote, acknowledgement
+
+**Remembered Qualification**:
+A persisted Confirmation (normalized statement, have / have-not, timestamp) that future Evaluations auto-match exactly or surface as a suggestion on keyword overlap. Latest verdict wins; no verdict history is kept.
+_Avoid_: Memory, profile, preference
