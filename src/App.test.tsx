@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import App, { FILTER_REQUEST_EVENT, FILTER_UPDATED_EVENT, OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
@@ -145,6 +145,115 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalled();
+});
+
+test('confirmations share pending choices, undo, survive save failure, and recalculate into a linked Run', async () => {
+  const report = {
+    score: 0, recommendation: 'Insufficient evidence',
+    criteria: ['German B2', 'Rust systems'].map(title => ({ title, weight: 50, status: 'unknown', rationale: 'No evidence.', evidence: [] })),
+    strengths: [], gaps: [], uncertainty: ['German B2', 'Rust systems'], conflicts: [],
+    actions: ['Verify evidence for: German B2', 'Verify evidence for: Rust systems', 'unsupported-binary: provide text'], sources: [],
+  };
+  const originalRun = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: '1', posting: 'Requirements', lifecycle: 'accepted', acceptedReport: report, reportRunId: '1',
+    createdAt: 'now', snapshots: [], runs: [originalRun], documents: [] };
+  let fail = true;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'recalculate_evaluation') {
+      if (fail) throw new Error('SECRET');
+      return { ...evaluation, reportRunId: '2', acceptedReport: { ...report, score: 50, recommendation: 'Partial match',
+        criteria: report.criteria.map((criterion, index) => ({ ...criterion, status: index === 0 ? 'meets' : 'misses',
+          rationale: 'Confirmed by you.', qualification: { verdict: index === 0 ? 'have' : 'have_not', source: 'confirmed_by_you' } })),
+        strengths: ['German B2'], gaps: ['Rust systems'], uncertainty: [], actions: ['unsupported-binary: provide text'] },
+        runs: [originalRun, { ...originalRun, id: '2', priorRunId: '1', diagnostics: [{ position: 0, kind: 'confirmations', content: [], recordedAt: 'now' }] }] };
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  const uncertainty = within(await screen.findByRole('group', { name: 'Uncertainty: German B2' }));
+  const action = within(screen.getByRole('group', { name: 'Actions: Verify evidence for: German B2' }));
+  const recalculate = screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement;
+  expect(recalculate.disabled).toBe(true);
+  fireEvent.click(uncertainty.getByRole('button', { name: 'I have this' }));
+  expect(action.getByRole('button', { name: 'I have this' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(action.getByRole('button', { name: "I don't have this" }));
+  expect(uncertainty.getByText("Pending: I don't have this")).toBeTruthy();
+  fireEvent.click(uncertainty.getByRole('button', { name: 'Undo' }));
+  expect(recalculate.disabled).toBe(true);
+  expect(action.queryByRole('button', { name: 'Undo' })).toBeNull();
+  fireEvent.click(action.getByRole('button', { name: 'I have this' }));
+  fireEvent.click(within(screen.getByRole('group', { name: 'Actions: Verify evidence for: Rust systems' })).getByRole('button', { name: "I don't have this" }));
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'remember_qualification' || command === 'recalculate_evaluation')).toBe(false);
+  fireEvent.click(recalculate);
+  await screen.findByText(/Recalculation could not be saved/);
+  expect(document.body.textContent).not.toContain('SECRET');
+  expect(uncertainty.getByText('Pending: I have this')).toBeTruthy();
+  fail = false;
+  fireEvent.click(recalculate);
+  await screen.findByText('Recalculated in Run 2. Your qualifications are remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: '1', prior_run_id: '1', confirmations: [
+    { criterionIndex: 0, verdict: 'have' }, { criterionIndex: 1, verdict: 'have_not' },
+  ] });
+  expect(screen.getByText('Partial match')).toBeTruthy();
+  expect(screen.getAllByText('confirmed by you')).toHaveLength(2);
+  expect(screen.getByText(/Run 2 recalculates Run 1/)).toBeTruthy();
+  expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(report.criteria[0].status).toBe('unknown');
+});
+
+test('pending confirmations reset when another Evaluation is selected', async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') return { id: (args as { evaluation_id: string }).evaluation_id, posting: 'Requirements', lifecycle: 'accepted', reportRunId: '1',
+      createdAt: 'now', snapshots: [], runs: [], documents: [], acceptedReport: {
+        score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'Unknown', evidence: [] }],
+        strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [],
+      } };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  fireEvent.click(await screen.findByRole('button', { name: 'I have this' }));
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  await openEvaluationInMain('2');
+  await screen.findByText(/Evaluation accepted. Its frozen inputs/);
+  expect(screen.queryByText('Pending: I have this')).toBeNull();
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test('a stale Evaluation load never overwrites a newer selection', async () => {
+  let resolveFirst!: (value: unknown) => void;
+  const first = new Promise(resolve => { resolveFirst = resolve; });
+  const makeEval = (id: string, score: number, recommendation: string) => ({ id, posting: 'Requirements', lifecycle: 'accepted', reportRunId: '1',
+    createdAt: 'now', snapshots: [], runs: [], documents: [], acceptedReport: {
+      score, recommendation, criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'Unknown', evidence: [] }],
+      strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [],
+    } });
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') {
+      const id = (args as { evaluation_id: string }).evaluation_id;
+      if (id === '1') return first;
+      return makeEval('2', 22, 'Second report');
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  const call = await waitFor(() => {
+    const found = vi.mocked(listen).mock.calls.find(([event]) => event === OPEN_EVALUATION_EVENT);
+    expect(found).toBeTruthy();
+    return found as unknown as [string, (event: { payload: { evaluation_id: string } }) => void];
+  });
+  call[1]({ payload: { evaluation_id: '1' } });
+  call[1]({ payload: { evaluation_id: '2' } });
+  await screen.findByText('Second report');
+  resolveFirst(makeEval('1', 11, 'First report'));
+  await act(async () => {});
+  expect(screen.getByText('Second report')).toBeTruthy();
+  expect(screen.queryByText('First report')).toBeNull();
 });
 
 test('starts a Jev Evaluation with OpenCode missing and renders the accepted report with provenance', async () => {

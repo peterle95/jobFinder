@@ -514,6 +514,19 @@ async fn retry_evaluation(
     result
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn recalculate_evaluation(
+    evaluation_id: String,
+    prior_run_id: String,
+    confirmations: Vec<evaluation::Confirmation>,
+    store: tauri::State<'_, Store>,
+) -> Result<storage::Evaluation, storage::StorageError> {
+    let pool = configured_pool(&store).await?;
+    let result = storage::recalculate_evaluation(&pool, &evaluation_id, &prior_run_id, &confirmations).await;
+    pool.close().await;
+    result
+}
+
 #[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
@@ -760,6 +773,7 @@ fn main() {
             start_evaluation,
             cancel_active_evaluation,
             retry_evaluation,
+            recalculate_evaluation,
             generate_documents,
             save_generated_document,
             load_evaluation,

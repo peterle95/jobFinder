@@ -646,6 +646,68 @@ pub fn recommendation_for(score: u8) -> &'static str {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Confirmation {
+    pub criterion_index: usize,
+    pub verdict: QualificationVerdict,
+}
+
+/// Resolve only report items that name a Criterion. Operational notices (for
+/// example unsupported files) are not qualifications and cannot change a score.
+pub fn recalculate_report(
+    report: &Value,
+    confirmations: &[Confirmation],
+    source_paths: &[String],
+) -> Option<Value> {
+    if confirmations.is_empty() || confirmations.len() > 64 {
+        return None;
+    }
+    let mut parsed: Report = serde_json::from_value(normalize_accepted_report(report, source_paths)?).ok()?;
+    let mut seen = BTreeSet::new();
+    let mut verdicts = BTreeMap::new();
+    let mut choices = BTreeMap::new();
+    for confirmation in confirmations {
+        let criterion = parsed.criteria.get(confirmation.criterion_index)?;
+        if !seen.insert(confirmation.criterion_index)
+            || !(parsed.uncertainty.contains(&criterion.title)
+                || parsed.actions.contains(&format!("Verify evidence for: {}", criterion.title)))
+        {
+            return None;
+        }
+        let key = normalize_qualification(&criterion.title);
+        if verdicts.insert(key, confirmation.verdict).is_some_and(|v| v != confirmation.verdict) {
+            return None;
+        }
+        choices.insert(criterion.title.clone(), confirmation.verdict);
+    }
+    // V1 can repeat an identical requirement; its two lists represent one choice.
+    for criterion in &mut parsed.criteria {
+        let Some(&verdict) = choices.get(&criterion.title) else { continue; };
+        criterion.status = match verdict {
+            QualificationVerdict::Have => CriterionStatus::Meets,
+            QualificationVerdict::HaveNot => CriterionStatus::Misses,
+        };
+        criterion.rationale = match verdict {
+            QualificationVerdict::Have => "Confirmed by you: you have this qualification.",
+            QualificationVerdict::HaveNot => "Confirmed by you: you do not have this qualification.",
+        }.into();
+        criterion.evidence.clear();
+        criterion.qualification = Some(QualificationResolution {
+            verdict, source: QualificationSource::ConfirmedByYou,
+        });
+        for list in [&mut parsed.strengths, &mut parsed.gaps, &mut parsed.uncertainty, &mut parsed.conflicts] {
+            list.retain(|item| item != &criterion.title);
+        }
+        parsed.actions.retain(|item| item != &format!("Verify evidence for: {}", criterion.title));
+        match verdict {
+            QualificationVerdict::Have => &mut parsed.strengths,
+            QualificationVerdict::HaveNot => &mut parsed.gaps,
+        }.push(criterion.title.clone());
+    }
+    normalize_accepted_report(&serde_json::to_value(parsed).ok()?, source_paths)
+}
+
 pub fn normalize_accepted_report(report: &Value, source_paths: &[String]) -> Option<Value> {
     let parsed = serde_json::from_value::<Report>(report.clone()).ok()?;
     if !valid_report(&parsed, source_paths) {
@@ -754,6 +816,50 @@ mod tests {
             invalid["criteria"][0]["title"] = json!("Citizenship");
             assert!(normalize_accepted_report(&invalid, &[]).is_none());
         }
+    }
+
+    #[test]
+    fn recalculation_resolves_choices_without_mutating_sources_or_weights() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        let report = json!({"score": 20, "recommendation": "Weak match", "criteria": [
+            {"title": "German B2", "weight": 60, "status": "unknown", "rationale": "No evidence.", "evidence": []},
+            {"title": "Rust systems", "weight": 40, "status": "partially_meets", "rationale": "Related evidence.",
+             "evidence": [{"kind": "local", "source": "cv.md", "excerpt": "Rust", "url": null}]}
+        ], "strengths": [], "gaps": [], "uncertainty": ["German B2", "Rust systems"], "conflicts": [],
+           "actions": ["Verify evidence for: German B2", "Verify evidence for: Rust systems", "unsupported-binary: provide text"], "sources": []});
+        let paths = vec!["cv.md".into()];
+        let choice = |criterion_index, verdict| Confirmation { criterion_index, verdict };
+        let have = recalculate_report(&report, &[choice(0, Have)], &paths).unwrap();
+        assert_eq!(have["score"], 80);
+        assert_eq!(have["recommendation"], "Strong match");
+        assert_eq!(have["uncertainty"], json!(["Rust systems"]));
+        let resolved = recalculate_report(&have, &[choice(1, HaveNot)], &paths).unwrap();
+        assert_eq!(resolved["score"], 60);
+        assert_eq!(resolved["recommendation"], "Good match");
+        assert_eq!(resolved["criteria"][0]["weight"], 60);
+        assert_eq!(resolved["criteria"][1]["weight"], 40);
+        assert_eq!(resolved["criteria"][1]["status"], "misses");
+        assert_eq!(resolved["criteria"][1]["qualification"]["source"], "confirmed_by_you");
+        assert!(resolved["criteria"][1]["rationale"].as_str().unwrap().contains("do not have"));
+        assert_eq!(resolved["criteria"][1]["evidence"], json!([]));
+        assert_eq!(resolved["strengths"], json!(["German B2"]));
+        assert_eq!(resolved["gaps"], json!(["Rust systems"]));
+        assert_eq!(resolved["uncertainty"], json!([]));
+        assert_eq!(resolved["actions"], json!(["unsupported-binary: provide text"]));
+        assert_eq!(report["criteria"][1]["status"], "partially_meets");
+        assert_eq!(report["score"], 20);
+        for choices in [vec![], vec![choice(2, Have)], vec![choice(0, Have), choice(0, HaveNot)]] {
+            assert!(recalculate_report(&report, &choices, &paths).is_none());
+        }
+        assert!(recalculate_report(&have, &[choice(0, HaveNot)], &paths).is_none());
+        assert!(serde_json::from_value::<Confirmation>(json!({"criterionIndex": 0, "verdict": "maybe"})).is_err());
+        let mut duplicate = report.clone();
+        duplicate["criteria"][1] = duplicate["criteria"][0].clone();
+        duplicate["criteria"][1]["weight"] = json!(40);
+        let resolved = recalculate_report(&duplicate, &[choice(0, Have)], &paths).unwrap();
+        assert_eq!(resolved["score"], 100);
+        assert_eq!(resolved["criteria"][1]["status"], "meets");
+        assert!(recalculate_report(&duplicate, &[choice(0, Have), choice(1, HaveNot)], &paths).is_none());
     }
 
     #[test]

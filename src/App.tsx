@@ -32,6 +32,7 @@ type RequirementFilter = {
 };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
+type Verdict = 'have' | 'have_not';
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you' } };
 type Report = {
@@ -46,7 +47,7 @@ type Run = {
 };
 type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string };
 type Evaluation = {
-    id: string; posting: string; lifecycle: string; acceptedReport: Report | null; createdAt: string;
+    id: string; posting: string; lifecycle: string; acceptedReport: Report | null; reportRunId?: string | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[]; documents: GeneratedDocument[];
 };
 type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { title: string; score: number | null; recommendation: string | null };
@@ -397,6 +398,9 @@ function EvaluationApp() {
   const [evaluationVersion, setEvaluationVersion] = useState<'v1' | 'v2'>('v1');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
+  const [confirmations, setConfirmations] = useState<Record<number, Verdict>>({});
+  const [recalculateBusy, setRecalculateBusy] = useState(false);
+  const selectionVersion = useRef(0);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
@@ -450,6 +454,8 @@ function EvaluationApp() {
       }
       try {
         unlistenSettings = await listen(SETTINGS_CHANGED_EVENT, () => {
+          selectionVersion.current++;
+          setConfirmations({});
           setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
           setRunEvents([]);
           pendingFilter.current = null;
@@ -469,6 +475,8 @@ function EvaluationApp() {
   }, [desktop]);
 
   async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
+    selectionVersion.current++;
+    setConfirmations({});
     setEvalBusy(true);
     setRunEvents([]);
     pendingFilter.current = null;
@@ -506,6 +514,8 @@ function EvaluationApp() {
   }
 
   async function selectEvaluation(evaluationId: string) {
+    const version = ++selectionVersion.current;
+    setConfirmations({});
     setEvalBusy(true);
     setRunEvents([]);
     setDocumentDrafts({});
@@ -515,12 +525,13 @@ function EvaluationApp() {
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
+      if (version !== selectionVersion.current) return;
       setEvaluation(selected);
       setPosting(selected.posting);
       setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
     } catch {
-      setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
-    } finally { setEvalBusy(false); }
+      if (version === selectionVersion.current) setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
+    } finally { if (version === selectionVersion.current) setEvalBusy(false); }
   }
 
   async function openFilterDetails(filter: RequirementFilter) {
@@ -535,6 +546,41 @@ function EvaluationApp() {
       await emit(FILTER_UPDATED_EVENT, { filter });
     } catch { /* the detail window requests the filter when its event bridge is unavailable at open time */
     }
+  }
+
+  async function recalculate() {
+    if (!evaluation?.reportRunId || !Object.keys(confirmations).length || recalculateBusy) return;
+    const version = selectionVersion.current;
+    setRecalculateBusy(true);
+    setEvalNotice('Recalculating from your confirmations...');
+    try {
+      const result = await invoke<Evaluation>('recalculate_evaluation', {
+        evaluation_id: evaluation.id, prior_run_id: evaluation.reportRunId,
+        confirmations: Object.entries(confirmations).map(([index, verdict]) => ({ criterionIndex: Number(index), verdict })),
+      });
+      if (version === selectionVersion.current) {
+        setEvaluation(result);
+        setConfirmations({});
+        setEvalNotice(`Recalculated in Run ${result.reportRunId}. Your qualifications are remembered.`);
+      }
+      await notifyHistoryChanged();
+    } catch {
+      if (version === selectionVersion.current) setEvalNotice('Recalculation could not be saved. Your pending choices remain; retry or reload if the report changed.');
+    } finally { setRecalculateBusy(false); }
+  }
+
+  function confirmationControls(item: string, heading: string) {
+    const title = heading === 'Actions' ? item.replace(/^Verify evidence for: /, '') : item;
+    const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
+    const pending = confirmations[index];
+    const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || evalBusy || documentBusy || recalculateBusy;
+    return <div className="actions" role="group" aria-label={`${heading}: ${item}`}>
+      <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
+      <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
+      {pending && <><span className="helper">Pending: {pending === 'have' ? 'I have this' : "I don't have this"}</span>
+        <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
+      {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
+    </div>;
   }
 
   const documentName = (kind: GeneratedDocument['kind']) => kind === 'cv' ? 'CV' : 'cover letter';
@@ -587,7 +633,8 @@ function EvaluationApp() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
-  const canStart = !busy && !evalBusy && !documentBusy && desktop && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+  const canStart = !busy && !evalBusy && !documentBusy && !recalculateBusy && desktop && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
 
   return <div className="shell">
     <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button type="button" onClick={() => {
@@ -614,7 +661,7 @@ function EvaluationApp() {
             : 'V1 sends the original posting segments to Jev for classification.'} Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
+            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
            <p className="notice" role="status">{evalNotice}</p>
             {evalBusy && runEvents.filter(event => event.filter).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} onDetails={() => void openFilterDetails(event.filter!)} />)}
@@ -623,7 +670,7 @@ function EvaluationApp() {
            </section>}
           {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
           {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
-             <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` retries Run ${run.priorRunId}` : ''} - {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'} - {run.model} - {run.effort}
+             <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` ${run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run ${run.priorRunId}` : ''} - {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'} - {run.model} - {run.effort}
              {run.diagnostics?.map(diagnostic => diagnostic.kind === 'requirement_filter'
                 ? <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} onDetails={(filter) => void openFilterDetails(filter)} />
                 : <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
@@ -631,7 +678,7 @@ function EvaluationApp() {
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
             <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
-               <small>Evaluation {evaluation.lifecycle} - Run {evaluation.runs.at(-1)?.lifecycle} - {evaluation.runs.at(-1)?.model} - {evaluation.runs.at(-1)?.effort}</small></div></div>
+               <small>Evaluation {evaluation.lifecycle} - Run {reportRun?.id} {reportRun?.lifecycle} - {reportRun?.model} - {reportRun?.effort}</small></div></div>
           <h3>Criteria & traceable evidence</h3>
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
             <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
@@ -645,17 +692,21 @@ function EvaluationApp() {
           </li>)}</ul>
           {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
-              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}</li>)}</ul></div>
+              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}
+                {(heading === 'Uncertainty' || heading === 'Actions') && confirmationControls(item, heading)}
+              </li>)}</ul></div>
           ))}
+          <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || evalBusy || documentBusy || recalculateBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
+            <span className="helper">Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
            <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
               <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
-             <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy}>Generate CV</button>
-               <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy}>Generate cover letter</button>
-               <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy}>Generate both</button></div>
+             <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate CV</button>
+               <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate cover letter</button>
+               <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate both</button></div>
              {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
-               <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
+               <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
              {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
              {evaluation.documents.map(document => {
                const draft = documentDrafts[document.id] ?? document.content;
