@@ -758,6 +758,17 @@ mod tests {
     }
 
     #[test]
+    fn settings_window_opens_once_and_refocuses() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        ensure_settings_window(&app.handle()).unwrap();
+        assert!(app.get_webview_window("settings").is_some());
+        ensure_settings_window(&app.handle()).unwrap();
+        assert!(app.get_webview_window("settings").is_some());
+    }
+
+    #[test]
     fn command_smoke_load_save_reload_and_first_run_diagnostics() {
         let temp = tempfile::tempdir().unwrap();
         let sources = temp.path().join("sources");
