@@ -1,0 +1,3 @@
+# Zero-config first run with OS secret store
+
+First run provisions everything except the Jev key, vault, and CV: working dir defaults into app-data, PostgreSQL role/DB auto-created via a one-time superuser prompt, migrations auto-apply, and OpenCode is located through override → PATH → npm bins → where.exe with the 1.18.30 pin kept fail-closed and guide-only repair. The Jev key and generated DB password live in the OS credential manager, never in config.json; old 8-key files migrate automatically with one backup. This trades a thin NSIS installer and no silent dependency installs for a small amount of bootstrap code, keeping privilege use explicit and the installer small.

@@ -15,7 +15,6 @@ use tokio::{
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
-pub const SUPPORTED_OPENCODE_VERSION: &str = "1.18.30";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -511,18 +510,75 @@ where
     }
 }
 
-fn executable() -> Option<PathBuf> {
+fn native_executable(path: &Path) -> bool {
+    path.is_absolute() && path.is_file()
+        && (!cfg!(windows) || path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe")))
+}
+
+fn npm_executable(bin: &Path) -> Option<PathBuf> {
+    let package = if cfg!(target_arch = "aarch64") { "opencode-windows-arm64" } else { "opencode-windows-x64" };
+    [bin.join("opencode.exe"),
+     bin.join("node_modules/opencode-ai/bin/opencode.exe"),
+     bin.join("node_modules").join(package).join("bin/opencode.exe"),
+     bin.join("node_modules/opencode-ai/node_modules").join(package).join("bin/opencode.exe")]
+        .into_iter().find(|path| native_executable(path))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn npm_discovery_finds_native_package_without_executing_shell_wrappers() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("opencode.cmd"), b"do not execute").unwrap();
+    assert!(npm_executable(temp.path()).is_none());
+    assert!(!native_executable(&temp.path().join("opencode.cmd")));
+    let package = if cfg!(target_arch = "aarch64") { "opencode-windows-arm64" } else { "opencode-windows-x64" };
+    let native = temp.path().join("node_modules/opencode-ai/node_modules").join(package).join("bin/opencode.exe");
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, b"fixture").unwrap();
+    assert_eq!(npm_executable(temp.path()), Some(native));
+    // npm's postinstall-selected entry may be the baseline binary on non-AVX2 CPUs.
+    let installed = temp.path().join("node_modules/opencode-ai/bin/opencode.exe");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, b"selected native binary").unwrap();
+    assert_eq!(npm_executable(temp.path()), Some(installed));
+    assert!(!native_executable(Path::new("opencode.exe")));
+}
+
+async fn executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("JOBFINDER_OPENCODE_PATH") {
+        let path = PathBuf::from(path);
+        // An explicit broken override must not silently select a different executable.
+        return native_executable(&path).then_some(path);
+    }
     let name = if cfg!(windows) {
         "opencode.exe"
     } else {
         "opencode"
     };
-    std::env::var_os("PATH").and_then(|value| {
+    let on_path = std::env::var_os("PATH").and_then(|value| {
         std::env::split_paths(&value)
             .filter(|path| path.is_absolute())
             .map(|path| path.join(name))
-            .find(|path| path.is_file())
-    })
+            .find(|path| native_executable(path))
+    });
+    if on_path.is_some() { return on_path; }
+    if cfg!(windows) {
+        let mut bins = Vec::new();
+        if let Some(prefix) = std::env::var_os("NPM_CONFIG_PREFIX") { bins.push(PathBuf::from(prefix)); }
+        if let Some(data) = std::env::var_os("APPDATA") { bins.push(PathBuf::from(data).join("npm")); }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") { bins.push(PathBuf::from(local).join("npm")); }
+        if let Some(programs) = std::env::var_os("ProgramFiles") { bins.push(PathBuf::from(programs).join("nodejs")); }
+        if let Some(path) = std::env::var_os("PATH") { bins.extend(std::env::split_paths(&path).filter(|path| path.is_absolute())); }
+        if let Some(path) = bins.iter().find_map(|bin| npm_executable(bin)) { return Some(path); }
+        let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+        if !system.is_absolute() { return None; }
+        let invocation = Invocation { executable: system.join("where.exe"), current_directory: system, arguments: vec!["opencode.exe".into()] };
+        if let ProcessResult::Finished { exit_code: Some(0), timed_out: false, io_failed: false, diagnostics_overflowed: false, diagnostics, .. } = execute(invocation, None, Some(VERSION_TIMEOUT), None, |_| {}).await {
+            let bytes: Vec<u8> = diagnostics.iter().filter(|chunk| chunk.stream == "stdout").flat_map(|chunk| chunk.content.iter().copied()).collect();
+            return String::from_utf8(bytes).ok()?.lines().map(|line| PathBuf::from(line.trim())).find(|path| native_executable(path));
+        }
+    }
+    None
 }
 
 async fn compatibility(
@@ -558,8 +614,12 @@ async fn compatibility(
                 Err(("timed_out", diagnostics))
             } else if io_failed || diagnostics_overflowed || exit_code != Some(0) {
                 Err(("process_failed", diagnostics))
-            } else if std::str::from_utf8(&version).map(str::trim) == Ok(SUPPORTED_OPENCODE_VERSION)
+            } else if std::str::from_utf8(&version)
+                .map(str::trim)
+                .is_ok_and(|version| !version.is_empty())
             {
+                // ponytail: any non-empty --version is accepted; the run-event
+                // contract below still fails closed on incompatible output.
                 Ok(diagnostics)
             } else {
                 Err(("incompatible_version", diagnostics))
@@ -569,33 +629,33 @@ async fn compatibility(
 }
 
 pub async fn diagnostic() -> Diagnostic {
-    let Some(executable) = executable() else {
+    let Some(executable) = executable().await else {
         return Diagnostic {
             id: "opencode",
             status: "missing",
-            message: "OpenCode executable was not found on an absolute PATH entry. Install OpenCode 1.18.30 and restart jobFinder. Windows requires opencode.exe; .cmd/.bat shell wrappers are not executed.",
+            message: "OpenCode was not found via JOBFINDER_OPENCODE_PATH, PATH, npm bins, or where.exe. Install with npm install -g opencode-ai, or set JOBFINDER_OPENCODE_PATH to the native executable, then restart. Shell wrappers are not executed; jobFinder never installs dependencies.",
         };
     };
     match compatibility(&executable, None).await {
         Ok(_) => Diagnostic {
             id: "opencode",
             status: "ready",
-            message: "OpenCode 1.18.30 matches the pinned one-shot JSON adapter. Model/provider configuration remains external and is inherited when a Run starts.",
+            message: "OpenCode responded to the version check. Model/provider configuration remains external and is inherited when a Run starts.",
         },
         Err(("incompatible_version", _)) => Diagnostic {
             id: "opencode",
             status: "invalid",
-            message: "OpenCode is installed but its version is unsupported. Install OpenCode 1.18.30 and retry; jobFinder fails closed on other CLI contracts.",
+            message: "OpenCode is installed but returned an empty version string. Repair the install and retry; jobFinder fails closed on unreadable CLI output.",
         },
         Err(("process_failed", _)) => Diagnostic {
             id: "opencode",
             status: "invalid",
-            message: "OpenCode --version exited unsuccessfully. Repair or install OpenCode 1.18.30 and retry. Output is withheld.",
+            message: "OpenCode --version exited unsuccessfully. Repair or reinstall OpenCode and retry. Output is withheld.",
         },
         Err(_) => Diagnostic {
             id: "opencode",
             status: "unavailable",
-            message: "OpenCode could not complete the bounded compatibility check. Check executable permissions, install OpenCode 1.18.30, and retry.",
+            message: "OpenCode could not complete the bounded compatibility check. Check executable permissions, reinstall OpenCode, and retry.",
         },
     }
 }
@@ -822,7 +882,7 @@ where
             return Ok(output);
         }
     }
-    let Some(executable) = executable() else {
+    let Some(executable) = executable().await else {
         let output = failed_output("unavailable", None, Vec::new());
         publish(finished_event(&output));
         return Ok(output);

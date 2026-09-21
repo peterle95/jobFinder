@@ -1,0 +1,4 @@
+# sqlx migration checksums are byte-sensitive: the files below must keep LF
+# line endings in every working tree, otherwise the embedded checksum
+# will not match `_sqlx_migrations.checksum` and the migration check fails.
+src-tauri/migrations/*.sql text eol=lf

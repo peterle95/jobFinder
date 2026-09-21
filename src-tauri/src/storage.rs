@@ -292,8 +292,8 @@ pub async fn connect(config: &Config) -> Result<PgPool, StorageError> {
         error(
             diagnostic.status,
             match diagnostic.status {
-                "missing" => "Evaluation storage credentials are missing. Set the saved password environment variable outside jobFinder, restart the app, then retry.",
-                "invalid" => "Evaluation storage settings are invalid. Save a loopback PostgreSQL host, valid port, database/user names, and password environment-variable name, then retry.",
+                "missing" => "Evaluation storage credentials are missing. Complete the one-time PostgreSQL setup to save credentials in the OS credential manager, then retry.",
+                "invalid" => "Evaluation storage settings are invalid. Save a loopback PostgreSQL host, valid port, and database/user names, then retry.",
                 _ => CONNECTION_MESSAGE,
             },
         )

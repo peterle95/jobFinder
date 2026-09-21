@@ -4,10 +4,10 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import App, { type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
-const config: Config = { repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', passwordEnv: '' };
+const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
-  { id: 'opencode', status: 'missing', message: 'Install OpenCode 1.18.30 for documents only.' },
+  { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
   { id: 'jev', status: 'ready', message: 'Jev authenticated successfully.' },
   { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
   { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
@@ -27,11 +27,41 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
+test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
+  let provisioned = false;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_jev_key') return { id: 'jev', status: 'ready', message: 'Key saved.' };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks.map(check => check.id === 'postgres' && provisioned ? { ...check, status: 'ready' } : check);
+    if (command === 'provision_database') { provisioned = true; return { id: 'migrations', status: 'ready', message: 'Database ready.' }; }
+    if (command === 'list_evaluations') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('Jev API key'), { target: { value: 'JEV-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('One-time PostgreSQL setup');
+  expect(invoke).toHaveBeenCalledWith('save_jev_key', { key: 'JEV-SECRET' });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config });
+  expect((screen.getByLabelText('Jev API key') as HTMLInputElement).value).toBe('');
+  fireEvent.change(screen.getByLabelText('Administrator password'), { target: { value: 'ADMIN-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create local database' }));
+  await screen.findByText('Database ready.');
+  expect(invoke).toHaveBeenCalledWith('provision_database', { user: 'postgres', password: 'ADMIN-SECRET' });
+  await waitFor(() => expect(screen.queryByLabelText('Administrator password')).toBeNull());
+  expect(JSON.stringify(persisted)).not.toContain('SECRET');
+  expect(document.body.textContent).not.toContain('SECRET');
+});
+
 test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
   render(<App />);
   expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
-  expect(await screen.findByText(/migrations apply automatically/)).toBeTruthy();
-  expect(screen.getByText('Install OpenCode 1.18.30 for documents only.')).toBeTruthy();
+  expect(await screen.findByText(checks[4].message)).toBeTruthy();
+  expect(screen.getByText('Install OpenCode for documents only.')).toBeTruthy();
   expect(screen.getByText('Jev authenticated successfully.')).toBeTruthy();
   expect(screen.getByText('Start the local PostgreSQL service.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
@@ -39,7 +69,7 @@ test('launches the production setup shell and shows actionable first-run diagnos
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   const view = render(<App />);
-  await screen.findByText(/migrations apply automatically/);
+  await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
@@ -56,7 +86,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe(config.repository));
-  await screen.findByText(/migrations apply automatically/);
+  await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
 });
@@ -79,7 +109,7 @@ test('reviews the saved source boundary before creating snapshots through the de
 
 test('keeps invalid edits visible and never renders raw bridge errors', async () => {
   render(<App />);
-  await screen.findByText(/migrations apply automatically/);
+  await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: 'relative' } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'invalid', message: 'Choose absolute directories.' });
@@ -138,7 +168,7 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
     }));
     expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-    expect(await screen.findByText('Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.')).toBeTruthy();
+    expect(await screen.findByText('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
   });
@@ -177,7 +207,7 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
   render(<App />);
-  await screen.findByText(/migrations apply automatically/);
+  await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'ready', message: 'Settings saved.' })

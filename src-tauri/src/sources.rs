@@ -182,6 +182,7 @@ mod tests {
         std::fs::write(&selected_file, b"selected snapshot").unwrap();
         std::fs::write(&denied_file, b"SECRET denied bytes").unwrap();
         let config = Config {
+            schema_version: 2,
             repository: repository.to_string_lossy().into_owned(),
             working_directory: working.to_string_lossy().into_owned(),
             career_material_paths: vec![selected_file.to_string_lossy().into_owned()],
@@ -228,6 +229,7 @@ mod tests {
         let link = repository.join("escape");
         crate::setup::tests::junction(&link, &outside);
         let config = Config {
+            schema_version: 2,
             repository: repository
                 .canonicalize()
                 .unwrap()

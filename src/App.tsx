@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 
 export type Config = {
+  schemaVersion?: number;
   repository: string;
   workingDirectory: string;
   careerMaterialPaths: string[];
@@ -9,14 +10,14 @@ export type Config = {
   dbPort: number;
   dbName: string;
   dbUser: string;
-  passwordEnv: string;
+  passwordEnv?: string;
 };
 export type Diagnostic = {
   id: string;
   status: 'ready' | 'missing' | 'invalid' | 'unavailable' | 'pending';
   message: string;
 };
-type Loaded = { config: Config | null; diagnostic: Diagnostic };
+type Loaded = { config: Config | null; defaults?: Config; diagnostic: Diagnostic };
 type SourceSnapshot = { sourcePath: string; content: number[]; byteLength: number; modifiedUnixMs: number | null };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
@@ -39,11 +40,14 @@ type Evaluation = {
 type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { title: string; score: number | null; recommendation: string | null };
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
-  dbName: 'jobfinder', dbUser: 'postgres', passwordEnv: '',
+  schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
 };
 
 export default function App() {
   const [config, setConfig] = useState(defaults);
+  const [jevKey, setJevKey] = useState('');
+  const [adminUser, setAdminUser] = useState('postgres');
+  const [adminPassword, setAdminPassword] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [snapshots, setSnapshots] = useState<SourceSnapshot[]>([]);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
@@ -82,6 +86,7 @@ export default function App() {
       try {
         const loaded = await invoke<Loaded>('load_config');
          if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
+         else if (loaded.defaults) setConfig(loaded.defaults);
         setDiagnostics([loaded.diagnostic]);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
          await refresh();
@@ -98,6 +103,12 @@ export default function App() {
     if (documentBusy) return;
     setBusy(true);
     try {
+      if (jevKey) {
+        const secret = jevKey;
+        setJevKey('');
+        const result = await invoke<Diagnostic>('save_jev_key', { key: secret });
+        if (result.status !== 'ready') { setNotice(result.message); return; }
+      }
       const result = await invoke<Diagnostic>('save_config', { config });
       setNotice(result.message);
       if (result.status === 'ready') {
@@ -126,6 +137,20 @@ export default function App() {
     setBusy(true);
     try { await refresh(); setNotice('Checks complete. Results apply to saved settings, not unsaved edits.'); }
     catch { setNotice('Checks could not complete. Restart the desktop app and try again.'); }
+    finally { setBusy(false); }
+  }
+
+  async function provision(event: FormEvent) {
+    event.preventDefault();
+    const password = adminPassword;
+    setAdminPassword('');
+    setBusy(true);
+    try {
+      const result = await invoke<Diagnostic>('provision_database', { user: adminUser, password });
+      setNotice(result.message);
+      await refresh();
+      if (result.status === 'ready') await refreshHistory();
+    } catch { setNotice('Database setup could not finish. Start PostgreSQL and retry the one-time administrator prompt.'); }
     finally { setBusy(false); }
   }
 
@@ -216,7 +241,7 @@ export default function App() {
     } catch (error) {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setReplaceKinds([]);
-        setDocumentNotice('Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
+        setDocumentNotice('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
       } else if (!replaceExisting) {
         setReplaceKinds(kinds);
         setDocumentNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
@@ -244,8 +269,8 @@ export default function App() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
-  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths'>, label: string, placeholder?: string) {
-    return <label>{label}<input required={key !== 'passwordEnv'} value={config[key]} placeholder={placeholder}
+  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv'>, label: string, placeholder?: string) {
+    return <label>{label}<input required={key !== 'workingDirectory'} value={config[key]} placeholder={placeholder}
       autoComplete="off" spellCheck={false}
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
   }
@@ -261,21 +286,32 @@ export default function App() {
           <form onSubmit={save}>
             <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
               {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
-              {textField('workingDirectory', 'OpenCode working directory', 'C:\\Users\\you\\Workspace')}
               <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+              <label>Jev API key<input type="password" autoComplete="new-password" value={jevKey} onChange={event => setJevKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
+              <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
             </fieldset>
+            <details><summary>Advanced local settings</summary>
             <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
+              {textField('workingDirectory', 'OpenCode working directory', 'Automatic app-data directory')}
               <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
                 <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
                 {textField('dbName', 'Database')}{textField('dbUser', 'User')}
               </div>
-              {textField('passwordEnv', 'Password environment variable (optional)', 'JOBFINDER_DB_PASSWORD')}
-              <p className="helper">Enter a variable name, never a password or connection URL. Only 127.0.0.1, ::1, or localhost is allowed. Reachability runs SELECT 1; a separate check automatically verifies and applies embedded forward-only migrations.</p>
+              <p className="helper">Only loopback PostgreSQL is supported. Setup creates a dedicated role and database; embedded migrations apply automatically.</p>
             </fieldset>
+            </details>
             <div className="actions"><button className="primary" disabled={busy || documentBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
           </form>
+          {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
+            <fieldset disabled={busy || !desktop}><legend>One-time PostgreSQL setup</legend>
+              <p className="helper">Install and start PostgreSQL first. Authorize creation of the application role and database using a local superuser. This password is used once and never saved.</p>
+              <label>PostgreSQL administrator<input required autoComplete="username" value={adminUser} onChange={event => setAdminUser(event.target.value)} /></label>
+              <label>Administrator password<input type="password" autoComplete="off" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} /></label>
+              <button type="submit">Create local database</button>
+            </fieldset>
+          </form>}
           <p className="notice" role="status">{notice}</p>
         </section>
          <aside className="rail">

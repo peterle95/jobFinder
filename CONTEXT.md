@@ -23,3 +23,11 @@ _Avoid_: Signal, factor
 **Evidence**:
 A traceable local-source excerpt or linked web source that supports a Criterion. Absence of Evidence is unknown, not evidence of absence.
 _Avoid_: Proof, citation
+
+**Repository**:
+The read-only Obsidian vault directory that forms the source boundary for an Evaluation. It must stay outside the writable working directory.
+_Avoid_: Vault, obsidian folder
+
+**Career Materials**:
+The read-only input files (for example the CV) selected from outside the writable working directory and snapshotted into an Evaluation.
+_Avoid_: CV, sources, attachments

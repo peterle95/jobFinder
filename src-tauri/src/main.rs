@@ -4,6 +4,7 @@ mod evaluation;
 mod jev;
 mod opencode;
 mod setup;
+mod secrets;
 mod sources;
 mod storage;
 
@@ -90,6 +91,25 @@ fn load_config(store: tauri::State<'_, Store>) -> Loaded {
 #[tauri::command]
 fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
     store.save(&config)
+}
+
+#[tauri::command]
+fn save_jev_key(key: String) -> Diagnostic {
+    if key.trim().is_empty() || key.encode_utf16().count() > 1280 || key.chars().any(char::is_control) {
+        return Diagnostic { id: "jev", status: "invalid", message: "Enter a nonempty Jev API key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
+    }
+    match secrets::set(secrets::JEV, &key) {
+        Ok(()) => Diagnostic { id: "jev", status: "ready", message: "Jev key saved in the OS credential manager." },
+        Err(()) => Diagnostic { id: "jev", status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
+    }
+}
+
+#[tauri::command]
+async fn provision_database(user: String, password: String, store: tauri::State<'_, Store>) -> Result<Diagnostic, ()> {
+    let Some(config) = store.load().config else {
+        return Ok(Diagnostic { id: "postgres", status: "missing", message: "Save the repository and career-material paths before provisioning PostgreSQL." });
+    };
+    Ok(setup::provision(&config, &user, &password).await)
 }
 
 #[tauri::command]
@@ -508,7 +528,7 @@ async fn generate_documents(
         if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
             return Err(storage::StorageError {
                 code: "opencode_unavailable",
-                message: "Document generation requires OpenCode 1.18.30 on PATH. Install it and retry; Jev Evaluation does not require OpenCode.",
+                message: "Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.",
             });
         }
         let documents = output.documents.ok_or(storage::StorageError {
@@ -598,6 +618,7 @@ fn main() {
     }
     tauri::Builder::default()
         .setup(|app| {
+            secrets::initialize(app.config().identifier.clone());
             // With no dataDirectory override, Tauri passes app_local_data_dir directly to WebView2.
             app.manage(Store::new(
                 app.path().app_config_dir()?,
@@ -609,6 +630,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
+            save_jev_key,
+            provision_database,
             run_diagnostics,
             run_opencode,
             snapshot_sources,
@@ -631,6 +654,14 @@ fn main() {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn jev_key_validation_matches_windows_credential_capacity() {
+        assert_eq!(save_jev_key("x".repeat(1281)).status, "invalid");
+        assert_eq!(save_jev_key("\u{1f512}".repeat(641)).status, "invalid");
+        assert_eq!(save_jev_key("key\nvalue".into()).status, "invalid");
+        assert_eq!(save_jev_key("   ".into()).status, "invalid");
+    }
 
     #[test]
     fn cancellation_handoff_discards_a_late_accepted_output() {
@@ -722,7 +753,7 @@ mod tests {
         let checks = call("run_diagnostics", json!({})).unwrap();
         assert_eq!(checks[0]["status"], "missing");
         assert_eq!(checks[1]["id"], "opencode");
-        assert!(checks[1]["message"].as_str().unwrap().contains("1.18.30"));
+        assert!(checks[1]["message"].as_str().unwrap().contains("OpenCode"));
         assert_eq!(checks[2]["status"], "missing");
         assert_eq!(checks[3]["status"], "missing");
         assert!(checks[3]["message"]
@@ -730,9 +761,10 @@ mod tests {
             .unwrap()
             .contains("automatically"));
         let config = json!({
+            "schemaVersion": 2,
             "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
             "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
-            "dbUser": "test_user", "passwordEnv": ""
+            "dbUser": "test_user"
         });
         std::fs::write(sources.join("cv.md"), b"frozen cv").unwrap();
         let mut permissions = std::fs::metadata(sources.join("cv.md"))

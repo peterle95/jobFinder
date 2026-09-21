@@ -28,7 +28,7 @@
         "cmd": "pwsh",
         "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/sign-windows.ps1", "%1"]
       },
-      "webviewInstallMode": { "type": "offlineInstaller", "silent": true },
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": false },
       "nsis": { "installMode": "currentUser" }
     }
   }

@@ -52,8 +52,9 @@ try {
     New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
     $config = Join-Path $configDirectory 'config.json'
     $expectedConfig = @{
+        schemaVersion = 2
         repository = $sources; workingDirectory = $working; careerMaterialPaths = @()
-        dbHost = '127.0.0.1'; dbPort = 5432; dbName = 'disposable'; dbUser = 'test_user'; passwordEnv = ''
+        dbHost = '127.0.0.1'; dbPort = 5432; dbName = 'disposable'; dbUser = 'test_user'
     } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($config, $expectedConfig)
     & (Build-Installer '0.1.1') /S

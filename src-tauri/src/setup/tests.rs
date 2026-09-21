@@ -6,6 +6,7 @@ pub(crate) fn fixture(root: &Path) -> Config {
     fs::create_dir_all(&repository).unwrap();
     fs::create_dir_all(&working).unwrap();
     Config {
+        schema_version: 2,
         repository: repository.to_string_lossy().into_owned(),
         working_directory: working.to_string_lossy().into_owned(),
         career_material_paths: Vec::new(),
@@ -72,6 +73,8 @@ fn legacy_config_loads_with_an_empty_source_allowlist() {
     let config = fixture(temp.path());
     fs::create_dir_all(&store.directory).unwrap();
     let mut legacy = serde_json::to_value(&config).unwrap();
+    legacy.as_object_mut().unwrap().remove("schemaVersion");
+    legacy["passwordEnv"] = "".into();
     legacy
         .as_object_mut()
         .unwrap()
@@ -85,6 +88,117 @@ fn legacy_config_loads_with_an_empty_source_allowlist() {
         store.load().config.unwrap().career_material_paths,
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn default_working_directory_is_created_without_broadening_persistence_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let source = fixture(temp.path());
+    let mut config = store.defaults();
+    config.repository = source.repository;
+    config.working_directory.clear();
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = store.load().config.unwrap();
+    assert!(same_path(Path::new(&saved.working_directory), &store.directory.join("working")));
+    assert_eq!(saved.db_user, "jobfinder");
+    assert!(!fs::read_to_string(store.directory.join("config.json")).unwrap().contains("passwordEnv"));
+    config.working_directory = display_path(&store.directory);
+    assert_eq!(store.save(&config).status, "invalid");
+    config.working_directory = saved.working_directory;
+    config.repository = display_path(&store.directory);
+    assert_eq!(store.save(&config).status, "invalid");
+}
+
+#[test]
+fn legacy_migration_keeps_one_backup_and_moves_password_to_secret_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.schema_version = 1;
+    config.db_name = "legacy_migration".into();
+    config.password_env = "JOBFINDER_TEST_LEGACY_SECRET".into();
+    std::env::set_var(&config.password_env, "migration-secret");
+    let mut legacy = serde_json::to_value(&config).unwrap();
+    legacy.as_object_mut().unwrap().remove("schemaVersion");
+    let original = serde_json::to_vec(&legacy).unwrap();
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.directory.join("config.json"), &original).unwrap();
+    let migrated = store.load().config.unwrap();
+    std::env::remove_var(&config.password_env);
+    assert_eq!(migrated.schema_version, 2);
+    assert!(migrated.password_env.is_empty());
+    assert_eq!(crate::secrets::get(&crate::secrets::database(&migrated)).unwrap().as_deref(), Some("migration-secret"));
+    assert_eq!(fs::read(store.directory.join("config.json.bak")).unwrap(), original);
+    assert_eq!(store.load().config, Some(migrated));
+    assert_eq!(fs::read(store.directory.join("config.json.bak")).unwrap(), original);
+    let disk = fs::read_to_string(store.directory.join("config.json")).unwrap();
+    assert!(!disk.contains("migration-secret"));
+    assert!(!disk.contains("passwordEnv"));
+}
+
+#[test]
+fn missing_legacy_secret_preserves_original_without_backup_or_partial_migration() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.schema_version = 1;
+    config.password_env = "JOBFINDER_ABSENT_MIGRATION_SECRET".into();
+    let original = serde_json::to_vec(&config).unwrap();
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.directory.join("config.json"), &original).unwrap();
+    assert_eq!(store.load().diagnostic.status, "missing");
+    assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), original);
+    assert!(!store.directory.join("config.json.bak").exists());
+}
+
+#[tokio::test]
+async fn provisioning_creates_a_limited_role_resumes_and_migrates() {
+    let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
+        eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; provisioning integration was not run.");
+        return;
+    };
+    let parsed = url::Url::parse(&url).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    config.db_host = parsed.host_str().unwrap().into();
+    config.db_port = parsed.port().unwrap_or(5432);
+    config.db_name = format!("jf_setup_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    config.db_user = config.db_name.clone();
+    let mut admin = PgConnection::connect(&url).await.unwrap();
+    let test_config = config.clone();
+    let result = async move {
+        let config = test_config;
+        if parsed.password().is_some() {
+            let rejected = provision(&config, parsed.username(), "wrong-disposable-password").await;
+            assert_eq!(rejected.status, "invalid");
+            assert!(crate::secrets::get(&crate::secrets::database(&config)).unwrap().is_none());
+        }
+        let ready = provision(&config, parsed.username(), parsed.password().unwrap_or("")).await;
+        assert_eq!(ready.status, "ready", "{}", ready.message);
+        let password = crate::secrets::get(&crate::secrets::database(&config)).unwrap().unwrap();
+        assert_eq!(password.len(), 64);
+        let elevated: bool = sqlx::query_scalar("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = $1")
+            .bind(&config.db_user).fetch_one(&mut admin).await.unwrap();
+        assert!(!elevated);
+        // Remove only the disposable database, leaving the role/secret as an interrupted setup would.
+        admin.execute(format!("DROP DATABASE \"{}\" WITH (FORCE)", config.db_name).as_str()).await.unwrap();
+        assert_eq!(provision(&config, parsed.username(), parsed.password().unwrap_or("")).await.status, "ready");
+        assert_eq!(crate::secrets::get(&crate::secrets::database(&config)).unwrap().unwrap(), password);
+        assert_eq!(provision(&config, parsed.username(), parsed.password().unwrap_or("")).await.status, "ready");
+        assert_eq!(migrations(Some(&config)).await.status, "ready");
+        let mut unrelated = config.clone();
+        unrelated.db_name.push_str("_other");
+        assert_eq!(provision(&unrelated, parsed.username(), parsed.password().unwrap_or("")).await.status, "unavailable");
+        assert_eq!(provision(&config, &config.db_user, &password).await.status, "invalid");
+    };
+    // Capture assertions so cleanup still runs on regression failures.
+    let outcome = tokio::spawn(result).await;
+    let mut cleanup = PgConnection::connect(&url).await.unwrap();
+    cleanup.execute(format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", config.db_name).as_str()).await.unwrap();
+    cleanup.execute(format!("DROP ROLE IF EXISTS \"{}\"", config.db_user).as_str()).await.unwrap();
+    cleanup.close().await.unwrap();
+    outcome.unwrap();
 }
 
 #[cfg(windows)]
@@ -197,6 +311,7 @@ async fn database_rejects_remote_urls_and_missing_secrets_before_io() {
         assert!(!serde_json::to_string(&result).unwrap().contains("SECRET"));
     }
     config.db_host = "localhost".into();
+    config.schema_version = 1;
     config.password_env = format!("JOBFINDER_MISSING_{}", std::process::id());
     assert_eq!(postgres(Some(&config)).await.status, "missing");
     assert_eq!(migrations(Some(&config)).await.status, "missing");
