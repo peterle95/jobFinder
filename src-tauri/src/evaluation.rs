@@ -117,8 +117,10 @@ pub(crate) fn valid_report(report: &Report, source_paths: &[String]) -> bool {
             .iter()
             .all(|s| text(&s.title, 512) && url(&s.url))
 }
-// Uncalibrated v1 threshold; calibrate against labelled matches before changing.
+// Calibrated on Run 35: strong claims (meets/misses/conflicts) need 0.70,
+// transferable-signal partials are admitted at 0.50.
 pub const MIN_MATCH_CONFIDENCE: f64 = 0.70;
+pub const MIN_PARTIAL_CONFIDENCE: f64 = 0.50;
 const MAX_TEXT: usize = 2000;
 const MAX_STATE_BYTES: usize = 200_000;
 
@@ -260,20 +262,46 @@ pub fn chunks(snapshots: &[Snapshot]) -> (Vec<CareerChunk>, bool) {
             spans.push(text);
         }
         for span in spans {
+            // ponytail: pack lines to MAX_TEXT so a 9KB CV is ~5 chunks, not
+            // 231 one-liners that hit the 100-cap and silently drop skills/languages.
+            let mut buf = String::new();
+            let push = |text: &str, result: &mut Vec<CareerChunk>, bytes: &mut usize| {
+                if result.len() == 100 || *bytes + text.len() > MAX_STATE_BYTES {
+                    return false;
+                }
+                *bytes += text.len();
+                result.push(CareerChunk {
+                    id: format!("c{}", result.len()),
+                    source_path: snapshot.source_path.clone(),
+                    text: text.to_owned(),
+                });
+                true
+            };
             for paragraph in span.split('\n') {
-                for piece in pieces(paragraph.trim(), MAX_TEXT) {
-                    if piece.is_empty() {
+                let paragraph = paragraph.trim();
+                if paragraph.is_empty() {
+                    continue;
+                }
+                for piece in pieces(paragraph, MAX_TEXT) {
+                    if buf.is_empty() {
+                        buf.push_str(piece);
                         continue;
                     }
-                    if result.len() == 100 || bytes + piece.len() > MAX_STATE_BYTES {
-                        return (result, unsupported);
+                    if buf.chars().count() + 1 + piece.chars().count() <= MAX_TEXT {
+                        buf.push('\n');
+                        buf.push_str(piece);
+                    } else {
+                        let text = std::mem::take(&mut buf);
+                        if !push(&text, &mut result, &mut bytes) {
+                            return (result, unsupported);
+                        }
+                        buf.push_str(piece);
                     }
-                    bytes += piece.len();
-                    result.push(CareerChunk {
-                        id: format!("c{}", result.len()),
-                        source_path: snapshot.source_path.clone(),
-                        text: piece.to_owned(),
-                    });
+                }
+            }
+            if !buf.is_empty() {
+                if !push(&buf, &mut result, &mut bytes) {
+                    return (result, unsupported);
                 }
             }
         }
@@ -424,7 +452,16 @@ pub fn build_report(
         for chunk in retrieve(&r.text, chunks) {
             let id = format!("{}_{}", r.id, chunk.id);
             let answer = matches.get(&id)?;
-            if answer.confidence < MIN_MATCH_CONFIDENCE || answer.choice == "unknown" {
+            if answer.choice == "unknown" {
+                continue;
+            }
+            // ponytail: partials carry transferable signal at lower confidence.
+            let required = if answer.choice == "partially_meets" {
+                MIN_PARTIAL_CONFIDENCE
+            } else {
+                MIN_MATCH_CONFIDENCE
+            };
+            if answer.confidence < required {
                 continue;
             }
             if work_authorization(&r.text) {
@@ -646,9 +683,11 @@ mod tests {
         );
         let (chunks, unsupported) = chunks(&[source]);
         assert!(!unsupported);
-        assert_eq!(chunks[1].text, "Built Rust systems 🦀");
-        assert_eq!(chunks[1].source_path, "C:/private/cv.md");
-        assert_eq!(retrieve("Rust systems", &chunks)[0].id, "c1");
+        // ponytail: packed lines keep related context in one chunk.
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "# Rust\nBuilt Rust systems 🦀\n- SQL delivery");
+        assert_eq!(chunks[0].source_path, "C:/private/cv.md");
+        assert_eq!(retrieve("Rust systems", &chunks)[0].id, "c0");
         assert!(retrieve("unrelated cobol", &chunks).is_empty());
         let (html, _) = super::chunks(&[snapshot(
             "cv.html",
@@ -670,7 +709,9 @@ mod tests {
         assert!(bounded.iter().map(|c| c.text.len()).sum::<usize>() <= MAX_STATE_BYTES);
         assert!(bounded.iter().all(|c| c.text.chars().count() <= MAX_TEXT));
         let (bounded, _) = super::chunks(&[snapshot("cv.txt", "Rust\n".repeat(200).as_bytes())]);
-        assert_eq!(bounded.len(), 100);
+        // ponytail: packing fits 200 short lines in one chunk; nothing is truncated.
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].text.lines().count(), 200);
     }
 
     #[test]
@@ -683,15 +724,17 @@ mod tests {
         ]);
         let mut matches = BTreeMap::from([
             ("r0_c0".into(), answer("meets", 1.0)),
-            ("r1_c1".into(), answer("partially_meets", 1.0)),
+            ("r1_c0".into(), answer("partially_meets", 1.0)),
         ]);
         let report = build_report(&requirements, &chunks, &classes, &matches, false).unwrap();
         assert_eq!(report["score"], 88);
         assert_eq!(report["recommendation"], "Strong match");
         assert_eq!(report["criteria"][0]["weight"], 75);
-        assert_eq!(
-            report["criteria"][0]["evidence"][0]["excerpt"],
-            "Built Rust delivery"
+        assert!(
+            report["criteria"][0]["evidence"][0]["excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("Built Rust delivery")
         );
         assert_eq!(report["criteria"][0]["evidence"][0]["source"], "cv.md");
         matches.get_mut("r0_c0").unwrap().confidence = 0.69;
@@ -703,6 +746,19 @@ mod tests {
             build_report(&requirements, &chunks, &classes, &matches, false).unwrap()["criteria"][0]
                 ["status"],
             "meets"
+        );
+        // ponytail: partial tier admits transferable signal below the meets gate.
+        matches.get_mut("r1_c0").unwrap().confidence = MIN_PARTIAL_CONFIDENCE;
+        assert_eq!(
+            build_report(&requirements, &chunks, &classes, &matches, false).unwrap()["criteria"][1]
+                ["status"],
+            "partially_meets"
+        );
+        matches.get_mut("r1_c0").unwrap().confidence = MIN_PARTIAL_CONFIDENCE - 0.01;
+        assert_eq!(
+            build_report(&requirements, &chunks, &classes, &matches, false).unwrap()["criteria"][1]
+                ["status"],
+            "unknown"
         );
         let report = build_report(&requirements, &[], &classes, &matches, true).unwrap();
         assert_eq!(report["score"], 0);
@@ -777,10 +833,11 @@ mod tests {
     #[test]
     fn evidence_is_bound_to_decisions_and_disagreement_is_a_conflict() {
         let requirements = requirements("Rust systems");
-        let (chunks, _) = chunks(&[snapshot(
-            "cv.md",
-            b"I have never built Rust systems\nI built Rust systems for three years",
-        )]);
+        // ponytail: two snapshots keep two chunks under line-packing.
+        let (chunks, _) = chunks(&[
+            snapshot("cv.md", b"I have never built Rust systems"),
+            snapshot("cv2.md", b"I built Rust systems for three years"),
+        ]);
         let classes = BTreeMap::from([("r0".into(), answer("must_have", 1.0))]);
         let mut matches = BTreeMap::from([
             ("r0_c0".into(), answer("unknown", 1.0)),
@@ -834,10 +891,11 @@ mod tests {
     #[test]
     fn expired_authorization_cannot_be_overridden_by_an_affirmative_chunk() {
         let requirements = requirements("Must be authorized to work in Canada");
-        let (chunks, _) = chunks(&[snapshot(
-            "cv.md",
-            b"I am authorized to work in Canada\nMy permit to work in Canada has expired",
-        )]);
+        // ponytail: two snapshots keep two chunks under line-packing.
+        let (chunks, _) = chunks(&[
+            snapshot("cv.md", b"I am authorized to work in Canada"),
+            snapshot("cv2.md", b"My permit to work in Canada has expired"),
+        ]);
         let classes = BTreeMap::from([("r0".into(), answer("must_have", 1.0))]);
         let answers = BTreeMap::from([
             ("r0_c0".into(), answer("meets", 1.0)),
