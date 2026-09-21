@@ -254,6 +254,20 @@ test('shows lifecycle-labelled history and loads only the selected Evaluation', 
   expect(screen.getByLabelText('Run history').textContent).toContain('fake-model');
 });
 
+test('header Local History button navigates to the history section', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluation history' });
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  expect(window.location.hash).toBe('#history');
+  expect(document.getElementById('history')).not.toBeNull();
+});
+
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };

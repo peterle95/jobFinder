@@ -276,7 +276,7 @@ export default function App() {
   }
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Evaluation</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a>{savedConfig && <button type="button" onClick={() => { window.location.hash = 'history'; }}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
         <p>Jev evaluates, OpenCode writes, Rust scores. Your career files stay untouched; selected career text leaves this device for TypeSafe. Scoring is deterministic decision support, never a hiring decision.</p></section>
@@ -315,7 +315,7 @@ export default function App() {
           <p className="notice" role="status">{notice}</p>
         </section>
          <aside className="rail">
-           {savedConfig && <section className="glass history" aria-labelledby="history-title" aria-busy={evalBusy}>
+            {savedConfig && <section className="glass history" id="history" aria-labelledby="history-title" aria-busy={evalBusy}>
              <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop}>Refresh</button></div>
               {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
                 <button type="button" className={evaluation?.id === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => void selectEvaluation(item.id)} disabled={evalBusy || documentBusy} aria-pressed={evaluation?.id === item.id}>
