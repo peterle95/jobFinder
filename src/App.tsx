@@ -4,6 +4,7 @@ import { emit, listen } from '@tauri-apps/api/event';
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
+export const SETTINGS_CHANGED_EVENT = 'jobfinder:settings-changed';
 
 export type Config = {
   schemaVersion?: number;
@@ -116,7 +117,7 @@ function HistoryApp() {
   </main></div>;
 }
 
-export default function App() {
+function SettingsApp() {
   const [config, setConfig] = useState(defaults);
   const [jevKey, setJevKey] = useState('');
   const [adminUser, setAdminUser] = useState('postgres');
@@ -126,16 +127,6 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
-  const [posting, setPosting] = useState('');
-  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
-  const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
-  const [historyOnly] = useState(() => window.location.hash.startsWith('#/history'));
-  const [evalBusy, setEvalBusy] = useState(false);
-  const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
-  const [documentBusy, setDocumentBusy] = useState(false);
-  const [documentNotice, setDocumentNotice] = useState('');
-  const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
-  const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
   const desktop = isTauri();
 
   async function refresh() {
@@ -149,13 +140,16 @@ export default function App() {
     }
   }
 
+  async function notifySettingsChanged() {
+    try {
+      await emit(SETTINGS_CHANGED_EVENT);
+    } catch { /* the main window reloads saved settings manually when the event bridge is unavailable */
+    }
+  }
+
   useEffect(() => {
     if (!desktop) {
       setNotice('Browser preview only. Open the desktop app to save settings and run local checks.');
-      setBusy(false);
-      return;
-    }
-    if (historyOnly) {
       setBusy(false);
       return;
     }
@@ -172,25 +166,10 @@ export default function App() {
       } finally { setBusy(false); }
     }
     void load();
-  }, [desktop, historyOnly]);
-
-  useEffect(() => {
-    if (!desktop || historyOnly) return;
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        unlisten = await listen<{ evaluation_id: string }>(OPEN_EVALUATION_EVENT, event => {
-          void selectEvaluation(event.payload.evaluation_id);
-        });
-      } catch { /* event bridge unavailable outside the desktop runtime */
-      }
-    })();
-    return () => unlisten?.();
-  }, [desktop, historyOnly]);
+  }, [desktop]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (documentBusy) return;
     setBusy(true);
     try {
       if (jevKey) {
@@ -204,14 +183,12 @@ export default function App() {
       if (result.status === 'ready') {
         setSavedConfig(null);
         setSnapshots([]);
-        setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-        setRunEvents([]);
         try { await refresh(); }
         catch { setNotice('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.'); }
         try {
           const saved = await invoke<Loaded>('load_config');
           if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
-          if (saved.config) await notifyHistoryChanged();
+          if (saved.config) { await notifyHistoryChanged(); await notifySettingsChanged(); }
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
         } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
       }
@@ -237,7 +214,7 @@ export default function App() {
       const result = await invoke<Diagnostic>('provision_database', { user: adminUser, password });
       setNotice(result.message);
       await refresh();
-      if (result.status === 'ready') await notifyHistoryChanged();
+      if (result.status === 'ready') { await notifyHistoryChanged(); await notifySettingsChanged(); }
     } catch { setNotice('Database setup could not finish. Start PostgreSQL and retry the one-time administrator prompt.'); }
     finally { setBusy(false); }
   }
@@ -254,6 +231,143 @@ export default function App() {
       setNotice('Selected sources could not be snapshotted. Restore missing files, remove invalid paths, save, and try again.');
     } finally { setBusy(false); }
   }
+
+  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv'>, label: string, placeholder?: string) {
+    return <label>{label}<input required={key !== 'workingDirectory'} value={config[key]} placeholder={placeholder}
+      autoComplete="off" spellCheck={false}
+      onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
+  }
+
+  return <div className="shell">
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="badge">Local workspace - Settings</span></header>
+    <main id="main">
+      <div className="layout">
+        <section className="glass setup" aria-labelledby="setup-title">
+          <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
+          <form onSubmit={save}>
+            <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
+              {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
+              <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
+                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
+              <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+              <label>Jev API key<input type="password" autoComplete="new-password" value={jevKey} onChange={event => setJevKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
+              <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
+            </fieldset>
+            <details><summary>Advanced local settings</summary>
+            <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
+              {textField('workingDirectory', 'OpenCode working directory', 'Automatic app-data directory')}
+              <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
+                <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
+                {textField('dbName', 'Database')}{textField('dbUser', 'User')}
+              </div>
+              <p className="helper">Only loopback PostgreSQL is supported. Setup creates a dedicated role and database; embedded migrations apply automatically.</p>
+            </fieldset>
+            </details>
+            <div className="actions"><button className="primary" disabled={busy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
+          </form>
+          {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
+            <fieldset disabled={busy || !desktop}><legend>One-time PostgreSQL setup</legend>
+              <p className="helper">Install and start PostgreSQL first. Authorize creation of the application role and database using a local superuser. This password is used once and never saved.</p>
+              <label>PostgreSQL administrator<input required autoComplete="username" value={adminUser} onChange={event => setAdminUser(event.target.value)} /></label>
+              <label>Administrator password<input type="password" autoComplete="off" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} /></label>
+              <button type="submit">Create local database</button>
+            </fieldset>
+          </form>}
+          <p className="notice" role="status">{notice}</p>
+        </section>
+         <aside className="rail">
+           {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
+            <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
+            <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
+            <h3>Explicit career materials</h3>
+            {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
+            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
+            {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
+            <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
+          </section>}
+          <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
+            <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
+            <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
+            <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <p>{item.message}</p>
+            </li>)}</ul>
+            <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
+          </section>
+        </aside>
+      </div>
+    </main>
+    <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
+  </div>;
+}
+
+function EvaluationApp() {
+  const [savedConfig, setSavedConfig] = useState<Config | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [posting, setPosting] = useState('');
+  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
+  const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
+  const [evalBusy, setEvalBusy] = useState(false);
+  const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
+  const [documentBusy, setDocumentBusy] = useState(false);
+  const [documentNotice, setDocumentNotice] = useState('');
+  const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
+  const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const desktop = isTauri();
+
+  async function notifyHistoryChanged() {
+    try {
+      await emit(HISTORY_CHANGED_EVENT);
+    } catch { /* the history window refreshes manually when the event bridge is unavailable */
+    }
+  }
+
+  async function loadSavedConfig() {
+    try {
+      const loaded = await invoke<Loaded>('load_config');
+      if (loaded.config) setSavedConfig(loaded.config);
+      else setSavedConfig(null);
+    } catch {
+      setEvalNotice('Saved settings could not be loaded. Open Settings and check access to the app configuration folder.');
+    }
+  }
+
+  useEffect(() => {
+    if (!desktop) {
+      setEvalNotice('Browser preview only. Open the desktop app to run Evaluations.');
+      setBusy(false);
+      return;
+    }
+    async function load() {
+      await loadSavedConfig();
+      setBusy(false);
+    }
+    void load();
+  }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let unlistenOpen: (() => void) | undefined;
+    let unlistenSettings: (() => void) | undefined;
+    (async () => {
+      try {
+        unlistenOpen = await listen<{ evaluation_id: string }>(OPEN_EVALUATION_EVENT, event => {
+          void selectEvaluation(event.payload.evaluation_id);
+        });
+      } catch { /* event bridge unavailable outside the desktop runtime */
+      }
+      try {
+        unlistenSettings = await listen(SETTINGS_CHANGED_EVENT, () => {
+          setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+          setRunEvents([]);
+          setEvalNotice('Settings updated. Enter a job posting, then start the Evaluation against the saved sources.');
+          void loadSavedConfig();
+        });
+      } catch { /* event bridge unavailable outside the desktop runtime */
+      }
+    })();
+    return () => { unlistenOpen?.(); unlistenSettings?.(); };
+  }, [desktop]);
 
   async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
     setEvalBusy(true);
@@ -357,83 +471,25 @@ export default function App() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
-  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv'>, label: string, placeholder?: string) {
-    return <label>{label}<input required={key !== 'workingDirectory'} value={config[key]} placeholder={placeholder}
-      autoComplete="off" spellCheck={false}
-      onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
-  }
-
-  if (historyOnly) return <HistoryApp />;
+  const canStart = !busy && !evalBusy && !documentBusy && desktop && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a>{savedConfig && <button type="button" onClick={() => {
-      invoke('open_history_window').catch(() => setNotice('Local history could not be opened. Restart jobFinder and try again.'));
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button type="button" onClick={() => {
+      invoke('open_settings_window').catch(() => setEvalNotice('Settings could not be opened. Restart jobFinder and try again.'));
+    }}>Settings</button>{savedConfig && <button type="button" onClick={() => {
+      invoke('open_history_window').catch(() => setEvalNotice('Local history could not be opened. Restart jobFinder and try again.'));
     }}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
         <p>Jev evaluates, OpenCode writes, Rust scores. Your career files stay untouched; selected career text leaves this device for TypeSafe. Scoring is deterministic decision support, never a hiring decision.</p></section>
-      <div className="layout">
-        <section className="glass setup" aria-labelledby="setup-title">
-          <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
-          <form onSubmit={save}>
-            <fieldset disabled={busy || !desktop}><legend>Local directories</legend>
-              {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
-              <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
-              <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-              <label>Jev API key<input type="password" autoComplete="new-password" value={jevKey} onChange={event => setJevKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
-              <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
-            </fieldset>
-            <details><summary>Advanced local settings</summary>
-            <fieldset disabled={busy || !desktop}><legend>Local PostgreSQL</legend>
-              {textField('workingDirectory', 'OpenCode working directory', 'Automatic app-data directory')}
-              <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
-                <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
-                {textField('dbName', 'Database')}{textField('dbUser', 'User')}
-              </div>
-              <p className="helper">Only loopback PostgreSQL is supported. Setup creates a dedicated role and database; embedded migrations apply automatically.</p>
-            </fieldset>
-            </details>
-            <div className="actions"><button className="primary" disabled={busy || documentBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
-          </form>
-          {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
-            <fieldset disabled={busy || !desktop}><legend>One-time PostgreSQL setup</legend>
-              <p className="helper">Install and start PostgreSQL first. Authorize creation of the application role and database using a local superuser. This password is used once and never saved.</p>
-              <label>PostgreSQL administrator<input required autoComplete="username" value={adminUser} onChange={event => setAdminUser(event.target.value)} /></label>
-              <label>Administrator password<input type="password" autoComplete="off" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} /></label>
-              <button type="submit">Create local database</button>
-            </fieldset>
-          </form>}
-          <p className="notice" role="status">{notice}</p>
-        </section>
-         <aside className="rail">
-           {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
-            <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
-            <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
-            <h3>Explicit career materials</h3>
-            {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
-            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
-            {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
-            <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
-          </section>}
-          <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
-            <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
-            <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
-            <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
-              <p>{item.message}</p>
-            </li>)}</ul>
-            <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
-          </section>
-          <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
-        </aside>
-      </div>
-       {savedConfig && <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+      <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
+       <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
           <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
+        {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
           autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
-          <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={busy || evalBusy || documentBusy || !desktop || !posting.trim() || savedConfig.careerMaterialPaths.length === 0}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
+          <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
@@ -486,8 +542,17 @@ export default function App() {
              })}
            </section>
          </article>}
-      </section>}
+      </section>
     </main>
     <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
   </div>;
+}
+
+export default function App() {
+  const [historyOnly] = useState(() => window.location.hash.startsWith('#/history'));
+  const [settingsOnly] = useState(() => window.location.hash.startsWith('#/settings'));
+
+  if (historyOnly) return <HistoryApp />;
+  if (settingsOnly) return <SettingsApp />;
+  return <EvaluationApp />;
 }

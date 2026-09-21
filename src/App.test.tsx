@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
+import App, { OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -39,6 +39,7 @@ async function openEvaluationInMain(evaluationId: string) {
 }
 
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
+  window.location.hash = '#/settings';
   let provisioned = false;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
@@ -69,6 +70,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
 });
 
 test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
+  window.location.hash = '#/settings';
   render(<App />);
   expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
   expect(await screen.findByText(checks[4].message)).toBeTruthy();
@@ -79,6 +81,7 @@ test('launches the production setup shell and shows actionable first-run diagnos
 });
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
+  window.location.hash = '#/settings';
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
@@ -103,6 +106,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
 });
 
 test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
+  window.location.hash = '#/settings';
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
@@ -119,6 +123,7 @@ test('reviews the saved source boundary before creating snapshots through the de
 });
 
 test('keeps invalid edits visible and never renders raw bridge errors', async () => {
+  window.location.hash = '#/settings';
   render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: 'relative' } });
@@ -134,6 +139,7 @@ test('keeps invalid edits visible and never renders raw bridge errors', async ()
 });
 
 test('browser preview is explicitly disconnected, with no backend calls or pretend persistence', async () => {
+  window.location.hash = '#/settings';
   vi.mocked(isTauri).mockReturnValue(false);
   render(<App />);
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
@@ -217,6 +223,7 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
 });
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
+  window.location.hash = '#/settings';
   render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
@@ -269,18 +276,67 @@ test('main window loads the Evaluation requested from the history window', async
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
 });
 
-test('header Local History button opens the history window', async () => {
+test('header Settings and Local History buttons open their windows', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks;
     if (command === 'open_history_window') return undefined;
+    if (command === 'open_settings_window') return undefined;
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Saved source boundary' });
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_settings_window'));
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_history_window'));
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
+});
+
+test('main window shows only the Evaluation desk without the settings sections', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
+});
+
+test('settings window emits a settings-changed event after saving', async () => {
+  window.location.hash = '#/settings';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  await waitFor(() => expect(emit).toHaveBeenCalledWith(SETTINGS_CHANGED_EVENT));
+});
+
+test('main window reloads the saved source boundary when settings change', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  const settingsListener = await waitFor(() => {
+    const found = vi.mocked(listen).mock.calls.find(([event]) => event === SETTINGS_CHANGED_EVENT);
+    expect(found).toBeTruthy();
+    return found as unknown as [string, () => void];
+  });
+  settingsListener[1]();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_config'));
 });
 
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
@@ -330,8 +386,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true));
-  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
   await openEvaluationInMain('2');
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
