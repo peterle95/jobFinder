@@ -521,7 +521,7 @@ function EvaluationApp() {
         <p>Jev evaluates, OpenCode writes, Rust scores. Your career files stay untouched; selected career text leaves this device for TypeSafe. Scoring is deterministic decision support, never a hiring decision.</p></section>
       <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
        <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
-          {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3><pre>{evaluation.posting}</pre></section>}
+          {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3></section>}
           <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
         <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"

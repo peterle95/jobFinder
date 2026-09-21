@@ -176,6 +176,8 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByText('Relevant experience - 100%')).toBeTruthy();
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
+  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Senior engineer posting');
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, evaluation_version: 'v1', timeout_ms: null, on_event: {},
     });
@@ -311,7 +313,8 @@ test('main window loads the Evaluation requested from the history window', async
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
   expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Accepted posting');
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
+  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Accepted posting');
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
 });
 
@@ -428,7 +431,8 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
   await openEvaluationInMain('2');
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
+  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
+  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('First posting');
   rejectFirstGeneration(new Error('protected'));
   await screen.findByRole('button', { name: 'Replace cover letter' });
   await openEvaluationInMain('2');
