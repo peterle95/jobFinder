@@ -634,6 +634,30 @@ fn open_history_window(app: AppHandle) -> Result<(), String> {
     ensure_history_window(&app)
 }
 
+// ponytail: focus-or-create keeps one settings window; the webview routes on `#/settings`.
+fn ensure_settings_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("settings") {
+        window.set_focus().map_err(|_| "settings_unavailable")?;
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "settings",
+        tauri::WebviewUrl::App("index.html#/settings".into()),
+    )
+    .title("Settings - jobFinder")
+    .inner_size(860.0, 900.0)
+    .min_inner_size(390.0, 600.0)
+    .build()
+    .map_err(|_| "settings_unavailable")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    ensure_settings_window(&app)
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -670,7 +694,8 @@ fn main() {
             load_evaluation,
             list_evaluations,
             delete_evaluation,
-            open_history_window
+            open_history_window,
+            open_settings_window
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
