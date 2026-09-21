@@ -1,5 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
+import { emit, listen } from '@tauri-apps/api/event';
+
+export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
+export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
 
 export type Config = {
   schemaVersion?: number;
@@ -43,6 +47,75 @@ const defaults: Config = {
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
 };
 
+function HistoryPanel({ history, historyNotice, busy, selectedId, onRefresh, onSelect }: {
+  history: EvaluationHistory[]; historyNotice: string; busy: boolean; selectedId: string | null;
+  onRefresh: () => void; onSelect: (evaluationId: string) => void;
+}) {
+  return <section className="glass history" id="history" aria-labelledby="history-title" aria-busy={busy}>
+    <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={onRefresh} disabled={busy}>Refresh</button></div>
+    {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
+      <button type="button" className={selectedId === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => onSelect(item.id)} disabled={busy} aria-pressed={selectedId === item.id}>
+        <span className="history-title">{item.title || `Evaluation ${item.id}`}</span><span className={`status ${item.lifecycle}`}>{item.lifecycle}</span>
+        <small>{new Date(item.createdAt).toLocaleString()}</small>
+        {item.score !== null && item.recommendation && <span className="history-score">{item.score}/100 - {item.recommendation}</span>}
+      </button>
+    </li>)}</ol> : <p className="helper">No Evaluations saved yet. Start with a new brief below.</p>}
+  </section>;
+}
+
+function HistoryApp() {
+  const desktop = isTauri();
+  const [history, setHistory] = useState<EvaluationHistory[]>([]);
+  const [historyNotice, setHistoryNotice] = useState('Loading local history...');
+  const [busy, setBusy] = useState(true);
+
+  async function refresh() {
+    if (!desktop) {
+      setHistoryNotice('Browser preview only. Open the desktop app to use local history.');
+      setBusy(false);
+      return;
+    }
+    setBusy(true);
+    try {
+      setHistory(await invoke<EvaluationHistory[]>('list_evaluations'));
+      setHistoryNotice('');
+    } catch {
+      setHistoryNotice('Local history is unavailable. Check PostgreSQL and refresh.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+    if (!desktop) return;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      try {
+        unlisten = await listen(HISTORY_CHANGED_EVENT, () => {
+          void refresh();
+        });
+      } catch { /* event bridge unavailable outside the desktop runtime */
+      }
+    })();
+    return () => unlisten?.();
+  }, [desktop]);
+
+  async function openEvaluation(evaluationId: string) {
+    try {
+      await emit(OPEN_EVALUATION_EVENT, { evaluation_id: evaluationId });
+    } catch {
+      setHistoryNotice('The main window could not be reached. Keep the main jobFinder window open and try again.');
+    }
+  }
+
+  if (!desktop) return <div className="shell"><main id="main"><p className="notice" role="status">Browser preview only. Open the desktop app to use local history.</p></main></div>;
+  return <div className="shell"><main id="main">
+    <HistoryPanel history={history} historyNotice={historyNotice} busy={busy} selectedId={null}
+      onRefresh={() => void refresh()} onSelect={(evaluationId) => void openEvaluation(evaluationId)} />
+  </main></div>;
+}
+
 export default function App() {
   const [config, setConfig] = useState(defaults);
   const [jevKey, setJevKey] = useState('');
@@ -56,8 +129,7 @@ export default function App() {
   const [posting, setPosting] = useState('');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
-  const [history, setHistory] = useState<EvaluationHistory[]>([]);
-  const [historyNotice, setHistoryNotice] = useState('');
+  const [historyOnly] = useState(() => window.location.hash.startsWith('#/history'));
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
@@ -70,10 +142,11 @@ export default function App() {
     setDiagnostics(await invoke<Diagnostic[]>('run_diagnostics'));
   }
 
-  async function refreshHistory() {
-    if (!desktop) return;
-    try { setHistory(await invoke<EvaluationHistory[]>('list_evaluations')); setHistoryNotice(''); }
-    catch { setHistoryNotice('Local history is unavailable. Check PostgreSQL and refresh.'); }
+  async function notifyHistoryChanged() {
+    try {
+      await emit(HISTORY_CHANGED_EVENT);
+    } catch { /* the history window refreshes manually when the event bridge is unavailable */
+    }
   }
 
   useEffect(() => {
@@ -82,21 +155,38 @@ export default function App() {
       setBusy(false);
       return;
     }
+    if (historyOnly) {
+      setBusy(false);
+      return;
+    }
     async function load() {
       try {
         const loaded = await invoke<Loaded>('load_config');
-         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
-         else if (loaded.defaults) setConfig(loaded.defaults);
+        if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
+        else if (loaded.defaults) setConfig(loaded.defaults);
         setDiagnostics([loaded.diagnostic]);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
-         await refresh();
-         if (loaded.config) await refreshHistory();
+        await refresh();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
       } finally { setBusy(false); }
     }
     void load();
-  }, [desktop]);
+  }, [desktop, historyOnly]);
+
+  useEffect(() => {
+    if (!desktop || historyOnly) return;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      try {
+        unlisten = await listen<{ evaluation_id: string }>(OPEN_EVALUATION_EVENT, event => {
+          void selectEvaluation(event.payload.evaluation_id);
+        });
+      } catch { /* event bridge unavailable outside the desktop runtime */
+      }
+    })();
+    return () => unlisten?.();
+  }, [desktop, historyOnly]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -114,16 +204,14 @@ export default function App() {
       if (result.status === 'ready') {
         setSavedConfig(null);
         setSnapshots([]);
-         setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+        setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
         setRunEvents([]);
-        setHistory([]);
-        setHistoryNotice('');
         try { await refresh(); }
         catch { setNotice('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.'); }
         try {
           const saved = await invoke<Loaded>('load_config');
-           if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
-           if (saved.config) await refreshHistory();
+          if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
+          if (saved.config) await notifyHistoryChanged();
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
         } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
       }
@@ -149,7 +237,7 @@ export default function App() {
       const result = await invoke<Diagnostic>('provision_database', { user: adminUser, password });
       setNotice(result.message);
       await refresh();
-      if (result.status === 'ready') await refreshHistory();
+      if (result.status === 'ready') await notifyHistoryChanged();
     } catch { setNotice('Database setup could not finish. Start PostgreSQL and retry the one-time administrator prompt.'); }
     finally { setBusy(false); }
   }
@@ -174,8 +262,8 @@ export default function App() {
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
-       setEvaluation(result);
-       await refreshHistory();
+      setEvaluation(result);
+      await notifyHistoryChanged();
       const latestRun = result.runs.at(-1);
       setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
@@ -275,8 +363,12 @@ export default function App() {
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
   }
 
+  if (historyOnly) return <HistoryApp />;
+
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a>{savedConfig && <button type="button" onClick={() => { window.location.hash = 'history'; }}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a>{savedConfig && <button type="button" onClick={() => {
+      invoke('open_history_window').catch(() => setNotice('Local history could not be opened. Restart jobFinder and try again.'));
+    }}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
     <main id="main">
       <section className="intro"><p className="eyebrow">A clearer next move</p><h1>Your workspace.<br />Ready at your pace.</h1>
         <p>Jev evaluates, OpenCode writes, Rust scores. Your career files stay untouched; selected career text leaves this device for TypeSafe. Scoring is deterministic decision support, never a hiring decision.</p></section>
@@ -315,16 +407,6 @@ export default function App() {
           <p className="notice" role="status">{notice}</p>
         </section>
          <aside className="rail">
-            {savedConfig && <section className="glass history" id="history" aria-labelledby="history-title" aria-busy={evalBusy}>
-             <div className="section-heading"><div><p className="eyebrow">Local history</p><h2 id="history-title">Evaluation history</h2></div><button type="button" onClick={() => void refreshHistory()} disabled={evalBusy || !desktop}>Refresh</button></div>
-              {historyNotice ? <p className="history-notice" role="status">{historyNotice}</p> : history.length ? <ol className="history-list">{history.map(item => <li key={item.id}>
-                <button type="button" className={evaluation?.id === item.id ? 'history-entry selected' : 'history-entry'} onClick={() => void selectEvaluation(item.id)} disabled={evalBusy || documentBusy} aria-pressed={evaluation?.id === item.id}>
-                  <span className="history-title">{item.title || `Evaluation ${item.id}`}</span><span className={`status ${item.lifecycle}`}>{item.lifecycle}</span>
-                 <small>{new Date(item.createdAt).toLocaleString()}</small>
-                  {item.score !== null && item.recommendation && <span className="history-score">{item.score}/100 - {item.recommendation}</span>}
-                </button>
-               </li>)}</ol> : <p className="helper">No Evaluations saved yet. Start with a new brief below.</p>}
-           </section>}
            {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
             <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
             <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>

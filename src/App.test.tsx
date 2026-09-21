@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import App, { type Config, type Diagnostic } from './App';
+import { emit, listen } from '@tauri-apps/api/event';
+import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
+vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
 const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
@@ -25,7 +27,16 @@ beforeEach(() => {
     throw new Error('Unexpected command');
   });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); window.location.hash = ''; });
+
+async function openEvaluationInMain(evaluationId: string) {
+  const call = await waitFor(() => {
+    const found = vi.mocked(listen).mock.calls.find(([event]) => event === OPEN_EVALUATION_EVENT);
+    expect(found).toBeTruthy();
+    return found as unknown as [string, (event: { payload: { evaluation_id: string } }) => void];
+  });
+  call[1]({ payload: { evaluation_id: evaluationId } });
+}
 
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
   let provisioned = false;
@@ -218,54 +229,58 @@ test('does not report a failed save when only the subsequent checks fail', async
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
-test('shows lifecycle-labelled history and loads only the selected Evaluation', async () => {
+test('history window lists Evaluations and asks the main window to load the selected one', async () => {
   const accepted = { id: '1', title: 'Accepted posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
   const incomplete = { id: '2', title: 'Incomplete posting', lifecycle: 'incomplete', createdAt: '2026-09-08T12:00:00Z', score: null, recommendation: null };
   const cancelled = { id: '3', title: 'Cancelled posting', lifecycle: 'cancelled', createdAt: '2026-09-07T12:00:00Z', score: null, recommendation: null };
   const failed = { id: '4', title: 'Failed posting', lifecycle: 'failed', createdAt: '2026-09-06T12:00:00Z', score: null, recommendation: null };
   const active = { id: '5', title: 'Active posting', lifecycle: 'submitted', createdAt: '2026-09-05T12:00:00Z', score: null, recommendation: null };
-  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
-  const acceptedLoaded = { ...accepted, posting: 'Accepted posting', acceptedReport, snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'accepted-model', effort: 'low' }], documents: [] };
-  const loaded = { ...incomplete, posting: 'Incomplete posting', acceptedReport: null, snapshots: [], runs: [{ id: '2', lifecycle: 'incomplete', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' }], documents: [] };
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks;
+  vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'list_evaluations') return [accepted, incomplete, cancelled, failed, active];
-    if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1' ? acceptedLoaded : loaded;
     throw new Error('Unexpected command');
   });
+  window.location.hash = '#/history';
   render(<App />);
   expect(await screen.findByRole('heading', { name: 'Evaluation history' })).toBeTruthy();
   for (const lifecycle of ['accepted', 'incomplete', 'cancelled', 'failed', 'submitted']) {
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
+  await waitFor(() => expect(emit).toHaveBeenCalledWith(OPEN_EVALUATION_EVENT, { evaluation_id: '1' }));
+  expect(invoke).not.toHaveBeenCalledWith('load_evaluation', expect.anything());
+});
+
+test('main window loads the Evaluation requested from the history window', async () => {
+  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const acceptedLoaded = { id: '1', title: 'Accepted posting', posting: 'Accepted posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', acceptedReport, snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'accepted-model', effort: 'low' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return acceptedLoaded;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
   expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Accepted posting');
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
-  fireEvent.click(screen.getByRole('button', { name: /incomplete posting/i }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '2' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
-  expect(screen.queryByLabelText('Accepted report')).toBeNull();
-  expect(screen.queryByText('Accepted excerpt.')).toBeNull();
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('Incomplete posting');
-  expect(screen.getByLabelText('Run history').textContent).toContain('fake-model');
 });
 
-test('header Local History button navigates to the history section', async () => {
+test('header Local History button opens the history window', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
-    if (command === 'list_evaluations') return [];
+    if (command === 'open_history_window') return undefined;
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluation history' });
+  await screen.findByRole('heading', { name: 'Saved source boundary' });
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
-  expect(window.location.hash).toBe('#history');
-  expect(document.getElementById('history')).not.toBeNull();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_history_window'));
+  expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
 
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
@@ -297,8 +312,8 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluation history' });
-  fireEvent.click(screen.getByRole('button', { name: /first posting/i }));
+  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
@@ -315,15 +330,14 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
-  await waitFor(() => expect((screen.getByRole('button', { name: /second posting/i }) as HTMLButtonElement).disabled).toBe(true));
-  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
+  await openEvaluationInMain('2');
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('First posting');
   rejectFirstGeneration(new Error('protected'));
   await screen.findByRole('button', { name: 'Replace cover letter' });
-  fireEvent.click(screen.getByRole('button', { name: /second posting/i }));
+  await openEvaluationInMain('2');
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();

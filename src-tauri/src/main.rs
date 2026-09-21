@@ -12,6 +12,7 @@ use setup::{Config, Diagnostic, Loaded, Store};
 use std::sync::Mutex;
 use tauri::ipc::Channel;
 use tauri::Manager;
+use tauri::AppHandle;
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -609,6 +610,30 @@ async fn delete_evaluation(
     result
 }
 
+// ponytail: focus-or-create keeps one history window; the webview routes on `#/history`.
+fn ensure_history_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("history") {
+        window.set_focus().map_err(|_| "history_unavailable")?;
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "history",
+        tauri::WebviewUrl::App("index.html#/history".into()),
+    )
+    .title("Local History - jobFinder")
+    .inner_size(560.0, 740.0)
+    .min_inner_size(390.0, 600.0)
+    .build()
+    .map_err(|_| "history_unavailable")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_history_window(app: AppHandle) -> Result<(), String> {
+    ensure_history_window(&app)
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -644,7 +669,8 @@ fn main() {
             save_generated_document,
             load_evaluation,
             list_evaluations,
-            delete_evaluation
+            delete_evaluation,
+            open_history_window
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -693,6 +719,17 @@ mod tests {
     fn zero_timeout_is_rejected_before_any_evaluation_is_created() {
         assert_eq!(validate_timeout(Some(0)).unwrap_err().code, "invalid");
         assert!(validate_timeout(None).is_ok());
+    }
+
+    #[test]
+    fn history_window_opens_once_and_refocuses() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        ensure_history_window(&app.handle()).unwrap();
+        assert!(app.get_webview_window("history").is_some());
+        ensure_history_window(&app.handle()).unwrap();
+        assert!(app.get_webview_window("history").is_some());
     }
 
     #[test]
