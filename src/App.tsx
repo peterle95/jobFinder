@@ -58,6 +58,50 @@ const defaults: Config = {
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
 };
 
+function criterionExplanation(criterion: Criterion) {
+  if (criterion.qualification) {
+    const origin = criterion.qualification.source === 'remembered' ? 'Your saved answer says' : 'You confirmed';
+    return `${origin} you ${criterion.qualification.verdict === 'have' ? 'have' : 'do not have'} this qualification. This result is based on your answer.`;
+  }
+  // Translate the engine's stock wording for saved reports as well as new ones.
+  if (!criterion.rationale.startsWith('Selected career material')) return criterion.rationale;
+  return ({
+    meets: 'The evaluator judged the cited material to show that you meet the whole requirement.',
+    partially_meets: 'The evaluator found related experience, but judged it insufficient to confirm the whole requirement. Check the passage for the skills, scope, or level of experience requested.',
+    misses: 'The evaluator found an explicit statement in the cited material that you do not meet this requirement. Missing information alone does not count as a failure.',
+    conflicts: 'The evaluator found contradictory evidence about this requirement, so it could not give a consistent result.',
+    unknown: 'The evaluator could not find enough clear evidence to decide. This does not mean you lack the qualification.',
+  } as Record<string, string>)[criterion.status] ?? criterion.rationale;
+}
+
+function EvidencePassage({ item, requirement }: { item: Evidence; requirement: string }) {
+  const words = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}+#.]+/gu) ?? []).map(word => word.replace(/\.+$/, ''));
+  const terms = new Set(words(requirement).filter(word => word.length > 2 && ![
+    'the', 'and', 'with', 'for', 'you', 'your', 'our', 'are', 'have', 'has', 'this', 'that',
+    'experience', 'strong', 'knowledge', 'required', 'ability',
+  ].includes(word)));
+  const readable = (item.excerpt ?? '')
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+>]\s+)/gm, '')
+    .replace(/[*`]/g, '').trim();
+  // ponytail: keyword-ranked reading aid, not a second verdict; the full passage stays available for context and synonyms.
+  const passages = readable.split(/\n+|(?<=[.!?])\s+(?=[\p{Lu}\d])/u).map(text => text.trim()).filter(Boolean);
+  const ranked = passages.map((text, index) => ({ text, index, matches: new Set(words(text).filter(word => terms.has(word))).size }));
+  const matching = ranked.filter(passage => passage.matches > 0);
+  const preview = (matching.length ? matching : ranked).sort((a, b) => b.matches - a.matches || a.index - b.index)
+    .slice(0, 3).sort((a, b) => a.index - b.index);
+  return <li>
+    <p className="evidence-source"><strong>{item.kind === 'local' ? item.source.split(/[\\/]/).pop() : item.source}</strong><span className="helper">{item.kind === 'local' ? 'Career material' : 'External source'}</span></p>
+    {item.excerpt && <>
+      <p className="helper">{matching.length ? 'Passages mentioning this requirement' : 'Source passage preview'} · shortened for readability</p>
+      <blockquote>{preview.map(({ text, index }) => <p key={index}>{text.length > 360 ? `${text.slice(0, 360).replace(/\s+\S*$/, '')}…` : text}</p>)}</blockquote>
+      <details><summary>View full cited passage and source</summary><p className="helper">{item.source}</p><blockquote className="original-excerpt">{item.excerpt}</blockquote></details>
+    </>}
+    {item.url && <a href={item.url}>{item.url}</a>}
+  </li>;
+}
+
 function HistoryPanel({ history, historyNotice, busy, selectedId, onRefresh, onSelect }: {
   history: EvaluationHistory[]; historyNotice: string; busy: boolean; selectedId: string | null;
   onRefresh: () => void; onSelect: (evaluationId: string) => void;
@@ -722,21 +766,23 @@ function EvaluationApp() {
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
             <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
                <small>Evaluation {evaluation.lifecycle} - Run {reportRun?.id} {reportRun?.lifecycle} - {reportRun?.model} - {reportRun?.effort}</small></div></div>
-          <h3>Criteria & traceable evidence</h3>
+          <h3>Requirements & why they match</h3>
+          <p className="criteria-guide">Each percentage is a requirement’s share of the overall score, not the evaluator’s confidence. Meets earns full points; partially meets earns half; other results earn no points.</p>
+          <details className="assessment-guide"><summary>How are these results decided?</summary>
+            <p>The evaluator compares each requirement with passages from your selected career materials. Direct evidence can support “Meets”; related but incomplete evidence can support “Partially meets”. An explicit shortfall is “Misses”, contradictory evidence is “Conflicts”, and insufficient evidence is “Unknown”. Your confirmed or remembered answers take priority.</p>
+            <p>The excerpts below help you review the decision. Previews are selected by matching words, not a separate assessment. The evaluator records a verdict for the full cited passage; it does not identify exactly which part of a requirement is missing.</p>
+          </details>
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
-            <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+            <div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
             {criterion.qualification && <span className="badge">{criterion.qualification.source === 'remembered' ? 'remembered' : 'confirmed by you'}</span>}
             {criterion.suggestion && <div>
               <span className="badge">suggested from memory — confirm</span>
               <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {criterion.suggestion.verdict === 'have' ? 'Have' : 'Have not'}</p>
               {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
             </div>}
-            <p>{criterion.rationale}</p>
-            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
-              <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>
-              {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
-              {item.url && <a href={item.url}>{item.url}</a>}
-            </li>)}</ul> : <p className="helper">{criterion.qualification ? 'Resolved from your verdict; no source excerpt is claimed.' : 'Unknown: no supporting excerpt available. This is not negative evidence.'}</p>}
+            <p className="criterion-explanation"><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
+            <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? 0.5 : 0)} / {criterion.weight} possible points</strong>.</p>
+            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <EvidencePassage key={position} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
           </li>)}</ul>
           {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>

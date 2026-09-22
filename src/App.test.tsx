@@ -422,9 +422,10 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(start.disabled).toBe(false);
   fireEvent.click(start);
   expect(await screen.findByText('Strong match')).toBeTruthy();
-  expect(screen.getByText('Relevant experience - 100%')).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Relevant experience' })).toBeTruthy();
+  expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
-  expect(screen.getByText('Frozen excerpt.')).toBeTruthy();
+  expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
   expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Senior engineer posting');
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
@@ -440,6 +441,58 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
   });
+
+test('explains requirement weights and verdicts with readable previews and intact source context', async () => {
+  const excerpt = '# ABOUT ME\nContact: personal@example.com\nI enjoy hiking.\n# WORK EXPERIENCE\n- Built **TypeScript** and React interfaces.\n- Integrated [RESTful APIs](https://example.com) with Node.js.\n- No distributed systems experience.\n' + 'Unrelated background. '.repeat(40);
+  const titles = ['Strong experience with TypeScript and modern frontend development', 'Experience building RESTful APIs and distributed systems', 'Distributed systems experience', 'German B2', 'Conflicting experience'];
+  const criteria = ['meets', 'partially_meets', 'misses', 'unknown', 'conflicts'].map((status, index) => ({
+    title: titles[index], weight: index < 2 ? 19 : 20, status,
+    rationale: 'Selected career material contains evidence relevant to this requirement.',
+    evidence: status === 'unknown' ? [] : [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt, url: null }],
+  }));
+  const report = { score: 30, recommendation: 'Weak match', criteria: [...criteria, {
+    title: 'Accessible interfaces', weight: 2, status: 'partially_meets', rationale: 'The portfolio shows related work.',
+    evidence: [{ kind: 'external', source: 'Portfolio', excerpt: 'Built inclusive products.', url: 'https://example.com' }],
+  }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const original = JSON.stringify(report);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') return { id: '1', posting: 'Requirements', lifecycle: 'accepted', createdAt: 'now',
+      acceptedReport: report, snapshots: [], runs: [], documents: [] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  await screen.findByRole('heading', { name: 'Requirements & why they match' });
+  const row = (title: string) => screen.getByRole('heading', { name: title }).closest('li')!;
+  const meets = row(titles[0]);
+  expect(within(meets).getByText('19%').parentElement?.textContent).toBe('19% of overall score');
+  expect(within(meets).getByText('19 / 19 possible points')).toBeTruthy();
+  expect(within(meets).getByText(/meet the whole requirement/)).toBeTruthy();
+  expect(meets.querySelector('blockquote')?.textContent).toBe('Built TypeScript and React interfaces.');
+  expect(within(meets).getByText('cv.md')).toBeTruthy();
+  const details = meets.querySelector('details')!;
+  expect(details.open).toBe(false);
+  fireEvent.click(within(meets).getByText('View full cited passage and source'));
+  expect(details.open).toBe(true);
+  expect(details.querySelector('blockquote')?.textContent).toBe(excerpt);
+  expect(within(details).getByText(config.careerMaterialPaths[0])).toBeTruthy();
+  const partial = row(titles[1]);
+  expect(within(partial).getByText('9.5 / 19 possible points')).toBeTruthy();
+  expect(within(partial).getByText(/insufficient to confirm the whole requirement/)).toBeTruthy();
+  expect(partial.querySelector('blockquote')?.textContent).toBe('Integrated RESTful APIs with Node.js.No distributed systems experience.');
+  expect(within(row(titles[2])).getByText(/Missing information alone does not count as a failure/)).toBeTruthy();
+  expect(row(titles[2]).querySelector('blockquote')?.textContent).toBe('No distributed systems experience.');
+  expect(within(row(titles[3])).getByText(/This does not mean you lack the qualification/)).toBeTruthy();
+  expect(row(titles[3]).querySelector('blockquote')).toBeNull();
+  expect(within(row(titles[4])).getByText(/contradictory evidence/)).toBeTruthy();
+  for (const title of titles.slice(2)) expect(within(row(title)).getByText('0 / 20 possible points')).toBeTruthy();
+  const external = row('Accessible interfaces');
+  expect(within(external).getByText(/Source passage preview/)).toBeTruthy();
+  expect(within(external).getByText(/The portfolio shows related work/)).toBeTruthy();
+  expect(within(external).getByRole('link').getAttribute('href')).toBe('https://example.com');
+  expect(JSON.stringify(report)).toBe(original);
+});
 
 test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s report', async version => {
   const criterion = { title: 'German B2', weight: 100, status: 'meets', rationale: 'Your saved verdict resolves this requirement.',
@@ -648,7 +701,7 @@ test('main window loads the Evaluation requested from the history window', async
   await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
-  expect(screen.getByText('Accepted excerpt.')).toBeTruthy();
+  expect(screen.getAllByText('Accepted excerpt.').length).toBe(2);
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
   expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Accepted posting');
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
