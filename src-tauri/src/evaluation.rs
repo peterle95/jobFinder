@@ -13,8 +13,8 @@ pub mod filter;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Version {
-    #[default]
     V1,
+    #[default]
     V2,
 }
 

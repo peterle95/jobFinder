@@ -428,7 +428,7 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
   expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Senior engineer posting');
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, evaluation_version: 'v1', timeout_ms: null, on_event: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, evaluation_version: 'v2', timeout_ms: null, on_event: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
