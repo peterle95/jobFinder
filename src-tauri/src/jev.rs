@@ -178,7 +178,7 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
         "failure" | "rate_limit" => return Err(("unavailable", None)),
         "malformed" => return Err(("malformed_output", None)),
         "incomplete" => return Err(("incomplete_output", None)),
-        "success" | "low_confidence" => {}
+        "success" | "low_confidence" | "classification_mix" => {}
         _ => return Err(("invalid_fake_mode", None)),
     }
     let answers: BTreeMap<_, _> = batch
@@ -186,9 +186,14 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
         .iter()
         .map(|(id, q)| {
             let choice = if q.criteria.contains_key("must_have") {
-                "must_have".to_owned()
+                if mode == "classification_mix" {
+                    match id.as_str() {
+                        "r0" => "responsibility", "r2" => "nice_to_have",
+                        "r3" => "context", "r4" => "not_requirement", _ => "must_have",
+                    }
+                } else { "must_have" }.to_owned()
             } else if q.criteria.contains_key("meets") {
-                "meets".to_owned()
+                if mode == "classification_mix" { "unknown" } else { "meets" }.to_owned()
             } else if q.criteria.contains_key("explicit") {
                 "unknown".into()
             } else {
@@ -352,7 +357,7 @@ where
     publish(event(RunEventDetail::Started));
     let mut diagnostics = Vec::new();
     let work = async {
-        let requirements = if version == evaluation::Version::V2 {
+        let mut requirements = if version == evaluation::Version::V2 {
             let (requirements, filter) = evaluation::filter::prepare(posting);
             diagnostics.push(RunDiagnostic {
                 stream: "requirement_filter",
@@ -401,6 +406,10 @@ where
             });
             model = response.model;
             classes = response.answers;
+            if version == evaluation::Version::V2 {
+                // The same subset reaches matching, weights, reports, and remembered qualifications.
+                requirements.retain(|r| matches!(classes[&r.id].choice.as_str(), "must_have" | "nice_to_have"));
+            }
             publish(event(RunEventDetail::Activity {
                 timestamp: 0,
                 activity: "classified",
@@ -720,6 +729,47 @@ mod tests {
             &BTreeMap::new(), None, receiver, |_| {}, Some("failure".into())).await;
         assert_eq!(empty.resolved_model.as_deref(), Some("not_called"));
         assert_eq!(empty.report.unwrap()["recommendation"], "Insufficient evidence");
+    }
+
+    #[tokio::test]
+    async fn v2_matches_only_classified_qualifications_and_preserves_corrections() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        // Unknown headings/wording pass the local filter; provider classifications decide eligibility.
+        let posting = "Build Rust services\nDu bist fit in Rust\nRust wäre ein Plus\nA Rust team\nContact Rust recruiting";
+        let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+            content: b"Rust".to_vec(), byte_length: 4, modified_unix_ms: None }];
+        for version in [evaluation::Version::V1, evaluation::Version::V2] {
+            let (_sender, receiver) = watch::channel(false);
+            // Remembering a duty must not resurrect it as a V2 Criterion.
+            let remembered = BTreeMap::from([("build rust services".into(), Have)]);
+            let result = evaluate_with_mode(posting, &snapshots, version, &remembered, None, receiver,
+                |_| {}, Some("classification_mix".into())).await;
+            assert_eq!(result.lifecycle, "completed");
+            let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
+            assert_eq!(matching["answers"].as_object().unwrap().len(), if version == evaluation::Version::V2 { 2 } else { 3 });
+            let report = result.report.unwrap();
+            if version == evaluation::Version::V1 {
+                assert_eq!(report["criteria"].as_array().unwrap().len(), 3);
+                continue;
+            }
+            assert!(matching["answers"].get("r0_c0").is_none());
+            assert!(matching["answers"].get("r1_c0").is_some());
+            assert!(matching["answers"].get("r2_c0").is_some());
+            assert_eq!(report["criteria"].as_array().unwrap().len(), 2);
+            assert_eq!(report["uncertainty"], json!(["Du bist fit in Rust", "Rust wäre ein Plus"]));
+            assert_eq!(report["criteria"][0]["weight"], 75);
+            assert_eq!(report["criteria"][1]["weight"], 25);
+            let corrected = evaluation::recalculate_report(&report, &[
+                evaluation::Confirmation { criterion_index: 0, verdict: Have },
+                evaluation::Confirmation { criterion_index: 1, verdict: HaveNot },
+            ], &["cv.md".into()]).unwrap();
+            assert_eq!(corrected["score"], 75);
+            assert_eq!(corrected["criteria"][0]["status"], "meets");
+            assert_eq!(corrected["criteria"][1]["status"], "misses");
+            assert_eq!(corrected["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+            assert_eq!(corrected["actions"], json!([]));
+            assert_eq!(report["score"], 0);
+        }
     }
 
     #[tokio::test]

@@ -362,7 +362,7 @@ function RequirementFilterPanel({ filter }: { filter: RequirementFilter }) {
   return <section aria-label="V2 requirement filter">
     <h3>V2: CV-relevant requirements</h3>
     <p>{included.length} retained for Jev · {excluded.length} excluded</p>
-    <p className="helper">Local filter: {filter.algorithm}. Jev classifies the retained items before comparing requirements with your frozen career materials. Missing CV keywords do not remove a requirement.</p>
+    <p className="helper">Local filter: {filter.algorithm}. Jev classifies the retained items; only required or preferred qualifications are compared with your frozen career materials. Responsibilities are not scored. Missing CV keywords do not remove a requirement.</p>
     {filter.truncated && <p role="alert">Only the first 2,048 posting segments were inspected. Shorten the posting to evaluate the remaining text.</p>}
     {included.length ? list(included) : <p>No CV-relevant requirements retained. This cannot produce a meaningful match score.</p>}
     {excluded.length > 0 && <details><summary>Excluded items and reasons ({excluded.length})</summary>{list(excluded)}</details>}
@@ -700,7 +700,7 @@ function EvaluationApp() {
             <button type="button" aria-pressed={evaluationVersion === 'v2'} className={evaluationVersion === 'v2' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v2')}>V2 — CV-relevant only</button>
           </div>
           <p className="helper">{evaluationVersion === 'v2'
-            ? 'V2 filters company background, benefits, application instructions, and duplicates before Jev. Retained and excluded items appear below when you start. Evidence thresholds and scoring stay the same.'
+            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / have-not corrections remain available.'
             : 'V1 sends the original posting segments to Jev for classification.'} Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}

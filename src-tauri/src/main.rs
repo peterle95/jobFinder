@@ -280,7 +280,7 @@ async fn execute_evaluation(
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: {}classify up to 64 posting segments; match top-6 of up to 100 frozen text chunks; host evidence, confidence >= 0.70 (partial >= 0.50), weights 3/1/1. Selected snapshots: {}.", version.prompt_version(), if version == evaluation::Version::V2 { "cv-relevance.v2 local filter first (up to 2048 segments, exclude context and duplicates); " } else { "" }, evaluation.snapshots.len());
+    let prompt = format!("{}: {}classify up to 64 posting segments; match top-6 of up to 100 frozen text chunks; host evidence, confidence >= 0.70 (partial >= 0.50). Selected snapshots: {}.", version.prompt_version(), if version == evaluation::Version::V2 { "cv-relevance.v2 English/German local filter first (up to 2048 segments, exclude duties, context and duplicates); match and score only must_have/nice_to_have classifications with weights 3/1; " } else { "weights 3/1/1; " }, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
