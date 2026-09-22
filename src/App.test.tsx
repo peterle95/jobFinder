@@ -96,6 +96,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
+    if (command === 'list_remembered_qualifications') return [];
     return checks;
   });
   render(<App />);
@@ -145,6 +146,100 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalled();
+});
+
+test('Settings lists every Remembered Qualification and removes only the selected entry durably', async () => {
+  window.location.hash = '#/settings';
+  let qualifications = [
+    { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' },
+    { normalizedStatement: 'rust systems', verdict: 'have_not', updatedAt: '2026-09-22 09:15:00+00' },
+  ];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_remembered_qualifications') return qualifications;
+    if (command === 'delete_remembered_qualification') {
+      qualifications = qualifications.filter(item => item.normalizedStatement !== (args as { statement: string }).statement);
+      return;
+    }
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText('german b2');
+  const rows = panel.getAllByRole('listitem');
+  expect(rows).toHaveLength(2);
+  expect(within(rows[0]).getByText('Have')).toBeTruthy();
+  expect(within(rows[0]).getByText('2026-09-21')).toBeTruthy();
+  expect(within(rows[1]).getByText('Have not')).toBeTruthy();
+  expect(within(rows[1]).getByText('2026-09-22')).toBeTruthy();
+  expect(panel.queryByRole('textbox')).toBeNull();
+  fireEvent.click(panel.getByRole('button', { name: 'Remove german b2' }));
+  await waitFor(() => expect(panel.queryByText('german b2')).toBeNull());
+  expect(invoke).toHaveBeenCalledWith('delete_remembered_qualification', { statement: 'german b2' });
+  expect(panel.getByText('rust systems')).toBeTruthy();
+  view.unmount();
+  render(<App />);
+  await screen.findByText('rust systems');
+  expect(screen.queryByText('german b2')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove rust systems' }));
+  expect(await screen.findByText('No Remembered Qualifications saved yet.')).toBeTruthy();
+});
+
+test('Settings recovers a failed qualification load and refreshes newly remembered entries', async () => {
+  window.location.hash = '#/settings';
+  let available = false;
+  let qualifications: { normalizedStatement: string; verdict: string; updatedAt: string }[] = [];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_remembered_qualifications') {
+      if (!available) throw new Error('postgres://user:SECRET@localhost/db');
+      return qualifications;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText('Remembered Qualifications could not be loaded. Check PostgreSQL and refresh.');
+  expect(screen.queryByText('No Remembered Qualifications saved yet.')).toBeNull();
+  expect(document.body.textContent).not.toContain('SECRET');
+  available = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await screen.findByText('No Remembered Qualifications saved yet.');
+  qualifications = [{ normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' }];
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await screen.findByText('german b2')).toBeTruthy();
+  expect(screen.queryByText(/could not be loaded/)).toBeNull();
+});
+
+test('Settings waits for qualification removal, preserves failed entries, and allows retry', async () => {
+  window.location.hash = '#/settings';
+  let rejectRemoval: (error: Error) => void = () => {};
+  let fail = true;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_remembered_qualifications') return [{ normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' }];
+    if (command === 'delete_remembered_qualification') {
+      if (fail) return new Promise((_, reject) => { rejectRemoval = reject; });
+      return;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  const remove = await screen.findByRole('button', { name: 'Remove german b2' });
+  fireEvent.click(remove);
+  expect(screen.getByText('german b2')).toBeTruthy();
+  expect((remove as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => rejectRemoval(new Error('postgres://user:SECRET@localhost/db')));
+  await screen.findByText('Remembered Qualification could not be removed. Check PostgreSQL and try again.');
+  expect(screen.getByText('german b2')).toBeTruthy();
+  expect(document.body.textContent).not.toContain('SECRET');
+  expect((remove as HTMLButtonElement).disabled).toBe(false);
+  fail = false;
+  fireEvent.click(remove);
+  await screen.findByText('No Remembered Qualifications saved yet.');
 });
 
 test('confirmations share pending choices, undo, survive save failure, and recalculate into a linked Run', async () => {

@@ -33,6 +33,7 @@ type RequirementFilter = {
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
 type Verdict = 'have' | 'have_not';
+type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you' } };
 type Report = {
@@ -123,6 +124,46 @@ function HistoryApp() {
     <HistoryPanel history={history} historyNotice={historyNotice} busy={busy} selectedId={null}
       onRefresh={() => void refresh()} onSelect={(evaluationId) => void openEvaluation(evaluationId)} />
   </main></div>;
+}
+
+function RememberedQualificationsPanel() {
+  const [qualifications, setQualifications] = useState<RememberedQualification[] | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [notice, setNotice] = useState('Loading Remembered Qualifications...');
+
+  async function refresh() {
+    setBusy(true);
+    try {
+      setQualifications(await invoke<RememberedQualification[]>('list_remembered_qualifications'));
+      setNotice('');
+    } catch {
+      setNotice('Remembered Qualifications could not be loaded. Check PostgreSQL and refresh.');
+    } finally { setBusy(false); }
+  }
+
+  useEffect(() => { void refresh(); }, []);
+
+  async function remove(statement: string) {
+    setBusy(true);
+    try {
+      await invoke('delete_remembered_qualification', { statement });
+      setQualifications(previous => previous?.filter(item => item.normalizedStatement !== statement) ?? null);
+      setNotice('Remembered Qualification removed. Subsequent Evaluations will no longer use it.');
+    } catch {
+      setNotice('Remembered Qualification could not be removed. Check PostgreSQL and try again.');
+    } finally { setBusy(false); }
+  }
+
+  return <section className="glass" aria-labelledby="qualifications-title" aria-busy={busy}>
+    <div className="section-heading"><h2 id="qualifications-title">Remembered Qualifications</h2><button type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button></div>
+    <p className="helper">These verdicts apply to future Evaluations. To change a verdict, confirm it again from an Evaluation.</p>
+    {notice && <p role="status">{notice}</p>}
+    {qualifications && (qualifications.length ? <ul className="criteria">{qualifications.map(item => <li className="criterion" key={item.normalizedStatement}>
+      <p className="source-path">{item.normalizedStatement}</p>
+      <div className="actions"><span className="badge">{item.verdict === 'have' ? 'Have' : 'Have not'}</span><time dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
+        <button type="button" aria-label={`Remove ${item.normalizedStatement}`} disabled={busy} onClick={() => void remove(item.normalizedStatement)}>Remove</button></div>
+    </li>)}</ul> : <p className="helper">No Remembered Qualifications saved yet.</p>)}
+  </section>;
 }
 
 function SettingsApp() {
@@ -303,6 +344,7 @@ function SettingsApp() {
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
         </aside>
+        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} />}
       </div>
     </main>
     <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
