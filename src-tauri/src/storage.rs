@@ -649,7 +649,7 @@ pub async fn recalculate_evaluation(
     let paths = evaluation.snapshots.iter().map(|s| s.source_path.clone()).collect::<Vec<_>>();
     let normalization_started = std::time::Instant::now();
     let report = crate::evaluation::recalculate_report(original, confirmations, &paths)
-        .ok_or_else(|| error("invalid", "Choose valid Uncertainty or Actions qualifications before recalculating."))?;
+        .ok_or_else(|| error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
     let normalization_ms = normalization_started.elapsed().as_millis() as i64;
     let prompt_started = std::time::Instant::now();
     let request = PersistRunRequest {
@@ -1112,6 +1112,34 @@ mod tests {
             assert_eq!(load_evaluation(pool, &evaluation.id).await.unwrap().report_run_id, second.report_run_id);
             delete_evaluation(pool, &evaluation.id).await.unwrap();
             assert!(list_evaluations(pool).await.unwrap().is_empty());
+            // Confirming a rephrasing persists its own exact key for the next Evaluation.
+            let posting = "German B2 certification\nRust systems experience";
+            let requirements = crate::evaluation::requirements(posting);
+            let classes = requirements.iter().map(|r| (r.id.clone(), crate::jev::Answer {
+                kind: "choice".into(), choice: "must_have".into(), confidence: 1.0,
+                probabilities: std::collections::BTreeMap::from([("must_have".into(), 1.0)]),
+            })).collect();
+            let remembered = memories.into_iter().map(|q| (q.normalized_statement, q.verdict)).collect();
+            let suggested = crate::evaluation::build_report_with_qualifications(&requirements, &[], &classes,
+                &Default::default(), false, &remembered, &Default::default()).unwrap();
+            assert_eq!(suggested["criteria"][0]["suggestion"]["verdict"], "have");
+            assert_eq!(suggested["criteria"][1]["suggestion"]["verdict"], "have_not");
+            let rephrased = create_evaluation(pool, CreateEvaluationRequest { posting: posting.into(), snapshots: vec![] }).await.unwrap();
+            let prior = append_run_and_set_evaluation(pool, run(&rephrased.id, None), "accepted", Some(suggested.clone())).await.unwrap();
+            let confirmed = recalculate_evaluation(pool, &rephrased.id, &prior.id, &choices).await.unwrap();
+            assert_eq!(confirmed.accepted_report.unwrap()["score"], 50);
+            let remembered: std::collections::BTreeMap<_, _> = list_remembered_qualifications(pool).await.unwrap()
+                .into_iter().map(|q| (q.normalized_statement, q.verdict)).collect();
+            assert_eq!(remembered.len(), 4);
+            assert_eq!(remembered["german b2 certification"], QualificationVerdict::Have);
+            assert_eq!(remembered["rust systems experience"], QualificationVerdict::HaveNot);
+            let next = crate::evaluation::build_report_with_qualifications(&requirements, &[], &classes,
+                &Default::default(), false, &remembered, &Default::default()).unwrap();
+            assert_eq!(next["criteria"][0]["qualification"]["source"], "remembered");
+            assert_eq!(next["criteria"][0]["status"], "meets");
+            assert_eq!(next["criteria"][1]["status"], "misses");
+            assert!(next["criteria"][0].get("suggestion").is_none());
+            assert!(next["criteria"][1].get("suggestion").is_none());
         }).await;
         pool.close().await;
         admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();

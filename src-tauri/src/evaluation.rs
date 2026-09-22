@@ -50,6 +50,15 @@ struct Criterion {
     evidence: Vec<Evidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qualification: Option<QualificationResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suggestion: Option<QualificationSuggestion>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationSuggestion {
+    statement: String,
+    verdict: QualificationVerdict,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -121,6 +130,10 @@ pub(crate) fn valid_report(report: &Report, source_paths: &[String]) -> bool {
             text(&c.title, 8000)
                 && text(&c.rationale, 4096)
                 && c.evidence.len() <= 64
+                && c.suggestion.as_ref().is_none_or(|suggestion| {
+                    c.qualification.is_none() && text(&suggestion.statement, 24_000)
+                        && keyword_overlap(&tokens(&c.title), &tokens(&suggestion.statement))
+                })
                 && match &c.qualification {
                     Some(qualification) => matches!((qualification.verdict, &c.status),
                         (QualificationVerdict::Have, CriterionStatus::Meets)
@@ -374,6 +387,10 @@ fn tokens(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn keyword_overlap(candidate: &BTreeSet<String>, remembered: &BTreeSet<String>) -> bool {
+    remembered.len() >= 2 && candidate.intersection(remembered).count() * 10 >= remembered.len() * 7
+}
+
 // ponytail: lexical top-6 retrieval; use embeddings only after measured recall failures.
 pub fn retrieve<'a>(requirement: &str, chunks: &'a [CareerChunk]) -> Vec<&'a CareerChunk> {
     let terms = tokens(requirement);
@@ -510,6 +527,7 @@ pub fn build_report_with_qualifications(
             })
             .collect::<Vec<_>>(),
     );
+    let remembered_keywords = remembered.iter().map(|(statement, verdict)| (statement, verdict, tokens(statement))).collect::<Vec<_>>();
     let mut report = json!({"score": 0, "recommendation": "Insufficient evidence", "criteria": [], "strengths": [], "gaps": [], "uncertainty": [], "conflicts": [], "actions": [], "sources": []});
     for (r, weight) in selected.iter().zip(weights) {
         let mut decisions = Vec::new();
@@ -594,6 +612,13 @@ pub fn build_report_with_qualifications(
         let mut criterion = json!({"title": r.text, "weight": weight, "status": status, "rationale": rationale, "evidence": evidence});
         if let Some(qualification) = qualification {
             criterion["qualification"] = serde_json::to_value(qualification).ok()?;
+        } else {
+            let candidate = tokens(&r.text);
+            // ponytail: first qualifying statement in key order; suggestions require confirmation,
+            // so add semantic ranking only if users find these lexical matches unhelpful.
+            if let Some((statement, verdict, _)) = remembered_keywords.iter().find(|(_, _, terms)| keyword_overlap(&candidate, terms)) {
+                criterion["suggestion"] = json!({"statement": statement, "verdict": verdict});
+            }
         }
         report["criteria"].as_array_mut()?.push(criterion);
         report[list].as_array_mut()?.push(json!(r.text));
@@ -671,7 +696,8 @@ pub fn recalculate_report(
         let criterion = parsed.criteria.get(confirmation.criterion_index)?;
         if !seen.insert(confirmation.criterion_index)
             || !(parsed.uncertainty.contains(&criterion.title)
-                || parsed.actions.contains(&format!("Verify evidence for: {}", criterion.title)))
+                || parsed.actions.contains(&format!("Verify evidence for: {}", criterion.title))
+                || criterion.suggestion.is_some())
         {
             return None;
         }
@@ -693,6 +719,7 @@ pub fn recalculate_report(
             QualificationVerdict::HaveNot => "Confirmed by you: you do not have this qualification.",
         }.into();
         criterion.evidence.clear();
+        criterion.suggestion = None;
         criterion.qualification = Some(QualificationResolution {
             verdict, source: QualificationSource::ConfirmedByYou,
         });
@@ -815,6 +842,83 @@ mod tests {
             invalid["criteria"][0]["status"] = json!("meets");
             invalid["criteria"][0]["title"] = json!("Citizenship");
             assert!(normalize_accepted_report(&invalid, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn qualification_suggestions_obey_keyword_threshold_without_resolving() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        for version in [Version::V1, Version::V2] {
+            for verdict in [Have, HaveNot] {
+                for (remembered_statement, candidate, suggested) in [
+                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift required", false),
+                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala required", true),
+                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala Ruby required", true),
+                    ("rust sql python", "Rust SQL required", false),
+                    ("rust sql python java", "Rust SQL Python required", true),
+                    ("the german and b2", "German B2 certification", true),
+                    ("rust rust and systems", "Rust systems experience", true),
+                    ("rust rust and systems", "Rust Rust Rust experience", false),
+                    ("the and a rust", "Rust development", false),
+                    ("the and a", "Software development", false),
+                    ("german b2", "German certification", false),
+                ] {
+                    let requirements = if version == Version::V2 { filter::prepare(candidate).0 } else { requirements(candidate) };
+                    let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
+                    let plain = build_report(&requirements, &[], &classes, &BTreeMap::new(), false).unwrap();
+                    let remembered = BTreeMap::from([(remembered_statement.into(), verdict)]);
+                    let mut report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
+                    assert_eq!(report["criteria"][0].get("suggestion").is_some(), suggested, "{remembered_statement} -> {candidate}");
+                    if suggested {
+                        assert_eq!(report["criteria"][0]["suggestion"], json!({"statement": remembered_statement, "verdict": verdict}));
+                        report["criteria"][0].as_object_mut().unwrap().remove("suggestion");
+                    }
+                    assert_eq!(report, plain, "Suggestions must not change scoring, evidence, or report lists");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirming_suggestions_resolves_evidenced_criteria_and_exact_matches_take_precedence() {
+        use crate::storage::QualificationVerdict::{Have, HaveNot};
+        let requirements = requirements("German B2 certification");
+        let (chunks, _) = chunks(&[snapshot("cv.md", b"German B2 certification")]);
+        let classes = BTreeMap::from([("r0".into(), answer("must_have", 1.0))]);
+        let matches = BTreeMap::from([("r0_c0".into(), answer("meets", 1.0))]);
+        for verdict in [Have, HaveNot] {
+            let remembered = BTreeMap::from([("german b2".into(), verdict)]);
+            let report = build_report_with_qualifications(&requirements, &chunks, &classes, &matches, false, &remembered, &BTreeMap::new()).unwrap();
+            assert_eq!(report["criteria"][0]["status"], "meets");
+            assert_eq!(report["score"], 100);
+            assert_eq!(report["uncertainty"], json!([]));
+            assert_eq!(report["actions"], json!([]));
+            assert_eq!(report["criteria"][0]["suggestion"]["verdict"], json!(verdict));
+            let resolved = recalculate_report(&report, &[Confirmation { criterion_index: 0, verdict }], &["cv.md".into()]).unwrap();
+            assert_eq!(resolved["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+            assert!(resolved["criteria"][0].get("suggestion").is_none());
+            assert_eq!(resolved["score"], if verdict == Have { 100 } else { 0 });
+            assert_eq!(resolved["criteria"][0]["weight"], 100);
+            assert_eq!(report["criteria"][0]["evidence"][0]["excerpt"], "German B2 certification");
+
+            let choices = BTreeMap::from([("german b2 certification".into(), verdict)]);
+            let confirmed = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &choices).unwrap();
+            assert!(confirmed["criteria"][0].get("suggestion").is_none());
+            let mut promoted = remembered;
+            promoted.extend(choices);
+            let next = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &promoted, &BTreeMap::new()).unwrap();
+            assert_eq!(next["criteria"][0]["qualification"], json!({"source": "remembered", "verdict": verdict}));
+            assert_eq!(next["score"], resolved["score"]);
+            assert!(next["criteria"][0].get("suggestion").is_none());
+
+            let mut invalid = report;
+            invalid["criteria"][0]["evidence"] = json!([]);
+            assert!(normalize_accepted_report(&invalid, &[]).is_none(), "Suggestions cannot replace evidence");
+            invalid["criteria"][0]["status"] = json!("unknown");
+            for suggestion in [json!({"statement": "german", "verdict": verdict}), json!({"statement": "german b2", "verdict": "maybe"})] {
+                invalid["criteria"][0]["suggestion"] = suggestion;
+                assert!(normalize_accepted_report(&invalid, &[]).is_none());
+            }
         }
     }
 

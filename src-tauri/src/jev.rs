@@ -745,6 +745,21 @@ mod tests {
                 assert_eq!(before.stream, after.stream);
                 assert_eq!(before.content, after.content);
             }
+            let (_sender, receiver) = watch::channel(false);
+            let suggested = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], version, &remembered, None, receiver,
+                |_| {}, Some("success".into())).await;
+            let report = suggested.report.unwrap();
+            assert_eq!(report["criteria"][0]["suggestion"]["verdict"], "have");
+            assert_eq!(report["criteria"][0]["status"], "unknown");
+            assert_eq!(report["score"], 0);
+            let (_sender, receiver) = watch::channel(false);
+            let plain = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], version, &BTreeMap::new(), None, receiver,
+                |_| {}, Some("success".into())).await;
+            assert_eq!(plain.diagnostics.len(), suggested.diagnostics.len());
+            for (before, after) in plain.diagnostics.iter().zip(&suggested.diagnostics) {
+                assert_eq!(before.stream, after.stream);
+                assert_eq!(before.content, after.content);
+            }
         }
     }
 

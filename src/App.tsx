@@ -35,6 +35,7 @@ type Evidence = { kind: string; source: string; excerpt?: string | null; url?: s
 type Verdict = 'have' | 'have_not';
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
+  suggestion?: { statement: string; verdict: Verdict };
   qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you' } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
@@ -611,14 +612,16 @@ function EvaluationApp() {
     } finally { setRecalculateBusy(false); }
   }
 
-  function confirmationControls(item: string, heading: string) {
+  function confirmationControls(item: string, heading: string, suggestion?: Criterion['suggestion']) {
     const title = heading === 'Actions' ? item.replace(/^Verify evidence for: /, '') : item;
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || evalBusy || documentBusy || recalculateBusy;
     return <div className="actions" role="group" aria-label={`${heading}: ${item}`}>
-      <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
-      <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
+      {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {suggestion.verdict === 'have' ? 'I have this' : "I don't have this"}</button> : <>
+        <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
+        <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
+      </>}
       {pending && <><span className="helper">Pending: {pending === 'have' ? 'I have this' : "I don't have this"}</span>
         <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
       {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
@@ -725,6 +728,11 @@ function EvaluationApp() {
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
             <div className="diagnostic-heading"><h3>{criterion.title} - {criterion.weight}%</h3><span className={`status ${criterion.status === 'meets' ? 'ready' : criterion.status === 'unknown' ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
             {criterion.qualification && <span className="badge">{criterion.qualification.source === 'remembered' ? 'remembered' : 'confirmed by you'}</span>}
+            {criterion.suggestion && <div>
+              <span className="badge">suggested from memory — confirm</span>
+              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {criterion.suggestion.verdict === 'have' ? 'Have' : 'Have not'}</p>
+              {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
+            </div>}
             <p>{criterion.rationale}</p>
             {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <li key={position}>
               <small>{item.kind === 'local' ? 'LOCAL' : 'EXTERNAL'} - {item.source}</small>

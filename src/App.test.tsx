@@ -242,6 +242,51 @@ test('Settings waits for qualification removal, preserves failed entries, and al
   await screen.findByText('No Remembered Qualifications saved yet.');
 });
 
+test.each(['have', 'have_not'] as const)('a %s suggestion needs explicit confirmation and Recalculate to promote its phrasing', async verdict => {
+  const title = 'German B2 certification';
+  const criterion = { title, weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [],
+    suggestion: { statement: 'german b2', verdict } };
+  const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [criterion], strengths: [], gaps: [],
+    uncertainty: [title], conflicts: [], actions: [`Verify evidence for: ${title}`], sources: [] };
+  const originalRun = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: '1', posting: title, lifecycle: 'accepted', acceptedReport: report, reportRunId: '1',
+    createdAt: 'now', snapshots: [], runs: [originalRun], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: '2',
+      runs: [originalRun, { ...originalRun, id: '2', priorRunId: '1' }],
+      acceptedReport: { ...report, score: verdict === 'have' ? 100 : 0, uncertainty: [], actions: [],
+        criteria: [{ title, weight: 100, status: verdict === 'have' ? 'meets' : 'misses', rationale: 'Confirmed by you.', evidence: [],
+          qualification: { verdict, source: 'confirmed_by_you' } }] } };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  const label = verdict === 'have' ? 'I have this' : "I don't have this";
+  await screen.findByText('suggested from memory — confirm');
+  expect(screen.getByText('german b2')).toBeTruthy();
+  expect(screen.getByText('unknown', { exact: true })).toBeTruthy();
+  expect(screen.queryByText('remembered', { exact: true })).toBeNull();
+  const suggestion = within(screen.getByRole('group', { name: `Suggested from memory: ${title}` }));
+  fireEvent.click(suggestion.getByRole('button', { name: `Confirm: ${label}` }));
+  expect(suggestion.getByText(`Pending: ${label}`)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
+  fireEvent.click(suggestion.getByRole('button', { name: 'Undo' }));
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(suggestion.getByRole('button', { name: `Confirm: ${label}` }));
+  const uncertainty = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  expect(uncertainty.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run 2. Your qualifications are remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', {
+    evaluation_id: '1', prior_run_id: '1', confirmations: [{ criterionIndex: 0, verdict }],
+  });
+  expect(screen.queryByText('suggested from memory — confirm')).toBeNull();
+  expect(screen.getByText('confirmed by you', { exact: true })).toBeTruthy();
+});
+
 test('confirmations share pending choices, undo, survive save failure, and recalculate into a linked Run', async () => {
   const report = {
     score: 0, recommendation: 'Insufficient evidence',
