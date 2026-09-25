@@ -53,7 +53,7 @@ try {
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'Obsidian repository', 'Jev API key', 'Career-material files', 'Advanced local settings')) {
+    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'General information repository', 'Jev API key', 'Career-material files', 'Advanced local settings')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
     foreach ($expected in @('No saved configuration', 'OpenCode was not found', 'Save the repository and career materials first', 'Save valid local settings before verifying Evaluation storage')) {

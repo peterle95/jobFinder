@@ -348,7 +348,10 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
           <form onSubmit={save}>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local directories</legend>
-              {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
+              <div className="field-block"><div className="field-label-row"><span className="field-name">General information repository</span><span className="field-help"><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button><span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span></div><input id="repository-field" required value={config.repository} placeholder={'C:\\Users\\you\\Career'}
+                autoComplete="off" spellCheck={false}
+                aria-label="General information repository"
+                onChange={event => setConfig({ ...config, repository: event.target.value })} /></div>
               <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
@@ -381,7 +384,7 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
          <aside className="rail">
            {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
             <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
-            <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
+            <p className="source-path"><strong>General information repository</strong><span>{savedConfig.repository}</span></p>
             <h3>Explicit career materials</h3>
             {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
             <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>

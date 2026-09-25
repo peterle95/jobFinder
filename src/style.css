@@ -35,6 +35,13 @@ textarea { min-height: 96px; resize: vertical; }
 input::placeholder, textarea::placeholder { color: #63728a; }
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .helper { font-size: 12px; color: #50627c; }
+.field-block { margin-bottom: 14px; }
+.field-label-row { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 550; }
+.field-name { line-height: 1.4; }
+.field-help { position: relative; display: inline-flex; }
+.help-dot { min-height: 0; width: 22px; height: 22px; padding: 0; border-radius: 50%; font-size: 12px; line-height: 1; font-weight: 700; }
+.help-popup { display: none; position: absolute; left: 50%; top: calc(100% + 8px); transform: translateX(-50%); width: 260px; background: #102033; color: #fff; font-size: 12px; font-weight: 400; line-height: 1.5; border-radius: 10px; padding: 10px 12px; z-index: 10; }
+.field-help:hover .help-popup, .field-help:focus-within .help-popup { display: block; }
 .actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .notice { border-top: 1px solid #c7d5e7; padding-top: 20px; margin: 24px 0 0; font-size: 14px; }
 .diagnostics { padding: 0; margin: 24px 0; list-style: none; }

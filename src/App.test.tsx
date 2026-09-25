@@ -52,7 +52,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   });
   render(<App />);
   await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Jev API key'), { target: { value: 'JEV-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
@@ -84,7 +84,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   window.location.hash = '#/settings';
   const view = render(<App />);
   await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Database'), { target: { value: config.dbName } });
@@ -100,7 +100,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
     return checks;
   });
   render(<App />);
-  await waitFor(() => expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe(config.repository));
+  await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
   await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
@@ -127,12 +127,12 @@ test('keeps invalid edits visible and never renders raw bridge errors', async ()
   window.location.hash = '#/settings';
   render(<App />);
   await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: 'relative' } });
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: 'relative' } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'invalid', message: 'Choose absolute directories.' });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Choose absolute directories.'));
-  expect((screen.getByLabelText('Obsidian repository') as HTMLInputElement).value).toBe('relative');
+  expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe('relative');
   vi.mocked(invoke).mockRejectedValueOnce(new Error('postgres://user:SECRET@remote/db'));
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText(/Settings could not be saved/);
@@ -702,7 +702,7 @@ test('does not report a failed save when only the subsequent checks fail', async
   window.location.hash = '#/settings';
   render(<App />);
   await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'ready', message: 'Settings saved.' })
     .mockRejectedValueOnce(new Error('SECRET'))
