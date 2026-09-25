@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { FILTER_REQUEST_EVENT, FILTER_UPDATED_EVENT, OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
+import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -148,7 +148,7 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   expect(invoke).not.toHaveBeenCalled();
 });
 
-test('Settings lists every Remembered Qualification and removes only the selected entry durably', async () => {
+test('Settings keeps qualifications compact above setup, expands and searches them, and removes only the selected entry durably', async () => {
   window.location.hash = '#/settings';
   let qualifications = [
     { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' },
@@ -166,6 +166,12 @@ test('Settings lists every Remembered Qualification and removes only the selecte
   });
   const view = render(<App />);
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText('2 saved · 1 Have · 1 Have not');
+  expect(panel.queryByText('german b2')).toBeNull();
+  const toggle = panel.getByRole('button', { name: /Remembered Qualifications/ });
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.getByRole('region', { name: 'Remembered Qualifications' }).compareDocumentPosition(screen.getByRole('heading', { name: 'Make yourself at home' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(toggle);
   await panel.findByText('german b2');
   const rows = panel.getAllByRole('listitem');
   expect(rows).toHaveLength(2);
@@ -173,13 +179,17 @@ test('Settings lists every Remembered Qualification and removes only the selecte
   expect(within(rows[0]).getByText('2026-09-21')).toBeTruthy();
   expect(within(rows[1]).getByText('Have not')).toBeTruthy();
   expect(within(rows[1]).getByText('2026-09-22')).toBeTruthy();
-  expect(panel.queryByRole('textbox')).toBeNull();
+  fireEvent.change(panel.getByRole('searchbox', { name: 'Find a qualification' }), { target: { value: 'RUST' } });
+  expect(panel.queryByText('german b2')).toBeNull();
+  expect(panel.getByText('rust systems')).toBeTruthy();
+  fireEvent.change(panel.getByRole('searchbox'), { target: { value: '' } });
   fireEvent.click(panel.getByRole('button', { name: 'Remove german b2' }));
   await waitFor(() => expect(panel.queryByText('german b2')).toBeNull());
   expect(invoke).toHaveBeenCalledWith('delete_remembered_qualification', { statement: 'german b2' });
   expect(panel.getByText('rust systems')).toBeTruthy();
   view.unmount();
   render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Remembered Qualifications/ }));
   await screen.findByText('rust systems');
   expect(screen.queryByText('german b2')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Remove rust systems' }));
@@ -203,6 +213,7 @@ test('Settings recovers a failed qualification load and refreshes newly remember
   await screen.findByText('Remembered Qualifications could not be loaded. Check PostgreSQL and refresh.');
   expect(screen.queryByText('No Remembered Qualifications saved yet.')).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
+  fireEvent.click(screen.getByRole('button', { name: /Remembered Qualifications/ }));
   available = true;
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   await screen.findByText('No Remembered Qualifications saved yet.');
@@ -227,6 +238,7 @@ test('Settings waits for qualification removal, preserves failed entries, and al
     throw new Error('Unexpected command');
   });
   render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Remembered Qualifications/ }));
   const remove = await screen.findByRole('button', { name: 'Remove german b2' });
   fireEvent.click(remove);
   expect(screen.getByText('german b2')).toBeTruthy();
@@ -339,7 +351,7 @@ test('confirmations share pending choices, undo, survive save failure, and recal
   ] });
   expect(screen.getByText('Partial match')).toBeTruthy();
   expect(screen.getAllByText('confirmed by you')).toHaveLength(2);
-  expect(screen.getByText(/Run 2 recalculates Run 1/)).toBeTruthy();
+  expect(within(screen.getByRole('heading', { name: /Run 2/ }).closest('li')!).getByText('recalculates Run 1')).toBeTruthy();
   expect(screen.queryByText(/Pending:/)).toBeNull();
   expect(report.criteria[0].status).toBe('unknown');
 });
@@ -556,7 +568,6 @@ test('selects V2 and shows readable filter decisions while running and after his
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'start_evaluation') return new Promise<typeof evaluation>(resolve => { finish = resolve; });
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
-    if (command === 'open_filter_window') return undefined;
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
@@ -572,8 +583,13 @@ test('selects V2 and shows readable filter decisions while running and after his
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   expect(screen.queryByText('Employer benefit, not a qualification.')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
-  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_UPDATED_EVENT, { filter }));
+  expect(screen.getByText('Retained for comparison.')).toBeTruthy();
+  fireEvent.click(screen.getByText('Excluded items and reasons (1)'));
+  expect(screen.getByText('Employer benefit, not a qualification.')).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('open_filter_window');
+  expect(screen.getByRole('button', { name: 'Cancel active Run' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Hide filter details' }));
+  expect(screen.queryByText('Retained for comparison.')).toBeNull();
   await act(async () => { finish(evaluation); });
   expect(screen.getAllByRole('region', { name: 'V2 requirement filter' })).toHaveLength(1);
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
@@ -584,7 +600,6 @@ test('selects V2 and shows readable filter decisions while running and after his
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
-    if (command === 'open_filter_window') return undefined;
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -594,60 +609,59 @@ test('selects V2 and shows readable filter decisions while running and after his
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(evaluation.posting);
   fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
+  expect(screen.getByText('Retained for comparison.')).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('open_filter_window');
   fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', expect.objectContaining({ evaluation_id: '2', prior_run_id: '2' })));
 });
 
-test('filter detail window requests the live filter and renders retained and excluded reasons', async () => {
+test('filter details expand in place without creating a native window', async () => {
   const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
     { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
-    { requirement: { id: 'r1', text: 'Free lunch', heading: 'Benefits' }, included: false, reason: 'Employer benefit, not a qualification.' },
   ] };
-  window.location.hash = '#/filter';
-  render(<App />);
-  expect(await screen.findByText('Waiting for filter details...')).toBeTruthy();
-  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_REQUEST_EVENT));
-  const call = await waitFor(() => {
-    const found = vi.mocked(listen).mock.calls.find(([event]) => event === FILTER_UPDATED_EVENT);
-    expect(found).toBeTruthy();
-    return found as unknown as [string, (event: { payload: { filter: typeof filter } }) => void];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation') return { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null,
+      createdAt: 'now', snapshots: [], documents: [], runs: [{ id: '2', lifecycle: 'failed', promptVersion: 'evaluation.jev.v2',
+        model: 'unresolved', effort: 'structured-decision', diagnostics: [{ position: 0, kind: 'requirement_filter',
+          content: Array.from(new TextEncoder().encode(JSON.stringify(filter))), recordedAt: 'now' }] }] };
+    if (command === 'open_filter_window') return new Promise(() => {});
+    throw new Error('Unexpected command');
   });
-  act(() => { call[1]({ payload: { filter } }); });
-  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
-  expect(screen.getByText('Rust experience')).toBeTruthy();
+  render(<App />);
+  await openEvaluationInMain('2');
+  fireEvent.click(await screen.findByRole('button', { name: 'View filter details' }));
   expect(screen.getByText('Retained for comparison.')).toBeTruthy();
-  fireEvent.click(screen.getByText('Excluded items and reasons (1)'));
-  expect(screen.getByText('Employer benefit, not a qualification.')).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('open_filter_window');
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust experience');
 });
 
-test('main window answers a filter request with the pending filter', async () => {
-  const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
-    { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
-  ] };
+test('run activity keeps diagnostics collapsed, reveals them on demand, and handles an invalid saved filter', async () => {
+  const raw = JSON.stringify({ model: 'jev', answers: { r0: { choice: 'must_have', confidence: 0.95 } } });
   const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
-    runs: [{ id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision',
-      diagnostics: [{ position: 0, kind: 'requirement_filter', content: Array.from(new TextEncoder().encode(JSON.stringify(filter))), recordedAt: 'now' }] }] };
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev', effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'requirement_filter', content: [123], recordedAt: 'now' },
+        { position: 1, kind: 'jev', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'load_evaluation') return evaluation;
-    if (command === 'open_filter_window') return undefined;
     throw new Error('Unexpected command');
   });
   render(<App />);
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
   await openEvaluationInMain('2');
-  await screen.findByText('1 retained for Jev · 0 excluded');
-  fireEvent.click(screen.getByRole('button', { name: 'View filter details' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_filter_window'));
-  const requestCall = await waitFor(() => {
-    const found = vi.mocked(listen).mock.calls.find(([event]) => event === FILTER_REQUEST_EVENT);
-    expect(found).toBeTruthy();
-    return found as unknown as [string, () => void];
-  });
-  vi.mocked(emit).mockClear();
-  requestCall[1]();
-  await waitFor(() => expect(emit).toHaveBeenCalledWith(FILTER_UPDATED_EVENT, { filter }));
+  await screen.findByText('The saved requirement filter could not be displayed.');
+  expect(screen.queryByText(raw)).toBeNull();
+  expect(document.querySelector('pre')).toBeNull();
+  const toggle = screen.getByText('Technical details');
+  expect((toggle.parentElement as HTMLDetailsElement).open).toBe(false);
+  fireEvent.click(toggle);
+  expect((await screen.findByLabelText('jev diagnostic')).textContent).toBe(raw);
+  expect(screen.getByText('structured-decision')).toBeTruthy();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(screen.queryByText(raw)).toBeNull());
 });
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
