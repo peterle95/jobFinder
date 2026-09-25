@@ -400,7 +400,7 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
         </aside>
       </div>
     </main>
-    <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
+    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }
 
@@ -625,7 +625,7 @@ function EvaluationApp() {
   }
 
   function confirmationControls(item: string, heading: string, suggestion?: Criterion['suggestion']) {
-    const title = heading === 'Actions' ? item.replace(/^Verify evidence for: /, '') : item;
+    const title = item;
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || evalBusy || documentBusy || recalculateBusy;
@@ -699,10 +699,9 @@ function EvaluationApp() {
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions"><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
     <main id="main" tabIndex={-1}>
-      <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
-       <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+        <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3></section>}
           <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
@@ -758,10 +757,10 @@ function EvaluationApp() {
             <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? 0.5 : 0)} / {criterion.weight} possible points</strong>.</p>
             {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <EvidencePassage key={position} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
           </li>)}</ul>
-          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
+          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
               <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}
-                {(heading === 'Uncertainty' || heading === 'Actions') && confirmationControls(item, heading)}
+                {heading === 'Uncertainty' && confirmationControls(item, heading)}
               </li>)}</ul></div>
           ))}
           <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || evalBusy || documentBusy || recalculateBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
@@ -790,7 +789,7 @@ function EvaluationApp() {
          </article>}
       </section>
     </main>
-    <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
+    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }
 

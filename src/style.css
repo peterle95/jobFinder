@@ -11,6 +11,7 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .shell { max-width: 1240px; margin: auto; padding: 0 36px; }
 header, footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 24px 0; }
 header { border-bottom: 1px solid #c7d5e7; }
+.header-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
 .brand { color: inherit; text-decoration: none; font-size: 24px; font-weight: 650; letter-spacing: -.03em; }
 .brand span { display: inline-grid; place-items: center; background: #ffffffb8; border-radius: 14px; width: 44px; height: 44px; margin-right: 8px; }
 .badge { border: 1px solid #c0cede; border-radius: 12px; padding: 7px 12px; font-size: 12px; background: #ffffff80; }
@@ -39,13 +40,12 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .diagnostics { padding: 0; margin: 24px 0; list-style: none; }
 .diagnostics li { border-top: 1px solid #c7d5e7; padding: 18px 0; }
 .diagnostic-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
-.diagnostics p, .phase-note p { font-size: 14px; overflow-wrap: anywhere; }
+.diagnostics p { font-size: 14px; overflow-wrap: anywhere; }
 .diagnostics p { margin: 0; }
 .status { border-radius: 8px; font-size: 12px; font-weight: 650; padding: 3px 8px; text-transform: capitalize; background: #e8edf5; color: #34465f; }
 .status.ready { background: #d7f2e4; color: #175437; }
 .status.invalid, .status.unavailable { background: #ffe2dc; color: #8b2917; }
 .status.missing, .status.pending { background: #fff0cb; color: #704800; }
-.phase-note { padding: 28px; }
 .sources { margin-bottom: 24px; }
 .history { margin-bottom: 24px; }
 .history .section-heading button { min-height: 36px; padding: 5px 10px; font-size: 12px; }
@@ -59,7 +59,7 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .selected-evaluation { border-bottom: 1px solid #c7d5e7; margin-bottom: 20px; padding-bottom: 16px; }
 .selected-evaluation pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: #34465f; }
 .status.submitted, .status.running { background: #dce9ff; color: #244f9c; }
-.evaluation { margin-top: 24px; }
+.evaluation { margin-top: 16px; }
 .evaluation textarea { min-height: 160px; }
 .settings-main { display: grid; gap: 24px; min-width: 0; }
 .qualifications-card { border-color: #c2d6f5; background: linear-gradient(120deg, #f8fbff, #e9f2ff); }
