@@ -164,6 +164,7 @@ pub struct GeneratedDocument {
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum QualificationVerdict {
     Have,
+    PartiallyHave,
     HaveNot,
 }
 
@@ -1025,6 +1026,11 @@ mod tests {
             assert_ne!(updated.updated_at, remembered.updated_at);
             assert_eq!(updated.verdict, QualificationVerdict::HaveNot);
             assert_eq!(list_remembered_qualifications(&exercise_pool).await.unwrap(), vec![updated]);
+            let partial = remember_qualification(&exercise_pool, "German B2", QualificationVerdict::PartiallyHave).await.unwrap();
+            assert_eq!(partial.verdict, QualificationVerdict::PartiallyHave);
+            assert_eq!(list_remembered_qualifications(&exercise_pool).await.unwrap(), vec![partial]);
+            assert!(sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ('invalid verdict', 'maybe')")
+                .execute(&exercise_pool).await.is_err());
             assert!(sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ('german b2', 'have')")
                 .execute(&exercise_pool).await.is_err());
             for invalid in ["...".to_string(), "x".repeat(8001), " ".repeat(8001)] {

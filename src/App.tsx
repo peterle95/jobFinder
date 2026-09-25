@@ -1,11 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
-export const FILTER_REQUEST_EVENT = 'jobfinder:filter-request';
-export const FILTER_UPDATED_EVENT = 'jobfinder:filter-updated';
 
 export type Config = {
   schemaVersion?: number;
@@ -31,11 +29,13 @@ type RequirementFilter = {
 };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
-type Verdict = 'have' | 'have_not';
+type Verdict = 'have' | 'partially_have' | 'have_not';
+const verdictLabels = { have: 'Have', partially_have: 'Partially have', have_not: 'Have not' };
+const confirmationLabels = { have: 'I have this', partially_have: 'I partially have this', have_not: "I don't have this" };
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   suggestion?: { statement: string; verdict: Verdict };
-  qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
+  qualification?: { verdict: Verdict; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
@@ -60,10 +60,10 @@ const defaults: Config = {
 function criterionExplanation(criterion: Criterion) {
   if (criterion.qualification) {
     if (criterion.qualification.matchKind === 'semantic') {
-      return `Your saved “${criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
+      return `Your saved “${verdictLabels[criterion.qualification.verdict]}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
     }
     const origin = criterion.qualification.source === 'remembered' ? 'Your saved answer says' : 'You confirmed';
-    return `${origin} you ${criterion.qualification.verdict === 'have' ? 'have' : 'do not have'} this qualification. This result is based on your answer.`;
+    return `${origin} you ${criterion.qualification.verdict === 'have_not' ? 'do not have' : verdictLabels[criterion.qualification.verdict].toLowerCase()} this qualification. This result is based on your answer.`;
   }
   // Translate the engine's stock wording for saved reports as well as new ones.
   if (!criterion.rationale.startsWith('Selected career material')) return criterion.rationale;
@@ -175,6 +175,9 @@ function RememberedQualificationsPanel() {
   const [qualifications, setQualifications] = useState<RememberedQualification[] | null>(null);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading Remembered Qualifications...');
+  const [expanded, setExpanded] = useState(false);
+  const [search, setSearch] = useState('');
+  const visible = qualifications?.filter(item => item.normalizedStatement.toLowerCase().includes(search.trim().toLowerCase()));
 
   async function refresh() {
     setBusy(true);
@@ -199,15 +202,24 @@ function RememberedQualificationsPanel() {
     } finally { setBusy(false); }
   }
 
-  return <section className="glass" aria-labelledby="qualifications-title" aria-busy={busy}>
-    <div className="section-heading"><h2 id="qualifications-title">Remembered Qualifications</h2><button type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button></div>
-    <p className="helper">These verdicts apply to future Evaluations. To change a verdict, confirm it again from an Evaluation.</p>
+  return <section className="glass qualifications-card" aria-label="Remembered Qualifications" aria-busy={busy}>
+    <h2><button type="button" className="qualification-toggle" aria-expanded={expanded} aria-controls="saved-qualifications" onClick={() => setExpanded(!expanded)}>
+      <span><span className="eyebrow">Your saved answers</span>Remembered Qualifications
+        <span className="helper">{qualifications ? `${qualifications.length} saved · ${qualifications.filter(item => item.verdict === 'have').length} Have · ${qualifications.filter(item => item.verdict === 'partially_have').length} Partially have · ${qualifications.filter(item => item.verdict === 'have_not').length} Have not` : 'Saved answers for future evaluations'}</span>
+      </span><span className="disclosure-arrow" aria-hidden="true">{expanded ? '−' : '+'}</span>
+    </button></h2>
+    <div className="section-heading"><span className="helper">{expanded ? 'Review or remove your saved answers.' : 'Click to browse and manage your qualifications.'}</span><button className="quiet-button" type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button></div>
     {notice && <p role="status">{notice}</p>}
-    {qualifications && (qualifications.length ? <ul className="criteria">{qualifications.map(item => <li className="criterion" key={item.normalizedStatement}>
+    <div id="saved-qualifications" hidden={!expanded}>{expanded && <>
+    <p className="helper">These verdicts apply to future Evaluations. To change a verdict, confirm it again from an Evaluation.</p>
+    {!!qualifications?.length && <label>Find a qualification<input type="search" value={search} placeholder="Search your saved answers" onChange={event => setSearch(event.target.value)} /></label>}
+    {qualifications && (qualifications.length ? <ul className="criteria qualification-list">{visible?.map(item => <li className="criterion" key={item.normalizedStatement}>
       <p className="source-path">{item.normalizedStatement}</p>
-      <div className="actions"><span className="badge">{item.verdict === 'have' ? 'Have' : 'Have not'}</span><time dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
+      <div className="actions"><span className={`status ${item.verdict === 'have' ? 'ready' : 'missing'}`}>{verdictLabels[item.verdict]}</span><time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
         <button type="button" aria-label={`Remove ${item.normalizedStatement}`} disabled={busy} onClick={() => void remove(item.normalizedStatement)}>Remove</button></div>
     </li>)}</ul> : <p className="helper">No Remembered Qualifications saved yet.</p>)}
+    {!!qualifications?.length && visible?.length === 0 && <p className="helper">No qualifications match your search.</p>}
+    </>}</div>
   </section>;
 }
 
@@ -332,11 +344,16 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
     <main id="main" tabIndex={-1}>
       {workBusy && <p role="status">An operation is still running. Go back to view progress or cancel the active Run before changing settings.</p>}
       <div className="layout">
+        <div className="settings-main">
+        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} />}
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
           <form onSubmit={save}>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local directories</legend>
-              {textField('repository', 'Obsidian repository', 'C:\\Users\\you\\Career')}
+              <div className="field-block"><div className="field-label-row"><span className="field-name">General information repository</span><span className="field-help"><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button><span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span></div><input id="repository-field" required value={config.repository} placeholder={'C:\\Users\\you\\Career'}
+                autoComplete="off" spellCheck={false}
+                aria-label="General information repository"
+                onChange={event => setConfig({ ...config, repository: event.target.value })} /></div>
               <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
@@ -365,10 +382,11 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
           </form>}
           <p className="notice" role="status">{notice}</p>
         </section>
+        </div>
          <aside className="rail">
            {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
             <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
-            <p className="source-path"><strong>Obsidian repository</strong><span>{savedConfig.repository}</span></p>
+            <p className="source-path"><strong>General information repository</strong><span>{savedConfig.repository}</span></p>
             <h3>Explicit career materials</h3>
             {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
             <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
@@ -385,10 +403,9 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
           </section>
         </aside>
-        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} />}
       </div>
     </main>
-    <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
+    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }
 
@@ -399,23 +416,25 @@ function RequirementFilterPanel({ filter }: { filter: RequirementFilter }) {
     {item.requirement.heading && <small>{item.requirement.heading}</small>}
     <p>{item.requirement.text}</p><p className="helper">{item.reason}</p>
   </li>)}</ul>;
-  return <section aria-label="V2 requirement filter">
-    <h3>V2: CV-relevant requirements</h3>
-    <p>{included.length} retained for Jev · {excluded.length} excluded</p>
+  return <div className="filter-detail-body">
     <p className="helper">Local filter: {filter.algorithm}. Jev classifies the retained items; only required or preferred qualifications are compared with your frozen career materials. Responsibilities are not scored. Missing CV keywords do not remove a requirement.</p>
     {filter.truncated && <p role="alert">Only the first 2,048 posting segments were inspected. Shorten the posting to evaluate the remaining text.</p>}
     {included.length ? list(included) : <p>No CV-relevant requirements retained. This cannot produce a meaningful match score.</p>}
     {excluded.length > 0 && <details><summary>Excluded items and reasons ({excluded.length})</summary>{list(excluded)}</details>}
-  </section>;
+  </div>;
 }
 
-function RequirementFilterSummary({ filter, onDetails }: { filter: RequirementFilter; onDetails: () => void }) {
+function RequirementFilterSummary({ filter }: { filter: RequirementFilter }) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
   const included = filter.items.filter(item => item.included).length;
   const excluded = filter.items.filter(item => !item.included).length;
-  return <section aria-label="V2 requirement filter">
-    <h3>V2: CV-relevant requirements</h3>
-    <p>{included} retained for Jev · {excluded} excluded</p>
-    <button type="button" onClick={onDetails}>View filter details</button>
+  return <section className="filter-summary" aria-label="V2 requirement filter">
+    <div className="section-heading"><div><h3>Requirement selection</h3>
+    <p className="helper">{included} retained for Jev · {excluded} excluded</p></div>
+    <button type="button" className="quiet-button" aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide filter details' : 'View filter details'}</button></div>
+    {filter.truncated && <p role="alert">This posting exceeded the filter limit. Review the details before relying on the result.</p>}
+    <div id={detailsId} hidden={!expanded}>{expanded && <RequirementFilterPanel filter={filter} />}</div>
   </section>;
 }
 
@@ -433,45 +452,23 @@ function parseRequirementFilter(diagnostic: RunDiagnostic): RequirementFilter | 
   }
 }
 
-function SavedRequirementFilter({ diagnostic, onDetails }: { diagnostic: RunDiagnostic; onDetails: (filter: RequirementFilter) => void }) {
+function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
   const filter = parseRequirementFilter(diagnostic);
   if (!filter) return <p className="helper">The saved requirement filter could not be displayed.</p>;
-  return <RequirementFilterSummary filter={filter} onDetails={() => onDetails(filter)} />;
+  return <RequirementFilterSummary filter={filter} />;
 }
 
-function FilterApp() {
-  const [filter, setFilter] = useState<RequirementFilter | null>(null);
-  const [notice, setNotice] = useState('Waiting for filter details...');
-  const desktop = isTauri();
-
-  useEffect(() => {
-    if (!desktop) {
-      setNotice('Browser preview only. Open the desktop app to inspect filter details.');
-      return;
-    }
-    let unlisten: (() => void) | undefined;
-    (async () => {
-      try {
-        unlisten = await listen<{ filter: RequirementFilter }>(FILTER_UPDATED_EVENT, event => {
-          setFilter(event.payload.filter);
-          setNotice('');
-        });
-      } catch { /* event bridge unavailable outside the desktop runtime */
-      }
-      try {
-        await emit(FILTER_REQUEST_EVENT);
-      } catch {
-        setNotice('Filter details could not be loaded. Keep the main window open and retry.');
-      }
-    })();
-    return () => unlisten?.();
-  }, [desktop]);
-
-  if (!desktop) return <div className="shell"><main id="main"><p className="notice" role="status">Browser preview only. Open the desktop app to inspect filter details.</p></main></div>;
-  return <div className="shell"><main id="main">
-    <p className="eyebrow">V2 filter details</p><h1>CV-relevant requirements</h1>
-    {filter ? <RequirementFilterPanel filter={filter} /> : <p className="notice" role="status">{notice}</p>}
-  </main></div>;
+function RunTechnicalDetails({ run }: { run: Run }) {
+  const [expanded, setExpanded] = useState(false);
+  return <details className="technical-details" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>Technical details</summary>
+    {expanded && <>
+      <dl className="run-metadata"><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
+      {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
+        <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
+      </div>)}
+    </>}
+  </details>;
 }
 
 function EvaluationApp() {
@@ -492,7 +489,6 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
-  const pendingFilter = useRef<RequirementFilter | null>(null);
   const desktop = isTauri();
 
   async function notifyHistoryChanged() {
@@ -517,7 +513,6 @@ function EvaluationApp() {
     setConfirmations({});
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
     setRunEvents([]);
-    pendingFilter.current = null;
     setEvalNotice('Settings updated. Enter a job posting, then start the Evaluation against the saved sources.');
     void loadSavedConfig();
   }
@@ -542,22 +537,17 @@ function EvaluationApp() {
   useEffect(() => {
     if (!desktop) return;
     let unlistenOpen: (() => void) | undefined;
-    let unlistenFilterRequest: (() => void) | undefined;
+    let disposed = false;
     (async () => {
       try {
         unlistenOpen = await listen<{ evaluation_id: string }>(OPEN_EVALUATION_EVENT, event => {
           void selectEvaluation(event.payload.evaluation_id);
         });
+        if (disposed) unlistenOpen();
       } catch { /* event bridge unavailable outside the desktop runtime */
       }
-      try {
-        unlistenFilterRequest = await listen(FILTER_REQUEST_EVENT, () => {
-          if (pendingFilter.current) void emit(FILTER_UPDATED_EVENT, { filter: pendingFilter.current });
-        });
-      } catch { /* detail window refreshes manually when the event bridge is unavailable */
-      }
     })();
-    return () => { unlistenOpen?.(); unlistenFilterRequest?.(); };
+    return () => { disposed = true; unlistenOpen?.(); };
   }, [desktop]);
 
   async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
@@ -565,8 +555,7 @@ function EvaluationApp() {
     setConfirmations({});
     setEvalBusy(true);
     setRunEvents([]);
-    pendingFilter.current = null;
-    setEvalNotice('Evaluation running. Watch streamed lifecycle below.');
+    setEvalNotice('Evaluation running. Comparing this posting with your saved sources.');
     try {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
@@ -607,7 +596,6 @@ function EvaluationApp() {
     setDocumentDrafts({});
     setDocumentNotice('');
     setReplaceKinds([]);
-    pendingFilter.current = null;
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
@@ -618,20 +606,6 @@ function EvaluationApp() {
     } catch {
       if (version === selectionVersion.current) setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
     } finally { if (version === selectionVersion.current) setEvalBusy(false); }
-  }
-
-  async function openFilterDetails(filter: RequirementFilter) {
-    pendingFilter.current = filter;
-    try {
-      await invoke('open_filter_window');
-    } catch {
-      setEvalNotice('Filter details could not be opened. Restart jobFinder and try again.');
-      return;
-    }
-    try {
-      await emit(FILTER_UPDATED_EVENT, { filter });
-    } catch { /* the detail window requests the filter when its event bridge is unavailable at open time */
-    }
   }
 
   async function recalculate() {
@@ -656,16 +630,17 @@ function EvaluationApp() {
   }
 
   function confirmationControls(item: string, heading: string, suggestion?: Criterion['suggestion']) {
-    const title = heading === 'Actions' ? item.replace(/^Verify evidence for: /, '') : item;
+    const title = item;
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || evalBusy || documentBusy || recalculateBusy;
     return <div className="actions" role="group" aria-label={`${heading}: ${item}`}>
-      {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {suggestion.verdict === 'have' ? 'I have this' : "I don't have this"}</button> : <>
+      {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {confirmationLabels[suggestion.verdict]}</button> : <>
         <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
+        <button type="button" aria-pressed={pending === 'partially_have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'partially_have' }))}>I partially have this</button>
         <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
       </>}
-      {pending && <><span className="helper">Pending: {pending === 'have' ? 'I have this' : "I don't have this"}</span>
+      {pending && <><span className="helper">Pending: {confirmationLabels[pending]}</span>
         <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
       {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
     </div>;
@@ -730,10 +705,9 @@ function EvaluationApp() {
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions"><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
     <main id="main" tabIndex={-1}>
-      <section className="phase-note"><p className="eyebrow">A bounded next step</p><h2>First Evaluation.<br />Recover with confidence.</h2><p>The desk below runs one Evaluation end to end, keeps diagnostics visible, and lets you cancel or retry from sealed inputs.</p><p>No sample scores. No simulated Runs.</p></section>
-       <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
+        <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3></section>}
           <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
@@ -744,24 +718,25 @@ function EvaluationApp() {
             <button type="button" aria-pressed={evaluationVersion === 'v2'} className={evaluationVersion === 'v2' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v2')}>V2 — CV-relevant only</button>
           </div>
           <p className="helper">{evaluationVersion === 'v2'
-            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / have-not corrections remain available.'
+            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / partially have / have-not corrections remain available.'
             : 'V1 sends the original posting segments to Jev for classification.'} Jev compares selected career text and retrieved saved corrections by meaning. Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
             <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
            <p className="notice" role="status">{evalNotice}</p>
-            {evalBusy && runEvents.filter(event => event.filter).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} onDetails={() => void openFilterDetails(event.filter!)} />)}
-           {evaluation && <section aria-label="Evaluation source snapshots"><h3>Frozen source context</h3>
+            {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
+            {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
+           {evaluation && <div className="evaluation-context" key={evaluation.id}><section className="source-context" aria-label="Evaluation source snapshots"><h3>Sources used</h3>
+             <p className="helper">Read-only copies saved with this Evaluation.</p>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
-           </section>}
-          {runEvents.length > 0 && <ul className="run-events" aria-label="Run lifecycle">{runEvents.map((event, index) => <li key={index}><span className="badge">{event.type}</span>{event.activity && ` ${event.activity}`}{event.outcome && ` - ${event.outcome}`}{event.lifecycle && ` (${event.lifecycle})`}</li>)}</ul>}
-          {evaluation?.runs.length ? <section aria-label="Run history"><h3>Runs</h3><ul className="run-events">{evaluation.runs.map(run => <li key={run.id}>
-             <span className="badge">{run.lifecycle}</span> Run {run.id}{run.priorRunId ? ` ${run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run ${run.priorRunId}` : ''} - {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'} - {run.model} - {run.effort}
-             {run.diagnostics?.map(diagnostic => diagnostic.kind === 'requirement_filter'
-                ? <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} onDetails={(filter) => void openFilterDetails(filter)} />
-                : <pre key={diagnostic.position}><small>{diagnostic.kind}</small>{'\n'}{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>)}
-          </li>)}</ul></section> : null}
+           </section>
+          {evaluation.runs.length ? <section aria-label="Run history"><h3>Evaluation activity</h3><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
+             <div className="diagnostic-heading"><h4>Run {run.id} <span className="helper">· {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'}</span></h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
+             {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
+             {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
+             <RunTechnicalDetails run={run} />
+          </li>)}</ul></section> : null}</div>}
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
             <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
@@ -776,26 +751,26 @@ function EvaluationApp() {
             <div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
             {criterion.qualification ? <>
               <span className="badge">{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</span>
-              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
+              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
               {criterion.qualification.matchKind === 'semantic' && confirmationControls(criterion.title, 'Review saved match')}
             </> : criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
             {criterion.suggestion && <div>
               <span className="badge">suggested from memory — confirm</span>
-              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {criterion.suggestion.verdict === 'have' ? 'Have' : 'Have not'}</p>
+              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {verdictLabels[criterion.suggestion.verdict]}</p>
               {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
             </div>}
             <p className="criterion-explanation"><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
             <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? 0.5 : 0)} / {criterion.weight} possible points</strong>.</p>
             {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <EvidencePassage key={position} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
           </li>)}</ul>
-          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts], ['Actions', evaluation.acceptedReport.actions]].map(([heading, items]) => (
+          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
               <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}
-                {(heading === 'Uncertainty' || heading === 'Actions') && confirmationControls(item, heading)}
+                {heading === 'Uncertainty' && confirmationControls(item, heading)}
               </li>)}</ul></div>
           ))}
           <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || evalBusy || documentBusy || recalculateBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
-            <span className="helper">Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
+            <span className="helper">Have earns full points; Partially have earns half; Have not earns none. Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
            <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
@@ -813,20 +788,17 @@ function EvaluationApp() {
                return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
                  <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
                  <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                   <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
+                                       <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button></div>
                </section>;
              })}
            </section>
          </article>}
       </section>
     </main>
-    <footer>Private by boundary. Local by design.<span>Windows-first - Read-only sources</span></footer>
+    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
   </div>;
 }
 
 export default function App() {
-  const [filterOnly] = useState(() => window.location.hash.startsWith('#/filter'));
-
-  if (filterOnly) return <FilterApp />;
   return <EvaluationApp />;
 }
