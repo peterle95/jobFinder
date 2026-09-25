@@ -471,6 +471,7 @@ test('explains requirement weights and verdicts with readable previews and intac
   expect(within(meets).getByText(/meet the whole requirement/)).toBeTruthy();
   expect(meets.querySelector('blockquote')?.textContent).toBe('Built TypeScript and React interfaces.');
   expect(within(meets).getByText('cv.md')).toBeTruthy();
+  expect(within(meets).getByText('CV / career materials')).toBeTruthy();
   const details = meets.querySelector('details')!;
   expect(details.open).toBe(false);
   fireEvent.click(within(meets).getByText('View full cited passage and source'));
@@ -508,9 +509,38 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
   render(<App />);
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
   await openEvaluationInMain('27');
-  expect(await screen.findByText('remembered')).toBeTruthy();
+  expect(await screen.findByText('Saved correction')).toBeTruthy();
   expect(screen.getByText('meets')).toBeTruthy();
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
+});
+
+test('shows the original saved correction behind a semantic match and allows a pending override', async () => {
+  const title = 'Strong English communication skills';
+  const statement = 'professional working proficiency in english';
+  const report = { score: 100, recommendation: 'Strong match', criteria: [{
+    title, weight: 100, status: 'meets', rationale: 'Saved correction.', evidence: [],
+    qualification: { source: 'remembered', verdict: 'have', statement, matchKind: 'semantic' },
+  }], strengths: [title], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return { id: '27', reportRunId: '27', posting: title, lifecycle: 'accepted', createdAt: 'now',
+      acceptedReport: report, snapshots: [], runs: [], documents: [] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('27');
+  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  expect(within(row).getByText('Saved correction')).toBeTruthy();
+  expect(within(row).getByText(statement)).toBeTruthy();
+  expect(within(row).getByText(/wording differs/)).toBeTruthy();
+  expect(within(row).getByText(/Equivalent meaning/)).toBeTruthy();
+  expect(within(row).queryByText('CV / career materials')).toBeNull();
+  const controls = within(row).getByRole('group', { name: `Review saved match: ${title}` });
+  fireEvent.click(within(controls).getByRole('button', { name: "I don't have this" }));
+  expect(within(controls).getByText("Pending: I don't have this")).toBeTruthy();
+  expect(within(row).getByText('meets')).toBeTruthy();
+  fireEvent.click(within(controls).getByRole('button', { name: 'Undo' }));
+  expect(within(controls).queryByText(/Pending:/)).toBeNull();
 });
 
 test('selects V2 and shows readable filter decisions while running and after history reload', async () => {

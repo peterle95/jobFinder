@@ -35,7 +35,7 @@ type Verdict = 'have' | 'have_not';
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   suggestion?: { statement: string; verdict: Verdict };
-  qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you' } };
+  qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
@@ -59,6 +59,9 @@ const defaults: Config = {
 
 function criterionExplanation(criterion: Criterion) {
   if (criterion.qualification) {
+    if (criterion.qualification.matchKind === 'semantic') {
+      return `Your saved “${criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
+    }
     const origin = criterion.qualification.source === 'remembered' ? 'Your saved answer says' : 'You confirmed';
     return `${origin} you ${criterion.qualification.verdict === 'have' ? 'have' : 'do not have'} this qualification. This result is based on your answer.`;
   }
@@ -742,7 +745,7 @@ function EvaluationApp() {
           </div>
           <p className="helper">{evaluationVersion === 'v2'
             ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / have-not corrections remain available.'
-            : 'V1 sends the original posting segments to Jev for classification.'} Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
+            : 'V1 sends the original posting segments to Jev for classification.'} Jev compares selected career text and retrieved saved corrections by meaning. Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
@@ -766,12 +769,16 @@ function EvaluationApp() {
           <h3>Requirements & why they match</h3>
           <p className="criteria-guide">Each percentage is a requirement’s share of the overall score, not the evaluator’s confidence. Meets earns full points; partially meets earns half; other results earn no points.</p>
           <details className="assessment-guide"><summary>How are these results decided?</summary>
-            <p>The evaluator compares each requirement with passages from your selected career materials. Direct evidence can support “Meets”; related but incomplete evidence can support “Partially meets”. An explicit shortfall is “Misses”, contradictory evidence is “Conflicts”, and insufficient evidence is “Unknown”. Your confirmed or remembered answers take priority.</p>
+            <p>The evaluator compares each requirement by meaning with passages from your CV / career materials and your saved corrections. Equivalent wording can support “Meets”; related but incomplete evidence can support “Partially meets”. An explicit shortfall is “Misses”, contradictory evidence is “Conflicts”, and insufficient evidence is “Unknown”. Your confirmations and exact saved answers take priority; high-confidence equivalent saved corrections are also applied.</p>
             <p>The excerpts below help you review the decision. Previews are selected by matching words, not a separate assessment. The evaluator records a verdict for the full cited passage; it does not identify exactly which part of a requirement is missing.</p>
           </details>
           <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
             <div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
-            {criterion.qualification && <span className="badge">{criterion.qualification.source === 'remembered' ? 'remembered' : 'confirmed by you'}</span>}
+            {criterion.qualification ? <>
+              <span className="badge">{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</span>
+              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
+              {criterion.qualification.matchKind === 'semantic' && confirmationControls(criterion.title, 'Review saved match')}
+            </> : criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
             {criterion.suggestion && <div>
               <span className="badge">suggested from memory — confirm</span>
               <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {criterion.suggestion.verdict === 'have' ? 'Have' : 'Have not'}</p>

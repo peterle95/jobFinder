@@ -178,7 +178,7 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
         "failure" | "rate_limit" => return Err(("unavailable", None)),
         "malformed" => return Err(("malformed_output", None)),
         "incomplete" => return Err(("incomplete_output", None)),
-        "success" | "low_confidence" | "classification_mix" => {}
+        "success" | "low_confidence" | "classification_mix" | "semantic_memory" => {}
         _ => return Err(("invalid_fake_mode", None)),
     }
     let answers: BTreeMap<_, _> = batch
@@ -196,6 +196,8 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
                 if mode == "classification_mix" { "unknown" } else { "meets" }.to_owned()
             } else if q.criteria.contains_key("explicit") {
                 "unknown".into()
+            } else if q.criteria.contains_key("applies") {
+                if mode == "semantic_memory" { "applies" } else { "unknown" }.into()
             } else {
                 q.criteria
                     .keys()
@@ -414,7 +416,7 @@ where
                 timestamp: 0,
                 activity: "classified",
             }));
-            let batch = evaluation::matching(&requirements, &classes, &chunks);
+            let batch = evaluation::matching(&requirements, &classes, &chunks, remembered);
             if !batch.questions.is_empty() {
                 let response = match decide_batched(&client, &key, &batch, mode.as_deref()).await
                 {
@@ -700,7 +702,8 @@ mod tests {
         let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
             content: b"Built Rust systems".to_vec(), byte_length: 18, modified_unix_ms: None }];
         let posting = "Benefits:\nCompetitive salary\nRequirements:\nRust systems\nRust systems.";
-        for (version, count, score) in [(evaluation::Version::V1, 3, 66), (evaluation::Version::V2, 1, 100)] {
+        // The success fake marks every retrieved pair meets, including V1's unfiltered benefit.
+        for (version, count, score) in [(evaluation::Version::V1, 3, 100), (evaluation::Version::V2, 1, 100)] {
             let (_sender, receiver) = watch::channel(false);
             let mut events = Vec::new();
             let result = evaluate_with_mode(posting, &snapshots, version, &BTreeMap::new(), None, receiver,
@@ -765,7 +768,7 @@ mod tests {
                 |_| {}, Some("classification_mix".into())).await;
             assert_eq!(result.lifecycle, "completed");
             let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
-            assert_eq!(matching["answers"].as_object().unwrap().len(), if version == evaluation::Version::V2 { 2 } else { 3 });
+            assert_eq!(matching["answers"].as_object().unwrap().keys().filter(|id| id.contains("_c")).count(), if version == evaluation::Version::V2 { 2 } else { 3 });
             let report = result.report.unwrap();
             if version == evaluation::Version::V1 {
                 assert_eq!(report["criteria"].as_array().unwrap().len(), 3);
@@ -792,7 +795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remembered_qualifications_change_scoring_not_jev_inputs_or_v2_filter() {
+    async fn exact_qualifications_keep_precedence_and_memory_never_changes_classification_or_filter() {
         use crate::storage::QualificationVerdict::{Have, HaveNot};
         let remembered = BTreeMap::from([("german b2".into(), Have), ("rust systems".into(), HaveNot)]);
         let posting = "Requirements:\nGerman B2\nRust systems\nBenefits:\nFree lunch";
@@ -809,7 +812,7 @@ mod tests {
             assert_eq!(report["criteria"][1]["status"], "misses");
             assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
             assert_eq!(report["score"], if version == evaluation::Version::V2 { 50 } else { 34 });
-            assert_eq!(original.diagnostics.len(), resolved.diagnostics.len());
+            // Any added matching decisions follow the unchanged classification/filter diagnostics.
             for (before, after) in original.diagnostics.iter().zip(&resolved.diagnostics) {
                 assert_eq!(before.stream, after.stream);
                 assert_eq!(before.content, after.content);
@@ -824,11 +827,31 @@ mod tests {
             let (_sender, receiver) = watch::channel(false);
             let plain = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], version, &BTreeMap::new(), None, receiver,
                 |_| {}, Some("success".into())).await;
-            assert_eq!(plain.diagnostics.len(), suggested.diagnostics.len());
+            assert_eq!(suggested.diagnostics.len(), plain.diagnostics.len() + 1);
             for (before, after) in plain.diagnostics.iter().zip(&suggested.diagnostics) {
                 assert_eq!(before.stream, after.stream);
                 assert_eq!(before.content, after.content);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_corrections_reach_matching_and_saved_reports_in_both_versions() {
+        use crate::storage::QualificationVerdict::Have;
+        let statement = "professional working proficiency in english";
+        let remembered = BTreeMap::from([(statement.into(), Have)]);
+        for version in [evaluation::Version::V1, evaluation::Version::V2] {
+            let (_sender, receiver) = watch::channel(false);
+            let result = evaluate_with_mode("Requirements:\nStrong English communication skills", &[], version,
+                &remembered, None, receiver, |_| {}, Some("semantic_memory".into())).await;
+            assert_eq!(result.lifecycle, "completed");
+            let report = result.report.unwrap();
+            assert_eq!(report["criteria"][0]["status"], "meets");
+            assert_eq!(report["criteria"][0]["qualification"]["statement"], statement);
+            assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
+            assert_eq!(report["score"], 100);
+            let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
+            assert_eq!(matching["answers"]["r0_m0"]["choice"], "applies");
         }
     }
 

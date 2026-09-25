@@ -37,5 +37,5 @@ A per-item have / have-not verdict the user records on an Uncertainty or Actions
 _Avoid_: Vote, acknowledgement
 
 **Remembered Qualification**:
-A persisted Confirmation (normalized statement, have / have-not, timestamp) that future Evaluations auto-match exactly or surface as a suggestion on keyword overlap. Latest verdict wins; no verdict history is kept.
+A persisted Confirmation (normalized statement, have / have-not, timestamp) that future Evaluations can match by exact or confidently equivalent meaning, retaining the supporting statement in the report. Unresolved related statements can be suggested for confirmation. Latest verdict for the same normalized statement wins; no verdict history is kept.
 _Avoid_: Memory, profile, preference
