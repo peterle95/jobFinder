@@ -33,9 +33,9 @@ The read-only input files (for example the CV) selected from outside the writabl
 _Avoid_: CV, sources, attachments
 
 **Confirmation**:
-A per-item have / have-not verdict the user records on an Uncertainty or Actions item inside an Evaluation. Confirmations feed a recalculated Run; they never edit a sealed report.
+A per-item have / partially-have / have-not verdict the user records on an Uncertainty or Actions item inside an Evaluation. Partially-have earns half the credit of have. Confirmations feed a recalculated Run; they never edit a sealed report.
 _Avoid_: Vote, acknowledgement
 
 **Remembered Qualification**:
-A persisted Confirmation (normalized statement, have / have-not, timestamp) that future Evaluations can match by exact or confidently equivalent meaning, retaining the supporting statement in the report. Unresolved related statements can be suggested for confirmation. Latest verdict for the same normalized statement wins; no verdict history is kept.
+A persisted Confirmation (normalized statement, have / partially-have / have-not, timestamp) that future Evaluations can match by exact or confidently equivalent meaning, retaining the supporting statement in the report. Unresolved related statements can be suggested for confirmation. Latest verdict for the same normalized statement wins; no verdict history is kept.
 _Avoid_: Memory, profile, preference

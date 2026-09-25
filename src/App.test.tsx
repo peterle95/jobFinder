@@ -153,6 +153,7 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   let qualifications = [
     { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' },
     { normalizedStatement: 'rust systems', verdict: 'have_not', updatedAt: '2026-09-22 09:15:00+00' },
+    { normalizedStatement: 'sql systems', verdict: 'partially_have', updatedAt: '2026-09-25 09:15:00+00' },
   ];
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: missing };
@@ -166,7 +167,7 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   });
   const view = render(<App />);
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
-  await panel.findByText('2 saved · 1 Have · 1 Have not');
+  await panel.findByText('3 saved · 1 Have · 1 Partially have · 1 Have not');
   expect(panel.queryByText('german b2')).toBeNull();
   const toggle = panel.getByRole('button', { name: /Remembered Qualifications/ });
   expect(toggle.getAttribute('aria-expanded')).toBe('false');
@@ -174,11 +175,12 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   fireEvent.click(toggle);
   await panel.findByText('german b2');
   const rows = panel.getAllByRole('listitem');
-  expect(rows).toHaveLength(2);
+  expect(rows).toHaveLength(3);
   expect(within(rows[0]).getByText('Have')).toBeTruthy();
   expect(within(rows[0]).getByText('2026-09-21')).toBeTruthy();
   expect(within(rows[1]).getByText('Have not')).toBeTruthy();
   expect(within(rows[1]).getByText('2026-09-22')).toBeTruthy();
+  expect(within(rows[2]).getByText('Partially have')).toBeTruthy();
   fireEvent.change(panel.getByRole('searchbox', { name: 'Find a qualification' }), { target: { value: 'RUST' } });
   expect(panel.queryByText('german b2')).toBeNull();
   expect(panel.getByText('rust systems')).toBeTruthy();
@@ -193,6 +195,8 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   await screen.findByText('rust systems');
   expect(screen.queryByText('german b2')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Remove rust systems' }));
+  await waitFor(() => expect(screen.queryByText('rust systems')).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: 'Remove sql systems' }));
   expect(await screen.findByText('No Remembered Qualifications saved yet.')).toBeTruthy();
 });
 
@@ -254,7 +258,11 @@ test('Settings waits for qualification removal, preserves failed entries, and al
   await screen.findByText('No Remembered Qualifications saved yet.');
 });
 
-test.each(['have', 'have_not'] as const)('a %s suggestion needs explicit confirmation and Recalculate to promote its phrasing', async verdict => {
+test.each([
+  ['have', 'I have this', 'meets', 100],
+  ['partially_have', 'I partially have this', 'partially_meets', 50],
+  ['have_not', "I don't have this", 'misses', 0],
+] as const)('a %s suggestion needs explicit confirmation and Recalculate to promote its phrasing', async (verdict, label, status, score) => {
   const title = 'German B2 certification';
   const criterion = { title, weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [],
     suggestion: { statement: 'german b2', verdict } };
@@ -268,14 +276,13 @@ test.each(['have', 'have_not'] as const)('a %s suggestion needs explicit confirm
     if (command === 'load_evaluation') return evaluation;
     if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: '2',
       runs: [originalRun, { ...originalRun, id: '2', priorRunId: '1' }],
-      acceptedReport: { ...report, score: verdict === 'have' ? 100 : 0, uncertainty: [], actions: [],
-        criteria: [{ title, weight: 100, status: verdict === 'have' ? 'meets' : 'misses', rationale: 'Confirmed by you.', evidence: [],
+      acceptedReport: { ...report, score, uncertainty: [], actions: [],
+        criteria: [{ title, weight: 100, status, rationale: 'Confirmed by you.', evidence: [],
           qualification: { verdict, source: 'confirmed_by_you' } }] } };
     throw new Error('Unexpected command');
   });
   render(<App />);
   await openEvaluationInMain('1');
-  const label = verdict === 'have' ? 'I have this' : "I don't have this";
   await screen.findByText('suggested from memory — confirm');
   expect(screen.getByText('german b2')).toBeTruthy();
   expect(screen.getByText('unknown', { exact: true })).toBeTruthy();
@@ -287,8 +294,9 @@ test.each(['have', 'have_not'] as const)('a %s suggestion needs explicit confirm
   expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
   fireEvent.click(suggestion.getByRole('button', { name: 'Undo' }));
   expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(suggestion.getByRole('button', { name: `Confirm: ${label}` }));
   const uncertainty = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  fireEvent.click(uncertainty.getByRole('button', { name: label }));
+  expect(suggestion.getByRole('button', { name: `Confirm: ${label}` }).getAttribute('aria-pressed')).toBe('true');
   expect(uncertainty.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
   await screen.findByText('Recalculated in Run 2. Your qualifications are remembered.');
@@ -297,6 +305,8 @@ test.each(['have', 'have_not'] as const)('a %s suggestion needs explicit confirm
   });
   expect(screen.queryByText('suggested from memory — confirm')).toBeNull();
   expect(screen.getByText('confirmed by you', { exact: true })).toBeTruthy();
+  expect(screen.getByText(`${score} / 100 possible points`)).toBeTruthy();
+  if (verdict === 'partially_have') expect(screen.getByText(/You confirmed you partially have this qualification/)).toBeTruthy();
 });
 
 test('confirmations share pending choices, undo, survive save failure, and recalculate into a linked Run', async () => {

@@ -29,11 +29,13 @@ type RequirementFilter = {
 };
 type RunEvent = { contractVersion: string; type: string; activity?: string; lifecycle?: string; outcome?: string; filter?: RequirementFilter };
 type Evidence = { kind: string; source: string; excerpt?: string | null; url?: string | null };
-type Verdict = 'have' | 'have_not';
+type Verdict = 'have' | 'partially_have' | 'have_not';
+const verdictLabels = { have: 'Have', partially_have: 'Partially have', have_not: 'Have not' };
+const confirmationLabels = { have: 'I have this', partially_have: 'I partially have this', have_not: "I don't have this" };
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   suggestion?: { statement: string; verdict: Verdict };
-  qualification?: { verdict: 'have' | 'have_not'; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
+  qualification?: { verdict: Verdict; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
@@ -58,10 +60,10 @@ const defaults: Config = {
 function criterionExplanation(criterion: Criterion) {
   if (criterion.qualification) {
     if (criterion.qualification.matchKind === 'semantic') {
-      return `Your saved “${criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
+      return `Your saved “${verdictLabels[criterion.qualification.verdict]}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
     }
     const origin = criterion.qualification.source === 'remembered' ? 'Your saved answer says' : 'You confirmed';
-    return `${origin} you ${criterion.qualification.verdict === 'have' ? 'have' : 'do not have'} this qualification. This result is based on your answer.`;
+    return `${origin} you ${criterion.qualification.verdict === 'have_not' ? 'do not have' : verdictLabels[criterion.qualification.verdict].toLowerCase()} this qualification. This result is based on your answer.`;
   }
   // Translate the engine's stock wording for saved reports as well as new ones.
   if (!criterion.rationale.startsWith('Selected career material')) return criterion.rationale;
@@ -203,7 +205,7 @@ function RememberedQualificationsPanel() {
   return <section className="glass qualifications-card" aria-label="Remembered Qualifications" aria-busy={busy}>
     <h2><button type="button" className="qualification-toggle" aria-expanded={expanded} aria-controls="saved-qualifications" onClick={() => setExpanded(!expanded)}>
       <span><span className="eyebrow">Your saved answers</span>Remembered Qualifications
-        <span className="helper">{qualifications ? `${qualifications.length} saved · ${qualifications.filter(item => item.verdict === 'have').length} Have · ${qualifications.filter(item => item.verdict === 'have_not').length} Have not` : 'Saved answers for future evaluations'}</span>
+        <span className="helper">{qualifications ? `${qualifications.length} saved · ${qualifications.filter(item => item.verdict === 'have').length} Have · ${qualifications.filter(item => item.verdict === 'partially_have').length} Partially have · ${qualifications.filter(item => item.verdict === 'have_not').length} Have not` : 'Saved answers for future evaluations'}</span>
       </span><span className="disclosure-arrow" aria-hidden="true">{expanded ? '−' : '+'}</span>
     </button></h2>
     <div className="section-heading"><span className="helper">{expanded ? 'Review or remove your saved answers.' : 'Click to browse and manage your qualifications.'}</span><button className="quiet-button" type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button></div>
@@ -213,7 +215,7 @@ function RememberedQualificationsPanel() {
     {!!qualifications?.length && <label>Find a qualification<input type="search" value={search} placeholder="Search your saved answers" onChange={event => setSearch(event.target.value)} /></label>}
     {qualifications && (qualifications.length ? <ul className="criteria qualification-list">{visible?.map(item => <li className="criterion" key={item.normalizedStatement}>
       <p className="source-path">{item.normalizedStatement}</p>
-      <div className="actions"><span className={`status ${item.verdict === 'have' ? 'ready' : 'missing'}`}>{item.verdict === 'have' ? 'Have' : 'Have not'}</span><time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
+      <div className="actions"><span className={`status ${item.verdict === 'have' ? 'ready' : 'missing'}`}>{verdictLabels[item.verdict]}</span><time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
         <button type="button" aria-label={`Remove ${item.normalizedStatement}`} disabled={busy} onClick={() => void remove(item.normalizedStatement)}>Remove</button></div>
     </li>)}</ul> : <p className="helper">No Remembered Qualifications saved yet.</p>)}
     {!!qualifications?.length && visible?.length === 0 && <p className="helper">No qualifications match your search.</p>}
@@ -633,11 +635,12 @@ function EvaluationApp() {
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || evalBusy || documentBusy || recalculateBusy;
     return <div className="actions" role="group" aria-label={`${heading}: ${item}`}>
-      {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {suggestion.verdict === 'have' ? 'I have this' : "I don't have this"}</button> : <>
+      {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {confirmationLabels[suggestion.verdict]}</button> : <>
         <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
+        <button type="button" aria-pressed={pending === 'partially_have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'partially_have' }))}>I partially have this</button>
         <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
       </>}
-      {pending && <><span className="helper">Pending: {pending === 'have' ? 'I have this' : "I don't have this"}</span>
+      {pending && <><span className="helper">Pending: {confirmationLabels[pending]}</span>
         <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
       {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
     </div>;
@@ -715,7 +718,7 @@ function EvaluationApp() {
             <button type="button" aria-pressed={evaluationVersion === 'v2'} className={evaluationVersion === 'v2' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v2')}>V2 — CV-relevant only</button>
           </div>
           <p className="helper">{evaluationVersion === 'v2'
-            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / have-not corrections remain available.'
+            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / partially have / have-not corrections remain available.'
             : 'V1 sends the original posting segments to Jev for classification.'} Jev compares selected career text and retrieved saved corrections by meaning. Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
@@ -748,12 +751,12 @@ function EvaluationApp() {
             <div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
             {criterion.qualification ? <>
               <span className="badge">{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</span>
-              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {criterion.qualification.verdict === 'have' ? 'Have' : 'Have not'}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
+              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
               {criterion.qualification.matchKind === 'semantic' && confirmationControls(criterion.title, 'Review saved match')}
             </> : criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
             {criterion.suggestion && <div>
               <span className="badge">suggested from memory — confirm</span>
-              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {criterion.suggestion.verdict === 'have' ? 'Have' : 'Have not'}</p>
+              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {verdictLabels[criterion.suggestion.verdict]}</p>
               {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
             </div>}
             <p className="criterion-explanation"><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
@@ -767,7 +770,7 @@ function EvaluationApp() {
               </li>)}</ul></div>
           ))}
           <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || evalBusy || documentBusy || recalculateBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
-            <span className="helper">Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
+            <span className="helper">Have earns full points; Partially have earns half; Have not earns none. Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
            <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
