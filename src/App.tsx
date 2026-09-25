@@ -782,7 +782,7 @@ function EvaluationApp() {
                return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
                  <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
                  <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                   <button type="button" onClick={() => void copyDocument(document)} disabled={!desktop}>Copy {label}</button></div>
+                                       <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button></div>
                </section>;
              })}
            </section>
