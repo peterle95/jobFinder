@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { FILTER_REQUEST_EVENT, FILTER_UPDATED_EVENT, OPEN_EVALUATION_EVENT, SETTINGS_CHANGED_EVENT, type Config, type Diagnostic } from './App';
+import App, { FILTER_REQUEST_EVENT, FILTER_UPDATED_EVENT, OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -666,14 +666,16 @@ test('does not report a failed save when only the subsequent checks fail', async
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
-test('history window lists Evaluations and asks the main window to load the selected one', async () => {
+test('history page lists Evaluations and loads the selected one in the app', async () => {
   const accepted = { id: '1', title: 'Accepted posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
   const incomplete = { id: '2', title: 'Incomplete posting', lifecycle: 'incomplete', createdAt: '2026-09-08T12:00:00Z', score: null, recommendation: null };
   const cancelled = { id: '3', title: 'Cancelled posting', lifecycle: 'cancelled', createdAt: '2026-09-07T12:00:00Z', score: null, recommendation: null };
   const failed = { id: '4', title: 'Failed posting', lifecycle: 'failed', createdAt: '2026-09-06T12:00:00Z', score: null, recommendation: null };
   const active = { id: '5', title: 'Active posting', lifecycle: 'submitted', createdAt: '2026-09-05T12:00:00Z', score: null, recommendation: null };
   vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
     if (command === 'list_evaluations') return [accepted, incomplete, cancelled, failed, active];
+    if (command === 'load_evaluation') return { ...accepted, posting: accepted.title, acceptedReport: null, snapshots: [], runs: [], documents: [] };
     throw new Error('Unexpected command');
   });
   window.location.hash = '#/history';
@@ -683,8 +685,10 @@ test('history window lists Evaluations and asks the main window to load the sele
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
-  await waitFor(() => expect(emit).toHaveBeenCalledWith(OPEN_EVALUATION_EVENT, { evaluation_id: '1' }));
-  expect(invoke).not.toHaveBeenCalledWith('load_evaluation', expect.anything());
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
+  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
+  expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
 
 test('main window loads the Evaluation requested from the history window', async () => {
@@ -707,22 +711,28 @@ test('main window loads the Evaluation requested from the history window', async
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
 });
 
-test('header Settings and Local History buttons open their windows', async () => {
+test.each([
+  ['Settings', 'Make yourself at home'],
+  ['Local History', 'Evaluation history'],
+])('%s opens an in-app page and Back preserves the posting and version', async (page, heading) => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'open_history_window') return undefined;
-    if (command === 'open_settings_window') return undefined;
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
-  expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
-  expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_settings_window'));
-  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('open_history_window'));
-  expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
+  await screen.findByRole('button', { name: 'Local History' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'V1 — Original' }));
+  fireEvent.click(screen.getByRole('button', { name: page }));
+  expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
+  expect(screen.getByRole('button', { name: 'V1 — Original' }).getAttribute('aria-pressed')).toBe('true');
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
 });
 
 test('main window shows only the Evaluation desk without the settings sections', async () => {
@@ -737,8 +747,68 @@ test('main window shows only the Evaluation desk without the settings sections',
   expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
 });
 
-test('settings window emits a settings-changed event after saving', async () => {
-  window.location.hash = '#/settings';
+test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back restores cancellation and its result', async page => {
+  let finish!: (value: unknown) => void;
+  const result = { id: '1', posting: 'Active posting', lifecycle: 'cancelled', acceptedReport: null,
+    createdAt: 'now', snapshots: [], runs: [], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_remembered_qualifications') return [];
+    if (command === 'list_evaluations') return [{ id: '2', title: 'Older posting', lifecycle: 'failed', createdAt: 'now', score: null, recommendation: null }];
+    if (command === 'start_evaluation') return new Promise(resolve => { finish = resolve; });
+    if (command === 'cancel_active_evaluation') return undefined;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: result.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: page }));
+  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /Older posting/ });
+  expect((blocked as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/An operation is still running/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel active Run' }));
+  expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation');
+  fireEvent.click(screen.getByRole('button', { name: page }));
+  await act(async () => finish(result));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByText('Run cancelled. No report was accepted; review the Run lifecycle.')).toBeTruthy();
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(result.posting);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'start_evaluation')).toHaveLength(1);
+});
+
+test('history errors can be refreshed and Back works while page data is still loading', async () => {
+  let fail = true;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return new Promise(() => {});
+    if (command === 'list_remembered_qualifications') return [];
+    if (command === 'list_evaluations') {
+      if (fail) throw new Error('SECRET');
+      return [];
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('run_diagnostics'));
+  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('Local history is unavailable. Check PostgreSQL and refresh.');
+  expect(document.body.textContent).not.toContain('SECRET');
+  fail = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+});
+
+test('saving in-app settings updates the Evaluation source boundary without an event bridge', async () => {
+  persisted = config;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config: persisted, diagnostic: missing };
     if (command === 'run_diagnostics') return checks;
@@ -746,28 +816,19 @@ test('settings window emits a settings-changed event after saving', async () => 
     throw new Error('Unexpected command');
   });
   render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Draft posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Obsidian repository'), { target: { value: config.repository } });
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  const newPath = 'C:\\disposable\\new-cv.md';
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: newPath } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
-  await waitFor(() => expect(emit).toHaveBeenCalledWith(SETTINGS_CHANGED_EVENT));
-});
-
-test('main window reloads the saved source boundary when settings change', async () => {
-  vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    throw new Error('Unexpected command');
-  });
-  render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
-  const settingsListener = await waitFor(() => {
-    const found = vi.mocked(listen).mock.calls.find(([event]) => event === SETTINGS_CHANGED_EVENT);
-    expect(found).toBeTruthy();
-    return found as unknown as [string, () => void];
-  });
-  settingsListener[1]();
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_config'));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Draft posting');
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ paths: [newPath] })));
 });
 
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
@@ -806,6 +867,13 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
+  for (const page of ['Settings', 'Local History']) {
+    fireEvent.click(screen.getByRole('button', { name: page }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
+    expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
+    expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('New posting');
+    expect(screen.getByRole('article', { name: 'Accepted report' })).toBeTruthy();
+  }
   fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));

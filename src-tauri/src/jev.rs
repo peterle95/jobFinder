@@ -732,6 +732,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_recruiting_hook_never_reaches_classification_or_scoring() {
+        let hook = "Du hast schon mal etwas mit KI gebaut, das danach wirklich jemand benutzt hat, und willst nicht wieder ein Praktikum, in dem du Folien formatierst?";
+        let qualification = "Du hast schon etwas gebaut, das funktioniert hat.";
+        let posting = format!("{hook}\nQualifikation\nWas du mitbringst\n{qualification}\nZeig es uns, das zählt mehr als jede Note.");
+        let (_sender, receiver) = watch::channel(false);
+        // Even a provider calling everything must_have cannot restore locally excluded text.
+        let result = evaluate_with_mode(&posting, &[], evaluation::Version::V2,
+            &BTreeMap::new(), None, receiver, |_| {}, Some("success".into())).await;
+        assert_eq!(result.lifecycle, "completed");
+        let classes: Value = serde_json::from_slice(&result.diagnostics[1].content).unwrap();
+        assert!(classes["answers"].get("r0").is_none());
+        assert_eq!(classes["answers"].as_object().unwrap().len(), 1);
+        let report = result.report.unwrap();
+        assert_eq!(report["criteria"].as_array().unwrap().len(), 1);
+        assert_eq!(report["criteria"][0]["title"], qualification);
+        assert_eq!(report["criteria"][0]["weight"], 100);
+    }
+
+    #[tokio::test]
     async fn v2_matches_only_classified_qualifications_and_preserves_corrections() {
         use crate::storage::QualificationVerdict::{Have, HaveNot};
         // Unknown headings/wording pass the local filter; provider classifications decide eligibility.

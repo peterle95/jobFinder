@@ -33,7 +33,8 @@ fn context_heading(text: &str) -> bool {
         | "wir bieten" | "wir bieten dir" | "wir bieten ihnen" | "was wir bieten"
         | "das bieten wir dir" | "das bieten wir ihnen" | "deine benefits" | "ihre benefits"
         | "unser angebot" | "deine vorteile" | "vergütung" | "gehalt"
-        | "bewerbung" | "jetzt bewerben" | "so bewirbst du dich" | "bewerbungsprozess")
+        | "bewerbung" | "jetzt bewerben" | "so bewirbst du dich" | "bewerbungsprozess"
+        | "was du davon hast" | "wie es weitergeht")
 }
 
 fn qualification_heading(text: &str) -> bool {
@@ -45,7 +46,7 @@ fn qualification_heading(text: &str) -> bool {
         | "what you need" | "what you will need" | "what you bring to the table"
         | "essential skills" | "key requirements" | "minimum qualifications"
         | "nice to have" | "nice to haves" | "must have" | "must haves" | "bonus points"
-        | "anforderungen" | "qualifikationen" | "voraussetzungen" | "kenntnisse"
+        | "anforderungen" | "qualifikation" | "qualifikationen" | "voraussetzungen" | "kenntnisse"
         | "dein profil" | "ihr profil" | "deine qualifikationen" | "ihre qualifikationen"
         | "das bringst du mit" | "das bringen sie mit" | "was du mitbringst" | "was sie mitbringen"
         | "was du mitbringen solltest" | "das solltest du mitbringen" | "was wir erwarten"
@@ -59,7 +60,7 @@ fn responsibility_heading(text: &str) -> bool {
         | "what you'll do" | "what you will do" | "your tasks" | "your impact"
         | "aufgaben" | "deine aufgaben" | "ihre aufgaben" | "dein aufgabenbereich"
         | "ihr aufgabengebiet" | "deine tätigkeiten" | "ihre tätigkeiten"
-        | "was du bei uns machst" | "das machst du bei uns" | "dein beitrag")
+        | "was du bei uns machst" | "was du hier machst" | "das machst du bei uns" | "dein beitrag")
 }
 
 pub(super) fn known_heading(text: &str) -> bool {
@@ -85,9 +86,15 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
         "send your résumé", "application deadline", "applications close", "reference number",
         "recruitment agencies", "recruiting agencies",
         "jetzt bewerben", "bewirb dich", "bewerben sie sich", "sende uns", "senden sie uns",
-        "schicke uns", "bewerbungsfrist", "bewerbungsunterlagen",
+        "schicke uns", "bewerbungsfrist", "bewerbungsunterlagen", "zeig es uns", "zeige es uns",
     ]) {
         return Some("Application instructions, not a qualification to compare with a CV.");
+    }
+    // ponytail: recognize explicit motivational hooks outside profiles; leave other
+    // questions to Jev so question-shaped qualifications are not discarded.
+    if !qualification_heading(&requirement.heading) && text.ends_with('?')
+        && contains_any(&text, &["und willst ", "und möchtest ", "and want ", "and are looking for "]) {
+        return Some("Recruiting hook about the candidate's next role, not a standalone qualification.");
     }
     if ["salary:", "compensation:", "job id:", "posted:", "job type:", "employment type:",
         "gehalt:", "vergütung:", "stellen id:", "kennziffer:", "vertragsart:"]
@@ -160,6 +167,91 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excludes_recruiting_hook_but_keeps_actual_qualifications() {
+        let hook = "Du hast schon mal etwas mit KI gebaut, das danach wirklich jemand benutzt hat, und willst nicht wieder ein Praktikum, in dem du Folien formatierst?";
+        let qualification = "Du hast schon etwas gebaut, das funktioniert hat.";
+        let posting = format!(r#"{hook}
+Aufgaben
+Was du hier machst
+
+Immotalente besetzt kaufmännische Stellen in Hausverwaltungen. Dahinter läuft ein selbstgebautes System: Kandidaten werden gefunden, bewertet und angeschrieben, über sechzehn Mandate hinweg. Dazu ein Wissensspeicher, in dem Mandate, Kunden und Abläufe liegen und aus dem heraus KI-Agenten arbeiten.
+
+Das System funktioniert, und es hat Lücken. Du arbeitest an beidem.
+
+Du baust Agenten für Aufgaben, die heute Handarbeit sind. Interviewnotizen zu Kandidatendossiers. Kundebriefings zu Mandatsakten. Prüfläufe, die melden, wenn eine Tabelle still aufgehört hat zu rechnen. Terminvorschläge, Nachfassen, Berichte.
+
+Du entwickelst die Textqualität weiter. Die Ansprachetexte an Kandidaten klingen noch nach Maschine. Woran das liegt, ist analysiert und dokumentiert. Es umzusetzen ist offen, und es ist die Arbeit mit dem größten Hebel.
+
+Du schließt Lücken im Bestand. Echte Fahrzeiten statt geschätzter. Datenprüfungen vor dem Import. Ein Abnahme-Test, der vor jeder Freigabe läuft.
+
+Und du prüfst, was du gebaut hast. In diesem System sind Fehler unsichtbar: eine Spalte hat fünf Wochen nichts gerechnet, während die Oberfläche „100 Prozent fertig" anzeigte. Wer hier baut, ohne hinterher das Verhalten zu prüfen, richtet mehr Schaden an als Nutzen. Das ist die eine Regel, die nicht verhandelbar ist.
+
+Du arbeitest direkt mit dem Gründer. Keine Ebene dazwischen, keine Abstimmungsrunden.
+
+Qualifikation
+Was du mitbringst
+
+{qualification} Ein Skript, ein Automatisierungs-Workflow, ein Werkzeug mit einer KI dahinter, irgendetwas, das ein Problem gelöst hat, das nicht deins war. Zeig es uns, das zählt mehr als jede Note.
+
+Zusammen mit Claude & Co kommst du mit JSON und einer REST-Schnittstelle klar und schreibst kleine Skripte, in JavaScript oder Python. Du schreibst sauberes Deutsch und merkst, wenn ein Satz nach Maschine klingt. Du hast die Angewohnheit, nach einer Änderung nachzusehen, ob sie wirklich umgesetzt wurde, statt der Erfolgsmeldung zu glauben.
+
+Welches Fach du studierst, ist zweitrangig. Immobilien- oder Recruiting-Vorkenntnisse brauchst du nicht. Sie sind hilfreich, aber keine Voraussetzung.
+
+Benefits
+Was du davon hast
+
+Du baust für einen echten Betrieb, nicht für eine Übungsaufgabe. Was du baust, läuft am nächsten Tag gegen echte Kandidaten und echte Kunden.
+Du arbeitest mit dem aktuellen Werkzeugkasten: Claude, Clay, n8n, Lemlist, Recruiterflow, eigene HTML-Werkzeuge. Nichts davon ist Spielzeug, alles davon ist im Einsatz.
+Du siehst die ganze Kette, von der Suche über die Bewertung bis zur Platzierung. Die meisten Praktika zeigen dir einen Ausschnitt.
+Du bekommst ein Zeugnis mit Zahlen darin, nicht mit Aufgabenlisten. Was du gebaut hast, was es eingespart hat, was du gefunden hast.
+Wie es weitergeht
+
+Melde dich über diese Anzeige. Erzähle von dir und wann dein Praktikum starten muss, wie lange es geht, und ein Link oder Screenshot von etwas, das du gebaut hast. Zwei Sätze dazu, was daran schwierig war.
+
+Wir antworten innerhalb von drei Werktagen."#);
+        let (selected, report) = prepare(&posting);
+        assert!(!selected.iter().any(|r| r.text == hook), "Recruiting hook must not become a scored qualification");
+        assert!(selected.iter().any(|r| r.text == qualification));
+        assert!(selected.iter().any(|r| r.text.starts_with("Zusammen mit Claude & Co")));
+        assert!(selected.iter().any(|r| r.text.starts_with("Du schreibst sauberes Deutsch")));
+        assert!(selected.iter().all(|r| qualification_heading(&r.heading)));
+        assert!(!selected.iter().any(|r| r.text.starts_with("Zeig es uns")));
+        assert!(report.items.iter().any(|item| item.requirement.text == hook && !item.included));
+    }
+
+    #[test]
+    fn distinguishes_recruiting_questions_from_skill_questions() {
+        for hook in [
+            "Du hast KI-Erfahrung und möchtest endlich etwas bewegen?",
+            "You have built AI tools and want a more rewarding internship?",
+        ] {
+            assert!(prepare(hook).0.is_empty(), "{hook}");
+        }
+        for qualification in [
+            "Hast du Erfahrung mit Python?",
+            "Du hast schon mal etwas mit KI gebaut, das danach wirklich jemand benutzt hat?",
+            "Do you have experience building AI tools?",
+            "You must have experience with Python.",
+        ] {
+            assert_eq!(prepare(qualification).0.len(), 1, "{qualification}");
+        }
+        // Motivation wording can be part of a concrete requirement in the profile.
+        assert_eq!(prepare("Requirements\nYou have Python experience and want to learn Rust?").0.len(), 1);
+    }
+
+    #[test]
+    fn recognizes_internship_sections_and_excludes_portfolio_instructions() {
+        let posting = "Was du hier machst\nDu baust Agenten für Aufgaben, die heute Handarbeit sind.\n\
+            Qualifikation\nDu schreibst sauberes Deutsch.\n\
+            Zeig es uns, das zählt mehr als jede Note.\n\
+            Was du davon hast\nDu baust für einen echten Betrieb.\n\
+            Wie es weitergeht\nErzähle von dir und wann dein Praktikum starten muss.";
+        assert_eq!(prepare(posting).0.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [
+            "Du schreibst sauberes Deutsch.",
+        ]);
+    }
 
     #[test]
     fn v2_selects_only_requirements_from_fullstack_posting() {
