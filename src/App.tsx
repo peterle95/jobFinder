@@ -1,6 +1,9 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
+
+const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
+const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
@@ -699,6 +702,9 @@ function EvaluationApp() {
   const canStart = !busy && !evalBusy && !documentBusy && !recalculateBusy && desktop && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const workBusy = evalBusy || documentBusy || recalculateBusy;
+  const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
+  const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
+  const cv = evaluation?.documents.find(document => document.kind === 'cv');
 
   if (page === 'settings') return <SettingsApp onBack={() => setPage('evaluation')} onChanged={settingsChanged} workBusy={workBusy} />;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null}
@@ -707,6 +713,7 @@ function EvaluationApp() {
   return <div className="shell">
     <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions"><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
     <main id="main" tabIndex={-1}>
+        {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3></section>}
           <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
@@ -773,7 +780,7 @@ function EvaluationApp() {
             <span className="helper">Have earns full points; Partially have earns half; Have not earns none. Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
-           <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
+            {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
               <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
              <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate CV</button>
                <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate cover letter</button>
@@ -791,8 +798,9 @@ function EvaluationApp() {
                                        <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button></div>
                </section>;
              })}
-           </section>
-         </article>}
+            </section>}
+          </article>}
+          {pdfPrototype && PrototypeGeneratedCv && <Suspense fallback={<p>Loading PDF prototype...</p>}><PrototypeGeneratedCv key={evaluation?.id ?? 'sample'} sourceMarkdown={cv ? documentDrafts[cv.id] ?? cv.content : undefined} /></Suspense>}
       </section>
     </main>
     <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
