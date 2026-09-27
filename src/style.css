@@ -63,11 +63,10 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .history-entry small, .history-score { grid-column: 1 / -1; color: #50627c; font-size: 11px; }
 .history-score { color: #175437; font-weight: 650; }
 .history-notice { margin: 14px 0 0; color: #8b2917; font-size: 12px; }
-.selected-evaluation { border-bottom: 1px solid #c7d5e7; margin-bottom: 20px; padding-bottom: 16px; }
-.selected-evaluation pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; color: #34465f; }
 .status.submitted, .status.running { background: #dce9ff; color: #244f9c; }
 .evaluation { margin-top: 16px; }
 .evaluation textarea { min-height: 160px; }
+.evaluation > textarea { margin: 6px 0 14px; }
 .settings-main { display: grid; gap: 24px; min-width: 0; }
 .qualifications-card { border-color: #c2d6f5; background: linear-gradient(120deg, #f8fbff, #e9f2ff); }
 .qualifications-card h2 { margin-bottom: 8px; }

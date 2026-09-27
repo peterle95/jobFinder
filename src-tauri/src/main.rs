@@ -273,13 +273,12 @@ async fn execute_evaluation(
     _config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
-    version: evaluation::Version,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: {}classify up to 64 posting segments; semantic-matching.v1: compare top-6 of up to 100 frozen text chunks and top-6 saved corrections by meaning; host evidence, confidence >= 0.70 (partial >= 0.50, semantic correction >= 0.85); confirmations/exact corrections take precedence. Selected snapshots: {}.", version.prompt_version(), if version == evaluation::Version::V2 { "cv-relevance.v2 English/German local filter first (up to 2048 segments, exclude duties, context and duplicates); match and score only must_have/nice_to_have classifications with weights 3/1; " } else { "weights 3/1/1; " }, evaluation.snapshots.len());
+    let prompt = format!("{}: cv-relevance.v2 English/German local filter first (up to 2048 segments, exclude duties, context and duplicates); classify up to 64 posting segments; match and score only must_have/nice_to_have classifications with weights 3/1; semantic-matching.v1: compare top-6 of up to 100 frozen text chunks and top-6 saved corrections by meaning; host evidence, confidence >= 0.70 (partial >= 0.50, semantic correction >= 0.85); confirmations/exact corrections take precedence. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
@@ -296,7 +295,6 @@ async fn execute_evaluation(
         let output = jev::evaluate(
             &evaluation.posting,
             &evaluation.snapshots,
-            version,
             &remembered,
             timeout_ms,
             cancellation,
@@ -342,7 +340,7 @@ async fn execute_evaluation(
                 evaluation_id: evaluation.id.clone(),
                 prior_run_id,
                 prompt,
-                prompt_version: version.prompt_version().into(),
+                prompt_version: evaluation::PROMPT_VERSION.into(),
                 contract_version: evaluation::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
                 effort: output.effort.unwrap_or("unresolved".into()),
@@ -371,7 +369,6 @@ async fn execute_evaluation(
 async fn start_evaluation(
     posting: String,
     paths: Vec<String>,
-    evaluation_version: Option<evaluation::Version>,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
@@ -428,7 +425,6 @@ async fn start_evaluation(
         &config,
         evaluation,
         None,
-        evaluation_version.unwrap_or_default(),
         timeout_ms,
         on_event,
         cancellation,
@@ -483,8 +479,7 @@ async fn retry_evaluation(
             return Err(error);
         }
     };
-    let prior_run = evaluation.runs.iter().find(|run| run.id == prior_run_id);
-    if prior_run.is_none() {
+    if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
         pool.close().await;
         active_runs.finish();
         return Err(storage::StorageError {
@@ -492,17 +487,11 @@ async fn retry_evaluation(
             message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
         });
     }
-    let version = if prior_run.unwrap().prompt_version == evaluation::Version::V2.prompt_version() {
-        evaluation::Version::V2
-    } else {
-        evaluation::Version::V1
-    };
     let result = execute_evaluation(
         &pool,
         &config,
         evaluation,
         Some(prior_run_id),
-        version,
         timeout_ms,
         on_event,
         cancellation,
@@ -1033,7 +1022,7 @@ mod tests {
             if evaluation["acceptedReport"]["score"] != 100 {
                 return Err("expected aggregated score 100".into());
             }
-            if evaluation["runs"][0]["promptVersion"] != "evaluation.jev.v1"
+            if evaluation["runs"][0]["promptVersion"] != "evaluation.jev.v2"
                 || evaluation["runs"][0]["contractVersion"] != "jobfinder.jev.v1"
                 || evaluation["runs"][0]["effort"] != "structured-decision"
             {
@@ -1226,6 +1215,29 @@ mod tests {
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());
+            }
+            let older = call("create_evaluation", json!({
+                "posting": "Requirements:\nRust systems\nBenefits:\nFree lunch",
+                "paths": [sources.join("cv.md")],
+            })).map_err(|error| error.to_string())?;
+            let prior = call("persist_run", json!({ "request": {
+                "evaluationId": older["id"], "priorRunId": null, "prompt": "Older run",
+                "promptVersion": "evaluation.jev.v1", "contractVersion": "jobfinder.jev.v1",
+                "model": "fake-jev", "effort": "structured-decision", "lifecycle": "failed",
+            }})).map_err(|error| error.to_string())?;
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+            let upgraded = call("retry_evaluation", json!({
+                "evaluation_id": older["id"], "prior_run_id": prior["id"],
+                "timeout_ms": null, "on_event": "__CHANNEL__:13",
+            })).map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
+            if upgraded["runs"][0]["promptVersion"] != "evaluation.jev.v1"
+                || upgraded["runs"][1]["promptVersion"] != "evaluation.jev.v2"
+                || upgraded["runs"][1]["priorRunId"] != prior["id"]
+                || upgraded["acceptedReport"]["criteria"].as_array().map_or(0, Vec::len) != 1
+                || upgraded["acceptedReport"]["criteria"][0]["title"] != "Rust systems"
+            {
+                return Err("retry of an older Run did not use the current filter".into());
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
             let failed = call(

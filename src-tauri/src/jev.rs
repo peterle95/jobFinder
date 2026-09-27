@@ -321,7 +321,6 @@ async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
 pub async fn evaluate<F>(
     posting: &str,
     snapshots: &[Snapshot],
-    version: evaluation::Version,
     remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
     timeout_ms: Option<u64>,
     cancellation: watch::Receiver<bool>,
@@ -333,7 +332,6 @@ where
     evaluate_with_mode(
         posting,
         snapshots,
-        version,
         remembered,
         timeout_ms,
         cancellation,
@@ -346,7 +344,6 @@ where
 async fn evaluate_with_mode<F>(
     posting: &str,
     snapshots: &[Snapshot],
-    version: evaluation::Version,
     remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
     timeout_ms: Option<u64>,
     mut cancellation: watch::Receiver<bool>,
@@ -359,17 +356,12 @@ where
     publish(event(RunEventDetail::Started));
     let mut diagnostics = Vec::new();
     let work = async {
-        let mut requirements = if version == evaluation::Version::V2 {
-            let (requirements, filter) = evaluation::filter::prepare(posting);
-            diagnostics.push(RunDiagnostic {
-                stream: "requirement_filter",
-                content: serde_json::to_vec(&filter).unwrap(),
-            });
-            publish(event(RunEventDetail::RequirementsFiltered { filter }));
-            requirements
-        } else {
-            evaluation::requirements(posting)
-        };
+        let (mut requirements, filter) = evaluation::filter::prepare(posting);
+        diagnostics.push(RunDiagnostic {
+            stream: "requirement_filter",
+            content: serde_json::to_vec(&filter).unwrap(),
+        });
+        publish(event(RunEventDetail::RequirementsFiltered { filter }));
         let key = if mode.is_some() {
             String::new()
         } else {
@@ -408,10 +400,8 @@ where
             });
             model = response.model;
             classes = response.answers;
-            if version == evaluation::Version::V2 {
-                // The same subset reaches matching, weights, reports, and remembered qualifications.
-                requirements.retain(|r| matches!(classes[&r.id].choice.as_str(), "must_have" | "nice_to_have"));
-            }
+            // The same subset reaches matching, weights, reports, and remembered qualifications.
+            requirements.retain(|r| matches!(classes[&r.id].choice.as_str(), "must_have" | "nice_to_have"));
             publish(event(RunEventDetail::Activity {
                 timestamp: 0,
                 activity: "classified",
@@ -698,37 +688,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_filters_before_jev_and_retains_readable_decisions_on_failure() {
+    async fn filters_before_jev_and_retains_readable_decisions_on_failure() {
         let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
             content: b"Built Rust systems".to_vec(), byte_length: 18, modified_unix_ms: None }];
         let posting = "Benefits:\nCompetitive salary\nRequirements:\nRust systems\nRust systems.";
-        // The success fake marks every retrieved pair meets, including V1's unfiltered benefit.
-        for (version, count, score) in [(evaluation::Version::V1, 3, 100), (evaluation::Version::V2, 1, 100)] {
-            let (_sender, receiver) = watch::channel(false);
-            let mut events = Vec::new();
-            let result = evaluate_with_mode(posting, &snapshots, version, &BTreeMap::new(), None, receiver,
-                |event| events.push(event), Some("success".into())).await;
-            assert_eq!(result.lifecycle, "completed");
-            let report = result.report.unwrap();
-            assert_eq!(report["criteria"].as_array().unwrap().len(), count);
-            assert_eq!(report["score"], score);
-            if version == evaluation::Version::V2 {
-                assert!(matches!(&events[1].detail, RunEventDetail::RequirementsFiltered { .. }));
-                let filter: Value = serde_json::from_slice(&result.diagnostics[0].content).unwrap();
-                assert_eq!(filter["items"].as_array().unwrap().iter().filter(|i| i["included"] == true).count(), 1);
-                // Classification request IDs in the saved provider response prove exclusions never reached Jev.
-                let classes: Value = serde_json::from_slice(&result.diagnostics[1].content).unwrap();
-                assert_eq!(classes["answers"].as_object().unwrap().len(), 1);
-                assert!(classes["answers"].get("r0").is_none());
-            }
-        }
         let (_sender, receiver) = watch::channel(false);
-        let failed = evaluate_with_mode(posting, &snapshots, evaluation::Version::V2,
+        let mut events = Vec::new();
+        let result = evaluate_with_mode(posting, &snapshots, &BTreeMap::new(), None, receiver,
+            |event| events.push(event), Some("success".into())).await;
+        assert_eq!(result.lifecycle, "completed");
+        let report = result.report.unwrap();
+        assert_eq!(report["criteria"].as_array().unwrap().len(), 1);
+        assert_eq!(report["score"], 100);
+        assert!(matches!(&events[1].detail, RunEventDetail::RequirementsFiltered { .. }));
+        let filter: Value = serde_json::from_slice(&result.diagnostics[0].content).unwrap();
+        assert_eq!(filter["items"].as_array().unwrap().iter().filter(|i| i["included"] == true).count(), 1);
+        // Classification request IDs in the saved provider response prove exclusions never reached Jev.
+        let classes: Value = serde_json::from_slice(&result.diagnostics[1].content).unwrap();
+        assert_eq!(classes["answers"].as_object().unwrap().len(), 1);
+        assert!(classes["answers"].get("r0").is_none());
+        let (_sender, receiver) = watch::channel(false);
+        let failed = evaluate_with_mode(posting, &snapshots,
             &BTreeMap::new(), None, receiver, |_| {}, Some("failure".into())).await;
         assert_eq!(failed.lifecycle, "failed");
         assert_eq!(failed.diagnostics[0].stream, "requirement_filter");
         let (_sender, receiver) = watch::channel(false);
-        let empty = evaluate_with_mode("Benefits:\nFree lunch", &snapshots, evaluation::Version::V2,
+        let empty = evaluate_with_mode("Benefits:\nFree lunch", &snapshots,
             &BTreeMap::new(), None, receiver, |_| {}, Some("failure".into())).await;
         assert_eq!(empty.resolved_model.as_deref(), Some("not_called"));
         assert_eq!(empty.report.unwrap()["recommendation"], "Insufficient evidence");
@@ -741,7 +726,7 @@ mod tests {
         let posting = format!("{hook}\nQualifikation\nWas du mitbringst\n{qualification}\nZeig es uns, das zählt mehr als jede Note.");
         let (_sender, receiver) = watch::channel(false);
         // Even a provider calling everything must_have cannot restore locally excluded text.
-        let result = evaluate_with_mode(&posting, &[], evaluation::Version::V2,
+        let result = evaluate_with_mode(&posting, &[],
             &BTreeMap::new(), None, receiver, |_| {}, Some("success".into())).await;
         assert_eq!(result.lifecycle, "completed");
         let classes: Value = serde_json::from_slice(&result.diagnostics[1].content).unwrap();
@@ -760,38 +745,32 @@ mod tests {
         let posting = "Build Rust services\nDu bist fit in Rust\nRust wäre ein Plus\nA Rust team\nContact Rust recruiting";
         let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
             content: b"Rust".to_vec(), byte_length: 4, modified_unix_ms: None }];
-        for version in [evaluation::Version::V1, evaluation::Version::V2] {
-            let (_sender, receiver) = watch::channel(false);
-            // Remembering a duty must not resurrect it as a V2 Criterion.
-            let remembered = BTreeMap::from([("build rust services".into(), Have)]);
-            let result = evaluate_with_mode(posting, &snapshots, version, &remembered, None, receiver,
-                |_| {}, Some("classification_mix".into())).await;
-            assert_eq!(result.lifecycle, "completed");
-            let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
-            assert_eq!(matching["answers"].as_object().unwrap().keys().filter(|id| id.contains("_c")).count(), if version == evaluation::Version::V2 { 2 } else { 3 });
-            let report = result.report.unwrap();
-            if version == evaluation::Version::V1 {
-                assert_eq!(report["criteria"].as_array().unwrap().len(), 3);
-                continue;
-            }
-            assert!(matching["answers"].get("r0_c0").is_none());
-            assert!(matching["answers"].get("r1_c0").is_some());
-            assert!(matching["answers"].get("r2_c0").is_some());
-            assert_eq!(report["criteria"].as_array().unwrap().len(), 2);
-            assert_eq!(report["uncertainty"], json!(["Du bist fit in Rust", "Rust wäre ein Plus"]));
-            assert_eq!(report["criteria"][0]["weight"], 75);
-            assert_eq!(report["criteria"][1]["weight"], 25);
-            let corrected = evaluation::recalculate_report(&report, &[
-                evaluation::Confirmation { criterion_index: 0, verdict: Have },
-                evaluation::Confirmation { criterion_index: 1, verdict: HaveNot },
-            ], &["cv.md".into()]).unwrap();
-            assert_eq!(corrected["score"], 75);
-            assert_eq!(corrected["criteria"][0]["status"], "meets");
-            assert_eq!(corrected["criteria"][1]["status"], "misses");
-            assert_eq!(corrected["criteria"][0]["qualification"]["source"], "confirmed_by_you");
-            assert_eq!(corrected["actions"], json!([]));
-            assert_eq!(report["score"], 0);
-        }
+        let (_sender, receiver) = watch::channel(false);
+        // Remembering a duty must not resurrect it as a Criterion.
+        let remembered = BTreeMap::from([("build rust services".into(), Have)]);
+        let result = evaluate_with_mode(posting, &snapshots, &remembered, None, receiver,
+            |_| {}, Some("classification_mix".into())).await;
+        assert_eq!(result.lifecycle, "completed");
+        let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
+        assert_eq!(matching["answers"].as_object().unwrap().keys().filter(|id| id.contains("_c")).count(), 2);
+        let report = result.report.unwrap();
+        assert!(matching["answers"].get("r0_c0").is_none());
+        assert!(matching["answers"].get("r1_c0").is_some());
+        assert!(matching["answers"].get("r2_c0").is_some());
+        assert_eq!(report["criteria"].as_array().unwrap().len(), 2);
+        assert_eq!(report["uncertainty"], json!(["Du bist fit in Rust", "Rust wäre ein Plus"]));
+        assert_eq!(report["criteria"][0]["weight"], 75);
+        assert_eq!(report["criteria"][1]["weight"], 25);
+        let corrected = evaluation::recalculate_report(&report, &[
+            evaluation::Confirmation { criterion_index: 0, verdict: Have },
+            evaluation::Confirmation { criterion_index: 1, verdict: HaveNot },
+        ], &["cv.md".into()]).unwrap();
+        assert_eq!(corrected["score"], 75);
+        assert_eq!(corrected["criteria"][0]["status"], "meets");
+        assert_eq!(corrected["criteria"][1]["status"], "misses");
+        assert_eq!(corrected["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+        assert_eq!(corrected["actions"], json!([]));
+        assert_eq!(report["score"], 0);
     }
 
     #[tokio::test]
@@ -799,60 +778,56 @@ mod tests {
         use crate::storage::QualificationVerdict::{Have, HaveNot};
         let remembered = BTreeMap::from([("german b2".into(), Have), ("rust systems".into(), HaveNot)]);
         let posting = "Requirements:\nGerman B2\nRust systems\nBenefits:\nFree lunch";
-        for version in [evaluation::Version::V1, evaluation::Version::V2] {
-            let (_sender, receiver) = watch::channel(false);
-            let original = evaluate_with_mode(posting, &[], version, &BTreeMap::new(), None, receiver,
-                |_| {}, Some("success".into())).await;
-            let (_sender, receiver) = watch::channel(false);
-            let resolved = evaluate_with_mode(posting, &[], version, &remembered, None, receiver,
-                |_| {}, Some("success".into())).await;
-            assert_eq!(resolved.lifecycle, "completed");
-            let report = resolved.report.unwrap();
-            assert_eq!(report["criteria"][0]["status"], "meets");
-            assert_eq!(report["criteria"][1]["status"], "misses");
-            assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
-            assert_eq!(report["score"], if version == evaluation::Version::V2 { 50 } else { 34 });
-            // Any added matching decisions follow the unchanged classification/filter diagnostics.
-            for (before, after) in original.diagnostics.iter().zip(&resolved.diagnostics) {
-                assert_eq!(before.stream, after.stream);
-                assert_eq!(before.content, after.content);
-            }
-            let (_sender, receiver) = watch::channel(false);
-            let suggested = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], version, &remembered, None, receiver,
-                |_| {}, Some("success".into())).await;
-            let report = suggested.report.unwrap();
-            assert_eq!(report["criteria"][0]["suggestion"]["verdict"], "have");
-            assert_eq!(report["criteria"][0]["status"], "unknown");
-            assert_eq!(report["score"], 0);
-            let (_sender, receiver) = watch::channel(false);
-            let plain = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], version, &BTreeMap::new(), None, receiver,
-                |_| {}, Some("success".into())).await;
-            assert_eq!(suggested.diagnostics.len(), plain.diagnostics.len() + 1);
-            for (before, after) in plain.diagnostics.iter().zip(&suggested.diagnostics) {
-                assert_eq!(before.stream, after.stream);
-                assert_eq!(before.content, after.content);
-            }
+        let (_sender, receiver) = watch::channel(false);
+        let original = evaluate_with_mode(posting, &[], &BTreeMap::new(), None, receiver,
+            |_| {}, Some("success".into())).await;
+        let (_sender, receiver) = watch::channel(false);
+        let resolved = evaluate_with_mode(posting, &[], &remembered, None, receiver,
+            |_| {}, Some("success".into())).await;
+        assert_eq!(resolved.lifecycle, "completed");
+        let report = resolved.report.unwrap();
+        assert_eq!(report["criteria"][0]["status"], "meets");
+        assert_eq!(report["criteria"][1]["status"], "misses");
+        assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
+        assert_eq!(report["score"], 50);
+        // Any added matching decisions follow the unchanged classification/filter diagnostics.
+        for (before, after) in original.diagnostics.iter().zip(&resolved.diagnostics) {
+            assert_eq!(before.stream, after.stream);
+            assert_eq!(before.content, after.content);
+        }
+        let (_sender, receiver) = watch::channel(false);
+        let suggested = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], &remembered, None, receiver,
+            |_| {}, Some("success".into())).await;
+        let report = suggested.report.unwrap();
+        assert_eq!(report["criteria"][0]["suggestion"]["verdict"], "have");
+        assert_eq!(report["criteria"][0]["status"], "unknown");
+        assert_eq!(report["score"], 0);
+        let (_sender, receiver) = watch::channel(false);
+        let plain = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], &BTreeMap::new(), None, receiver,
+            |_| {}, Some("success".into())).await;
+        assert_eq!(suggested.diagnostics.len(), plain.diagnostics.len() + 1);
+        for (before, after) in plain.diagnostics.iter().zip(&suggested.diagnostics) {
+            assert_eq!(before.stream, after.stream);
+            assert_eq!(before.content, after.content);
         }
     }
 
     #[tokio::test]
-    async fn semantic_corrections_reach_matching_and_saved_reports_in_both_versions() {
+    async fn semantic_corrections_reach_matching_and_saved_reports() {
         use crate::storage::QualificationVerdict::Have;
         let statement = "professional working proficiency in english";
         let remembered = BTreeMap::from([(statement.into(), Have)]);
-        for version in [evaluation::Version::V1, evaluation::Version::V2] {
-            let (_sender, receiver) = watch::channel(false);
-            let result = evaluate_with_mode("Requirements:\nStrong English communication skills", &[], version,
-                &remembered, None, receiver, |_| {}, Some("semantic_memory".into())).await;
-            assert_eq!(result.lifecycle, "completed");
-            let report = result.report.unwrap();
-            assert_eq!(report["criteria"][0]["status"], "meets");
-            assert_eq!(report["criteria"][0]["qualification"]["statement"], statement);
-            assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
-            assert_eq!(report["score"], 100);
-            let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
-            assert_eq!(matching["answers"]["r0_m0"]["choice"], "applies");
-        }
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_mode("Requirements:\nStrong English communication skills", &[],
+            &remembered, None, receiver, |_| {}, Some("semantic_memory".into())).await;
+        assert_eq!(result.lifecycle, "completed");
+        let report = result.report.unwrap();
+        assert_eq!(report["criteria"][0]["status"], "meets");
+        assert_eq!(report["criteria"][0]["qualification"]["statement"], statement);
+        assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
+        assert_eq!(report["score"], 100);
+        let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
+        assert_eq!(matching["answers"]["r0_m0"]["choice"], "applies");
     }
 
     #[tokio::test]
@@ -876,7 +851,6 @@ mod tests {
             let result = evaluate_with_mode(
                 "Rust systems",
                 &snapshots,
-                evaluation::Version::V1,
                 &BTreeMap::new(),
                 None,
                 receiver,
@@ -893,7 +867,7 @@ mod tests {
                     if mode == "success" { 100 } else { 0 }
                 );
                 assert_eq!(result.resolved_model.as_deref(), Some("fake-jev"));
-                assert_eq!(result.diagnostics.len(), 2);
+                assert_eq!(result.diagnostics.len(), 3);
                 assert!(result
                     .diagnostics
                     .iter()
@@ -904,7 +878,6 @@ mod tests {
         let result = evaluate_with_mode(
             "Rust systems",
             &snapshots,
-            evaluation::Version::V1,
             &BTreeMap::new(),
             None,
             receiver,

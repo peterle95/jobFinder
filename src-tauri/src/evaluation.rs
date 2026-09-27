@@ -6,26 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const PROMPT_VERSION: &str = "evaluation.jev.v1";
+pub const PROMPT_VERSION: &str = "evaluation.jev.v2";
 pub const CONTRACT_VERSION: &str = "jobfinder.jev.v1";
 pub mod filter;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Version {
-    V1,
-    #[default]
-    V2,
-}
-
-impl Version {
-    pub fn prompt_version(self) -> &'static str {
-        match self {
-            Self::V1 => PROMPT_VERSION,
-            Self::V2 => "evaluation.jev.v2",
-        }
-    }
-}
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Report {
@@ -227,15 +211,6 @@ fn pieces(text: &str, max: usize) -> Vec<&str> {
     result
 }
 
-fn sentences(line: &str) -> Vec<&str> {
-    // Keep punctuation inside Node.js, .NET, versions, and decimal years.
-    // Short lines are already useful requirement candidates.
-    if line.chars().count() <= 240 {
-        return vec![line];
-    }
-    split_sentences(line)
-}
-
 fn split_sentences(line: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
@@ -254,10 +229,6 @@ fn split_sentences(line: &str) -> Vec<&str> {
 }
 
 pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
-    segments(posting, Version::V1)
-}
-
-fn segments(posting: &str, version: Version) -> Vec<CandidateRequirement> {
     let normalized = posting.replace("\r\n", "\n").replace('\r', "\n");
     let mut result = Vec::new();
     let mut heading = String::new();
@@ -266,17 +237,15 @@ fn segments(posting: &str, version: Version) -> Vec<CandidateRequirement> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
     {
-        let line = if version == Version::V2 { line.trim_start_matches(['-', '*', '•']).trim() } else { line };
+        let line = line.trim_start_matches(['-', '*', '•']).trim();
         // Pasted ads often put the first qualification on the heading's line.
-        let line = if version == Version::V2 {
-            if let Some((label, rest)) = line.split_once(':').filter(|(label, _)| filter::known_heading(label)) {
-                heading = label.to_owned();
-                rest.trim().trim_matches('*').trim()
-            } else { line }
+        let line = if let Some((label, rest)) = line.split_once(':').filter(|(label, _)| filter::known_heading(label)) {
+            heading = label.to_owned();
+            rest.trim().trim_matches('*').trim()
         } else { line };
         if line.is_empty() { continue; }
         if line.len() <= 120 && (line.ends_with(':') || line.starts_with('#')
-            || (version == Version::V2 && filter::known_heading(line))) {
+            || filter::known_heading(line)) {
             heading = line.to_owned();
             continue;
         }
@@ -290,11 +259,9 @@ fn segments(posting: &str, version: Version) -> Vec<CandidateRequirement> {
         } else {
             line
         };
-        let sentences = if version == Version::V2 { split_sentences(line) } else { sentences(line) };
-        for sentence in sentences {
+        for sentence in split_sentences(line) {
             for text in pieces(sentence.trim(), MAX_TEXT) {
-                let minimum = if version == Version::V1 { 3 } else { 1 };
-                if text.chars().filter(|c| c.is_alphanumeric()).count() < minimum {
+                if !text.chars().any(|c| c.is_alphanumeric()) {
                     continue;
                 }
                 result.push(CandidateRequirement {
@@ -302,7 +269,7 @@ fn segments(posting: &str, version: Version) -> Vec<CandidateRequirement> {
                     text: text.to_owned(),
                     heading: heading.clone(),
                 });
-                if result.len() == if version == Version::V1 { 64 } else { 2049 } {
+                if result.len() == 2049 {
                     return result;
                 }
             }
@@ -517,7 +484,7 @@ pub fn matching(
 }
 
 fn scoreable(class: &str) -> bool {
-    matches!(class, "must_have" | "nice_to_have" | "responsibility")
+    matches!(class, "must_have" | "nice_to_have")
 }
 
 fn work_authorization(text: &str) -> bool {
@@ -781,7 +748,7 @@ pub fn recalculate_report(
         }
         choices.insert(criterion.title.clone(), confirmation.verdict);
     }
-    // V1 can repeat an identical requirement; its two lists represent one choice.
+    // Saved reports may repeat an identical requirement; its two lists represent one choice.
     for criterion in &mut parsed.criteria {
         let Some(&verdict) = choices.get(&criterion.title) else { continue; };
         criterion.status = match verdict {
@@ -984,73 +951,69 @@ mod tests {
     }
 
     #[test]
-    fn exact_qualifications_resolve_both_versions_and_evaluation_choices_win() {
+    fn exact_qualifications_resolve_and_evaluation_choices_win() {
         use crate::storage::QualificationVerdict::{Have, HaveNot};
         let remembered = BTreeMap::from([("german b2".into(), Have), ("rust systems".into(), HaveNot)]);
-        for version in [Version::V1, Version::V2] {
-            let posting = "Requirements:\nGERMAN, B2!\nRust systems\nGerman B2 certification";
-            let requirements = if version == Version::V2 { filter::prepare(posting).0 } else { requirements(posting) };
-            let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
-            let report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
-            assert_eq!(report["criteria"][0]["status"], "meets");
-            assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
-            assert_eq!(report["criteria"][1]["status"], "misses");
-            assert_eq!(report["criteria"][2]["status"], "unknown");
-            assert_eq!(report["score"], 34);
-            assert_eq!(report["recommendation"], "Weak match");
-            assert_eq!(report["strengths"], json!(["GERMAN, B2!"]));
-            assert_eq!(report["gaps"], json!(["Rust systems"]));
-            assert_eq!(report["actions"], json!(["Verify evidence for: German B2 certification"]));
-            assert!(normalize_accepted_report(&report, &[]).is_some());
+        let posting = "Requirements:\nGERMAN, B2!\nRust systems\nGerman B2 certification";
+        let requirements = filter::prepare(posting).0;
+        let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
+        let report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
+        assert_eq!(report["criteria"][0]["status"], "meets");
+        assert_eq!(report["criteria"][0]["qualification"]["source"], "remembered");
+        assert_eq!(report["criteria"][1]["status"], "misses");
+        assert_eq!(report["criteria"][2]["status"], "unknown");
+        assert_eq!(report["score"], 34);
+        assert_eq!(report["recommendation"], "Weak match");
+        assert_eq!(report["strengths"], json!(["GERMAN, B2!"]));
+        assert_eq!(report["gaps"], json!(["Rust systems"]));
+        assert_eq!(report["actions"], json!(["Verify evidence for: German B2 certification"]));
+        assert!(normalize_accepted_report(&report, &[]).is_some());
 
-            let choices = BTreeMap::from([("german b2".into(), HaveNot), ("rust systems".into(), Have)]);
-            let overridden = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &choices).unwrap();
-            assert_eq!(overridden["criteria"][0]["status"], "misses");
-            assert_eq!(overridden["criteria"][1]["status"], "meets");
-            assert_eq!(overridden["criteria"][0]["qualification"]["source"], "confirmed_by_you");
-            assert_eq!(overridden["criteria"][0]["weight"], 34);
-            assert_eq!(remembered["german b2"], Have);
-            assert_eq!(remembered["rust systems"], HaveNot);
+        let choices = BTreeMap::from([("german b2".into(), HaveNot), ("rust systems".into(), Have)]);
+        let overridden = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &choices).unwrap();
+        assert_eq!(overridden["criteria"][0]["status"], "misses");
+        assert_eq!(overridden["criteria"][1]["status"], "meets");
+        assert_eq!(overridden["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+        assert_eq!(overridden["criteria"][0]["weight"], 34);
+        assert_eq!(remembered["german b2"], Have);
+        assert_eq!(remembered["rust systems"], HaveNot);
 
-            let mut invalid = report;
-            invalid["criteria"][0]["status"] = json!("unknown");
-            assert!(normalize_accepted_report(&invalid, &[]).is_none());
-            invalid["criteria"][0]["status"] = json!("meets");
-            invalid["criteria"][0]["title"] = json!("Citizenship");
-            assert!(normalize_accepted_report(&invalid, &[]).is_none());
-        }
+        let mut invalid = report;
+        invalid["criteria"][0]["status"] = json!("unknown");
+        assert!(normalize_accepted_report(&invalid, &[]).is_none());
+        invalid["criteria"][0]["status"] = json!("meets");
+        invalid["criteria"][0]["title"] = json!("Citizenship");
+        assert!(normalize_accepted_report(&invalid, &[]).is_none());
     }
 
     #[test]
     fn qualification_suggestions_obey_keyword_threshold_without_resolving() {
         use crate::storage::QualificationVerdict::{Have, HaveNot, PartiallyHave};
-        for version in [Version::V1, Version::V2] {
-            for verdict in [Have, PartiallyHave, HaveNot] {
-                for (remembered_statement, candidate, suggested) in [
-                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift required", false),
-                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala required", true),
-                    ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala Ruby required", true),
-                    ("rust sql python", "Rust SQL required", false),
-                    ("rust sql python java", "Rust SQL Python required", true),
-                    ("the german and b2", "German B2 certification", true),
-                    ("rust rust and systems", "Rust systems experience", true),
-                    ("rust rust and systems", "Rust Rust Rust experience", false),
-                    ("the and a rust", "Rust development", false),
-                    ("the and a", "Software development", false),
-                    ("german b2", "German certification", false),
-                ] {
-                    let requirements = if version == Version::V2 { filter::prepare(candidate).0 } else { requirements(candidate) };
-                    let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
-                    let plain = build_report(&requirements, &[], &classes, &BTreeMap::new(), false).unwrap();
-                    let remembered = BTreeMap::from([(remembered_statement.into(), verdict)]);
-                    let mut report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
-                    assert_eq!(report["criteria"][0].get("suggestion").is_some(), suggested, "{remembered_statement} -> {candidate}");
-                    if suggested {
-                        assert_eq!(report["criteria"][0]["suggestion"], json!({"statement": remembered_statement, "verdict": verdict}));
-                        report["criteria"][0].as_object_mut().unwrap().remove("suggestion");
-                    }
-                    assert_eq!(report, plain, "Suggestions must not change scoring, evidence, or report lists");
+        for verdict in [Have, PartiallyHave, HaveNot] {
+            for (remembered_statement, candidate, suggested) in [
+                ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift required", false),
+                ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala required", true),
+                ("rust sql python java kotlin swift scala ruby docker linux", "Rust SQL Python Java Kotlin Swift Scala Ruby required", true),
+                ("rust sql python", "Rust SQL required", false),
+                ("rust sql python java", "Rust SQL Python required", true),
+                ("the german and b2", "German B2 certification", true),
+                ("rust rust and systems", "Rust systems experience", true),
+                ("rust rust and systems", "Rust Rust Rust experience", false),
+                ("the and a rust", "Rust development", false),
+                ("the and a", "Software development", false),
+                ("german b2", "German certification", false),
+            ] {
+                let requirements = filter::prepare(candidate).0;
+                let classes = requirements.iter().map(|r| (r.id.clone(), answer("must_have", 1.0))).collect();
+                let plain = build_report(&requirements, &[], &classes, &BTreeMap::new(), false).unwrap();
+                let remembered = BTreeMap::from([(remembered_statement.into(), verdict)]);
+                let mut report = build_report_with_qualifications(&requirements, &[], &classes, &BTreeMap::new(), false, &remembered, &BTreeMap::new()).unwrap();
+                assert_eq!(report["criteria"][0].get("suggestion").is_some(), suggested, "{remembered_statement} -> {candidate}");
+                if suggested {
+                    assert_eq!(report["criteria"][0]["suggestion"], json!({"statement": remembered_statement, "verdict": verdict}));
+                    report["criteria"][0].as_object_mut().unwrap().remove("suggestion");
                 }
+                assert_eq!(report, plain, "Suggestions must not change scoring, evidence, or report lists");
             }
         }
     }
@@ -1167,21 +1130,23 @@ mod tests {
                 "SQL systems",
                 "Team leadership",
                 "Clear writing",
-                "Good salary. Flexible hours!"
+                "Good salary.",
+                "Flexible hours!",
+                "x"
             ]
         );
         assert_eq!(result[0].heading, "# Requirements");
-        assert_eq!(result[4].heading, "Benefits:");
+        assert_eq!(result[4].heading, "Benefits");
         assert!(result.iter().all(|r| posting.contains(&r.text)));
         assert!(requirements("\n\t \r\n--\n").is_empty());
         let large = "é".repeat(2000 * 70);
         let result = requirements(&large);
-        assert_eq!(result.len(), 64);
+        assert_eq!(result.len(), 70);
         assert!(result
             .iter()
             .all(|r| r.text.chars().count() == 2000 && large.contains(&r.text)));
-        assert_eq!(result[63].id, "r63");
-        assert_eq!(requirements(&"Rust\n".repeat(100)).len(), 64);
+        assert_eq!(result[69].id, "r69");
+        assert_eq!(requirements(&"Rust\n".repeat(100)).len(), 100);
         for technical in [
             "Experience with Node.js",
             ".NET delivery",
@@ -1387,10 +1352,10 @@ mod tests {
     fn shared_state_avoids_repeated_chunk_text_and_fits_transport_budget() {
         let text = format!("work authorization Rust {}", "𐐀".repeat(1976));
         let posting = (0..64)
-            .map(|_| text.as_str())
+            .map(|i| format!("work authorization Rust {i} {}", "𐐀".repeat(1972)))
             .collect::<Vec<_>>()
             .join("\n");
-        let requirements = requirements(&posting);
+        let requirements = filter::prepare(&posting).0;
         let (chunks, _) = chunks(&[snapshot("private.md", text.repeat(100).as_bytes())]);
         let classes = requirements
             .iter()

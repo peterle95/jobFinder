@@ -429,17 +429,21 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   };
   const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
-    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v1', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
-    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v1', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision', diagnostics: [] }] };
     if (command === 'generate_documents') throw { code: 'opencode_unavailable', message: 'SECRET must not render' };
     throw new Error('Unexpected command');
   });
   render(<App />);
   expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.queryByText('New brief')).toBeNull();
+  expect(screen.queryByText('Job posting')).toBeNull();
+  expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
+  expect(screen.queryByText(/Uses the saved source boundary only/)).toBeNull();
   const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
   expect(start.disabled).toBe(true);
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Senior engineer posting' } });
@@ -450,10 +454,9 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
-  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Senior engineer posting');
+  expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
-      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, evaluation_version: 'v2', timeout_ms: null, on_event: {},
+      posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
@@ -534,6 +537,7 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
   await openEvaluationInMain('27');
   expect(await screen.findByText('Saved correction')).toBeTruthy();
+  expect(screen.queryByText(/V1|V2/)).toBeNull();
   expect(screen.getByText('meets')).toBeTruthy();
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
 });
@@ -567,7 +571,7 @@ test('shows the original saved correction behind a semantic match and allows a p
   expect(within(controls).queryByText(/Pending:/)).toBeNull();
 });
 
-test('selects V2 and shows readable filter decisions while running and after history reload', async () => {
+test('uses the requirement filter for every run and shows its decisions while running and after history reload', async () => {
   const filter = { algorithm: 'cv-relevance.v2', truncated: false, items: [
     { requirement: { id: 'r0', text: 'Rust experience', heading: 'Requirements' }, included: true, reason: 'Retained for comparison.' },
     { requirement: { id: 'r1', text: 'Free lunch', heading: 'Benefits' }, included: false, reason: 'Employer benefit, not a qualification.' },
@@ -584,11 +588,12 @@ test('selects V2 and shows readable filter decisions while running and after his
   });
   const view = render(<App />);
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
-  fireEvent.click(screen.getByRole('button', { name: 'V2 — CV-relevant only' }));
-  expect(screen.getByRole('button', { name: 'V2 — CV-relevant only' }).getAttribute('aria-pressed')).toBe('true');
+  expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
-  expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ evaluation_version: 'v2' }));
+  expect(invoke).toHaveBeenCalledWith('start_evaluation', {
+    posting: evaluation.posting, paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+  });
   act(() => { vi.mocked(Channel).mock.calls.at(-1)?.[0]?.({ type: 'requirementsFiltered', contractVersion: 'jobfinder.jev.v1', filter }); });
   expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'View filter details' })).toBeTruthy();
@@ -603,7 +608,7 @@ test('selects V2 and shows readable filter decisions while running and after his
   fireEvent.click(screen.getByRole('button', { name: 'Hide filter details' }));
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   await act(async () => { finish(evaluation); });
-  expect(screen.getAllByRole('region', { name: 'V2 requirement filter' })).toHaveLength(1);
+  expect(screen.getAllByRole('region', { name: 'Requirement filter' })).toHaveLength(1);
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   view.unmount();
   vi.mocked(listen).mockClear();
@@ -762,15 +767,14 @@ test('main window loads the Evaluation requested from the history window', async
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
   expect(screen.getAllByText('Accepted excerpt.').length).toBe(2);
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
-  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('Accepted posting');
+  expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
 });
 
 test.each([
   ['Settings', 'Make yourself at home'],
   ['Local History', 'Evaluation history'],
-])('%s opens an in-app page and Back preserves the posting and version', async (page, heading) => {
+])('%s opens an in-app page and Back preserves the posting', async (page, heading) => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
@@ -780,14 +784,13 @@ test.each([
   render(<App />);
   await screen.findByRole('button', { name: 'Local History' });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
-  fireEvent.click(screen.getByRole('button', { name: 'V1 — Original' }));
   fireEvent.click(screen.getByRole('button', { name: page }));
   expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
   expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
-  expect(screen.getByRole('button', { name: 'V1 — Original' }).getAttribute('aria-pressed')).toBe('true');
+  expect(screen.queryByRole('button', { name: /V1|V2/ })).toBeNull();
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
 });
 
@@ -944,8 +947,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
   await openEvaluationInMain('2');
-  expect(screen.getByLabelText('Selected Evaluation').textContent).toContain('accepted');
-  expect(screen.getByLabelText('Selected Evaluation').textContent).not.toContain('First posting');
+  expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
   rejectFirstGeneration(new Error('protected'));
   await screen.findByRole('button', { name: 'Replace cover letter' });
   await openEvaluationInMain('2');

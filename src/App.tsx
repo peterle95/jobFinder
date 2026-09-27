@@ -432,7 +432,7 @@ function RequirementFilterSummary({ filter }: { filter: RequirementFilter }) {
   const detailsId = useId();
   const included = filter.items.filter(item => item.included).length;
   const excluded = filter.items.filter(item => !item.included).length;
-  return <section className="filter-summary" aria-label="V2 requirement filter">
+  return <section className="filter-summary" aria-label="Requirement filter">
     <div className="section-heading"><div><h3>Requirement selection</h3>
     <p className="helper">{included} retained for Jev · {excluded} excluded</p></div>
     <button type="button" className="quiet-button" aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide filter details' : 'View filter details'}</button></div>
@@ -480,7 +480,6 @@ function EvaluationApp() {
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [busy, setBusy] = useState(true);
   const [posting, setPosting] = useState('');
-  const [evaluationVersion, setEvaluationVersion] = useState<'v1' | 'v2'>('v2');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [confirmations, setConfirmations] = useState<Record<number, Verdict>>({});
@@ -576,7 +575,7 @@ function EvaluationApp() {
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths, evaluation_version: evaluationVersion });
+    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
   async function retryEvaluation() {
@@ -715,23 +714,15 @@ function EvaluationApp() {
     <main id="main" tabIndex={-1}>
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
-          {evaluation && <section className="selected-evaluation" aria-label="Selected Evaluation"><p className="eyebrow">Selected Evaluation</p><h3>{evaluation.lifecycle}</h3></section>}
-          <p className="eyebrow">New brief</p><h2 id="evaluation-title">Evaluate one posting</h2>
-        {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        <label>Job posting<textarea value={posting} placeholder="Paste the job posting text here"
-          autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} /></label>
-          <div className="actions" role="group" aria-label="Evaluation version">
-            <button type="button" aria-pressed={evaluationVersion === 'v1'} className={evaluationVersion === 'v1' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v1')}>V1 — Original</button>
-            <button type="button" aria-pressed={evaluationVersion === 'v2'} className={evaluationVersion === 'v2' ? 'primary' : ''} disabled={evalBusy || documentBusy} onClick={() => setEvaluationVersion('v2')}>V2 — CV-relevant only</button>
-          </div>
-          <p className="helper">{evaluationVersion === 'v2'
-            ? 'V2 recognizes English and German requirement sections and filters responsibilities, company background, benefits, instructions, and duplicates. Jev checks varied wording; only required or preferred qualifications are compared with your CV. Have / partially have / have-not corrections remain available.'
-            : 'V1 sends the original posting segments to Jev for classification.'} Jev compares selected career text and retrieved saved corrections by meaning. Retry keeps the original Run version; Start Evaluation uses the selected version.</p>
+          <h2 id="evaluation-title">Evaluate one posting</h2>
+          {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
+          <textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
+            autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
-            <span className="helper">Uses the saved source boundary only. Missing Evidence is reported as unknown, never as negative.</span></div>
-           <p className="notice" role="status">{evalNotice}</p>
+          </div>
+            <p className="notice" role="status">{evalNotice}</p>
             {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
            {evaluation && <div className="evaluation-context" key={evaluation.id}><section className="source-context" aria-label="Evaluation source snapshots"><h3>Sources used</h3>
@@ -739,7 +730,7 @@ function EvaluationApp() {
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
            </section>
           {evaluation.runs.length ? <section aria-label="Run history"><h3>Evaluation activity</h3><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
-             <div className="diagnostic-heading"><h4>Run {run.id} <span className="helper">· {run.promptVersion === 'evaluation.jev.v2' ? 'V2' : 'V1'}</span></h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
+             <div className="diagnostic-heading"><h4>Run {run.id}</h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
              {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
              {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
              <RunTechnicalDetails run={run} />
