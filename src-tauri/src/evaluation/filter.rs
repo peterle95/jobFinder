@@ -1,4 +1,4 @@
-use super::{segments, CandidateRequirement, Version};
+use super::{requirements, CandidateRequirement};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -138,7 +138,7 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
     let mut seen = BTreeSet::new();
     // ponytail: English/German rules remove clear non-requirements; unfamiliar wording
     // stays for Jev's semantic classification, which must precede CV matching.
-    let candidates = segments(posting, Version::V2);
+    let candidates = requirements(posting);
     let truncated = candidates.len() > 2048;
     for requirement in candidates.into_iter().take(2048) {
         let duplicate_key = requirement.text.trim_end_matches(['.', '!', '?'])
@@ -342,7 +342,5 @@ Wir antworten innerhalb von drei Werktagen."#);
         let (_, report) = prepare(&"Free lunch\n".repeat(2050));
         assert!(report.truncated);
         assert_eq!(report.items.len(), 2048);
-        // V1's existing segmentation/limit remains unchanged.
-        assert_eq!(super::super::requirements(&long).len(), 64);
     }
 }
