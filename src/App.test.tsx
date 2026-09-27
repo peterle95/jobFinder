@@ -915,6 +915,53 @@ test('saving in-app settings updates the Evaluation source boundary without an e
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ paths: [newPath] })));
 });
 
+test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without blocking Evaluation acceptance', async opencode => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  const documents = [
+    { id: '42', kind: 'cv', generatedContent: '# Generated CV', content: '# Generated CV', updatedAt: 'now' },
+    { id: '43', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' },
+  ];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') return documents;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: opencode === 'ready' ? 'History on • OpenCode connected' : 'History on • Connect OpenCode' });
+  expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  expect(invoke).toHaveBeenCalledWith('start_evaluation', {
+    posting: evaluation.posting, paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+  });
+  expect(screen.queryByLabelText('CV')).toBeNull();
+  expect(screen.queryByLabelText('cover letter')).toBeNull();
+  for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
+    const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    expect(button.disabled).toBe(opencode === 'missing');
+    expect(button.title).toBe(opencode === 'missing' ? 'Connect OpenCode to generate documents' : '');
+    if (opencode === 'missing') fireEvent.click(button);
+  }
+  if (opencode === 'missing') {
+    expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
+    expect(screen.queryByLabelText('CV')).toBeNull();
+    expect(screen.queryByLabelText('cover letter')).toBeNull();
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
+    await screen.findByDisplayValue('# Generated CV');
+    expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
+  }
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
+  expect(screen.getByText(/Run 41 completed - fake-jev/)).toBeTruthy();
+});
+
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };

@@ -1020,8 +1020,8 @@ mod tests {
             )
             .map(|response| response.deserialize().unwrap())
         };
-        let opencode_missing = opencode::diagnostic().await.status == "missing";
         let outcome = (|| -> Result<(), String> {
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
             let fallback_config = json!({
                 "schemaVersion": 2, "repository": sources, "workingDirectory": working,
                 "careerMaterialPaths": [sources.join("cv.md")], "dbHost": host, "dbPort": port,
@@ -1126,13 +1126,21 @@ mod tests {
             {
                 return Err("generation setup changed the source file".into());
             }
-            if opencode_missing {
-                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": ["cv"], "replaceExisting": false}})).unwrap_err();
-                if unavailable["code"] != "opencode_unavailable" {
+            for kinds in [json!(["cv"]), json!(["cover_letter"]), json!(["cv", "cover_letter"])] {
+                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false}})).unwrap_err();
+                if unavailable["code"] != "opencode_unavailable"
+                    || unavailable["message"] != "Connect OpenCode to generate documents"
+                {
                     return Err(
                         "missing OpenCode did not return clean document-only guidance".into(),
                     );
                 }
+            }
+            if call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).map_err(|e| e.to_string())? != evaluation {
+                return Err("blocked generation changed the accepted Evaluation or produced a document".into());
+            }
+            if std::fs::read_dir(&working).map_err(|e| e.to_string())?.next().is_some() {
+                return Err("blocked generation left files in the working directory".into());
             }
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let documents = call(
@@ -1172,8 +1180,10 @@ mod tests {
                 json!({ "evaluation_id": evaluation["id"] }),
             )
             .map_err(|error| error.to_string())?;
-            if reloaded["acceptedReport"] != evaluation["acceptedReport"] {
-                return Err("accepted report did not survive reload".into());
+            for field in ["posting", "snapshots", "lifecycle", "acceptedReport", "reportRunId"] {
+                if reloaded[field] != evaluation[field] {
+                    return Err(format!("document generation changed Evaluation {field}"));
+                }
             }
             if reloaded["documents"].as_array().map_or(0, Vec::len) != 2 {
                 return Err("generated documents did not survive reload".into());
@@ -1207,6 +1217,7 @@ mod tests {
                 return Err("generated document save did not persist".into());
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let second_accepted = call(
                 "start_evaluation",
                 json!({
@@ -1218,6 +1229,7 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
             if second_accepted["lifecycle"] != "accepted" {
                 return Err("second Evaluation was not accepted".into());
             }
