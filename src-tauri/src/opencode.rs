@@ -633,6 +633,10 @@ async fn compatibility(
 }
 
 pub async fn diagnostic() -> Diagnostic {
+    #[cfg(test)]
+    if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
+        return Diagnostic { id: "opencode", status: if mode == "missing" { "missing" } else { "ready" }, message: "OpenCode test adapter." };
+    }
     let Some(executable) = executable().await else {
         return Diagnostic {
             id: "opencode",

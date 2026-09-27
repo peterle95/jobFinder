@@ -7,7 +7,11 @@ mod setup;
 mod secrets;
 mod sources;
 mod storage;
+mod command_store;
+#[cfg(test)]
+mod session_tests;
 
+use command_store::{CommandStore, Session};
 use setup::{Config, Diagnostic, Loaded, Store};
 use std::sync::Mutex;
 use tauri::ipc::Channel;
@@ -105,20 +109,27 @@ fn save_jev_key(key: String) -> Diagnostic {
 }
 
 #[tauri::command]
-async fn provision_database(user: String, password: String, store: tauri::State<'_, Store>) -> Result<Diagnostic, ()> {
+async fn provision_database(user: String, password: String, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Diagnostic, ()> {
     let Some(config) = store.load().config else {
         return Ok(Diagnostic { id: "postgres", status: "missing", message: "Save the repository and career-material paths before provisioning PostgreSQL." });
     };
-    Ok(setup::provision(&config, &user, &password).await)
+    let result = setup::provision(&config, &user, &password).await;
+    if result.status == "ready" { session.discard(); }
+    Ok(result)
 }
 
 #[tauri::command]
-async fn run_diagnostics(store: tauri::State<'_, Store>) -> Result<Vec<Diagnostic>, ()> {
+async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
     let (opencode, postgres, migrations, jev) = tokio::join!(
         opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
-        setup::migrations(loaded.config.as_ref()),
+        async {
+            let migrations = setup::migrations(loaded.config.as_ref()).await;
+            // Discard at the connection check, not after a potentially slow Jev check.
+            if migrations.status == "ready" { session.discard(); }
+            migrations
+        },
         jev::diagnostic()
     );
     Ok(vec![loaded.diagnostic, opencode, postgres, migrations, jev])
@@ -158,12 +169,14 @@ fn snapshot_sources(
     )
 }
 
-async fn configured_pool(store: &Store) -> Result<sqlx::PgPool, storage::StorageError> {
+async fn configured_pool(store: &Store, session: &Session) -> Result<sqlx::PgPool, storage::StorageError> {
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before using Evaluation storage.",
     })?;
-    storage::connect(&config).await
+    let pool = storage::connect(&config).await?;
+    session.discard();
+    Ok(pool)
 }
 
 #[tauri::command]
@@ -171,24 +184,26 @@ async fn remember_qualification(
     statement: String,
     verdict: storage::QualificationVerdict,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::RememberedQualification, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
+    let pool = configured_pool(&store, &session).await?;
     let result = storage::remember_qualification(&pool, &statement, verdict).await;
     pool.close().await;
     result
 }
 
 #[tauri::command]
-async fn list_remembered_qualifications(store: tauri::State<'_, Store>) -> Result<Vec<storage::RememberedQualification>, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
-    let result = storage::list_remembered_qualifications(&pool).await;
-    pool.close().await;
+async fn list_remembered_qualifications(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<storage::RememberedQualification>, storage::StorageError> {
+    if store.load().config.is_none() { return Ok(vec![]); }
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.remembered().await;
+    backend.close().await;
     result
 }
 
 #[tauri::command]
-async fn delete_remembered_qualification(statement: String, store: tauri::State<'_, Store>) -> Result<(), storage::StorageError> {
-    let pool = configured_pool(&store).await?;
+async fn delete_remembered_qualification(statement: String, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<(), storage::StorageError> {
+    let pool = configured_pool(&store, &session).await?;
     let result = storage::delete_remembered_qualification(&pool, &statement).await;
     pool.close().await;
     result
@@ -199,6 +214,7 @@ async fn create_evaluation(
     posting: String,
     paths: Vec<String>,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
     let config = store.load().config.ok_or(storage::StorageError {
@@ -216,16 +232,15 @@ async fn create_evaluation(
         code: error.code,
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
     })?;
-    let pool = storage::connect(&config).await?;
-    let result = storage::create_evaluation(
-        &pool,
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.create(
         storage::CreateEvaluationRequest {
             posting,
             snapshots: snapshots.into_iter().map(Into::into).collect(),
         },
     )
     .await;
-    pool.close().await;
+    backend.close().await;
     result
 }
 
@@ -233,10 +248,11 @@ async fn create_evaluation(
 async fn persist_run(
     request: storage::PersistRunRequest,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Run, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
-    let result = storage::append_run(&pool, request).await;
-    pool.close().await;
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.append(request, None).await;
+    backend.close().await;
     result
 }
 
@@ -269,7 +285,7 @@ fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError
 }
 
 async fn execute_evaluation(
-    pool: &sqlx::PgPool,
+    backend: &CommandStore<'_>,
     _config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
@@ -285,7 +301,7 @@ async fn execute_evaluation(
         .map(|snapshot| snapshot.source_path.clone())
         .collect::<Vec<_>>();
     let result = async {
-        let remembered = match storage::list_remembered_qualifications(pool).await {
+        let remembered = match backend.remembered().await {
             Ok(qualifications) => qualifications.into_iter().map(|q| (q.normalized_statement, q.verdict)).collect(),
             Err(error) => {
                 active_runs.finish();
@@ -334,8 +350,7 @@ async fn execute_evaluation(
             output.report = report.clone();
         }
         let _ = on_event.send(opencode::finished_event(&output));
-        storage::append_run_and_set_evaluation(
-            pool,
+        backend.append(
             storage::PersistRunRequest {
                 evaluation_id: evaluation.id.clone(),
                 prior_run_id,
@@ -354,11 +369,10 @@ async fn execute_evaluation(
                     })
                     .collect(),
             },
-            evaluation_lifecycle,
-            report,
+            Some((evaluation_lifecycle, report)),
         )
         .await?;
-        storage::load_evaluation(pool, &evaluation.id).await
+        backend.load(&evaluation.id).await
     }
     .await;
     result
@@ -373,6 +387,7 @@ async fn start_evaluation(
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveRuns>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
     validate_timeout(timeout_ms)?;
@@ -397,15 +412,14 @@ async fn start_evaluation(
             });
         }
     };
-    let pool = match storage::connect(&config).await {
-        Ok(pool) => pool,
+    let backend = match CommandStore::resolve(&store, &session).await {
+        Ok(backend) => backend,
         Err(error) => {
             active_runs.finish();
             return Err(error);
         }
     };
-    let created = storage::create_evaluation(
-        &pool,
+    let created = backend.create(
         storage::CreateEvaluationRequest {
             posting: posting.clone(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
@@ -415,13 +429,13 @@ async fn start_evaluation(
     let evaluation = match created {
         Ok(evaluation) => evaluation,
         Err(error) => {
-            pool.close().await;
+            backend.close().await;
             active_runs.finish();
             return Err(error);
         }
     };
     let loaded = execute_evaluation(
-        &pool,
+        &backend,
         &config,
         evaluation,
         None,
@@ -431,7 +445,7 @@ async fn start_evaluation(
         &active_runs,
     )
     .await;
-    pool.close().await;
+    backend.close().await;
     loaded
 }
 
@@ -457,6 +471,7 @@ async fn retry_evaluation(
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveRuns>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     validate_timeout(timeout_ms)?;
     let config = store.load().config.ok_or(storage::StorageError {
@@ -464,23 +479,23 @@ async fn retry_evaluation(
         message: "Save a valid local configuration before retrying an Evaluation.",
     })?;
     let cancellation = active_runs.begin()?;
-    let pool = match storage::connect(&config).await {
-        Ok(pool) => pool,
+    let backend = match CommandStore::resolve(&store, &session).await {
+        Ok(backend) => backend,
         Err(error) => {
             active_runs.finish();
             return Err(error);
         }
     };
-    let evaluation = match storage::load_evaluation(&pool, &evaluation_id).await {
+    let evaluation = match backend.load(&evaluation_id).await {
         Ok(evaluation) => evaluation,
         Err(error) => {
-            pool.close().await;
+            backend.close().await;
             active_runs.finish();
             return Err(error);
         }
     };
     if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
-        pool.close().await;
+        backend.close().await;
         active_runs.finish();
         return Err(storage::StorageError {
             code: "conflict",
@@ -488,7 +503,7 @@ async fn retry_evaluation(
         });
     }
     let result = execute_evaluation(
-        &pool,
+        &backend,
         &config,
         evaluation,
         Some(prior_run_id),
@@ -498,7 +513,7 @@ async fn retry_evaluation(
         &active_runs,
     )
     .await;
-    pool.close().await;
+    backend.close().await;
     result
 }
 
@@ -508,10 +523,11 @@ async fn recalculate_evaluation(
     prior_run_id: String,
     confirmations: Vec<evaluation::Confirmation>,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
-    let result = storage::recalculate_evaluation(&pool, &evaluation_id, &prior_run_id, &confirmations).await;
-    pool.close().await;
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.recalculate(&evaluation_id, &prior_run_id, &confirmations).await;
+    backend.close().await;
     result
 }
 
@@ -519,13 +535,20 @@ async fn recalculate_evaluation(
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
+    if opencode::diagnostic().await.status != "ready" {
+        return Err(storage::StorageError { code: "opencode_unavailable", message: "Connect OpenCode to generate documents" });
+    }
+    if command_store::is_session_id(&request.evaluation_id) {
+        return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
+    }
     let (_, kinds) = storage::validate_generate_documents_request(&request)?;
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    let pool = storage::connect(&config).await?;
+    let pool = configured_pool(&store, &session).await?;
     let result = async {
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
         let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
@@ -618,8 +641,9 @@ async fn save_generated_document(
     document_id: String,
     content: String,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::GeneratedDocument, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
+    let pool = configured_pool(&store, &session).await?;
     let result =
         storage::save_generated_document(&pool, &evaluation_id, &document_id, content).await;
     pool.close().await;
@@ -630,20 +654,23 @@ async fn save_generated_document(
 async fn load_evaluation(
     evaluation_id: String,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
-    let result = storage::load_evaluation(&pool, &evaluation_id).await;
-    pool.close().await;
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.load(&evaluation_id).await;
+    backend.close().await;
     result
 }
 
 #[tauri::command]
 async fn list_evaluations(
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<Vec<storage::EvaluationHistory>, storage::StorageError> {
-    let pool = configured_pool(&store).await?;
-    let result = storage::list_evaluations(&pool).await;
-    pool.close().await;
+    if store.load().config.is_none() { return Ok(vec![]); }
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let result = backend.list().await;
+    backend.close().await;
     result
 }
 
@@ -651,8 +678,9 @@ async fn list_evaluations(
 async fn delete_evaluation(
     evaluation_id: String,
     store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
 ) -> Result<(), storage::StorageError> {
-    let pool = configured_pool(&store).await?;
+    let pool = configured_pool(&store, &session).await?;
     let result = storage::delete_evaluation(&pool, &evaluation_id).await;
     pool.close().await;
     result
@@ -674,6 +702,7 @@ fn main() {
                 app.path().app_local_data_dir()?,
             ));
             app.manage(ActiveRuns::default());
+            app.manage(Session::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -707,6 +736,7 @@ fn main() {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    pub(super) static ENGINE_ENV: Mutex<()> = Mutex::new(());
 
     #[test]
     fn jev_key_validation_matches_windows_credential_capacity() {
@@ -761,6 +791,7 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveRuns::default())
+            .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
@@ -889,6 +920,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_evaluation_accepts_a_validated_report_and_freezes_snapshots() {
+        let _environment = ENGINE_ENV.lock().unwrap();
         let Ok(admin_url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
             eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; Evaluation E2E was not run.");
             return;
@@ -950,6 +982,7 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveRuns::default())
+            .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
                 save_config,
@@ -989,6 +1022,23 @@ mod tests {
         };
         let opencode_missing = opencode::diagnostic().await.status == "missing";
         let outcome = (|| -> Result<(), String> {
+            let fallback_config = json!({
+                "schemaVersion": 2, "repository": sources, "workingDirectory": working,
+                "careerMaterialPaths": [sources.join("cv.md")], "dbHost": host, "dbPort": port,
+                "dbName": format!("{database}_absent"), "dbUser": user,
+            });
+            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?["status"] != "ready" {
+                return Err("fallback setup was not ready".into());
+            }
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+            let session_evaluation = call("start_evaluation", json!({
+                "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                "timeout_ms": null, "on_event": "__CHANNEL__:20",
+            })).map_err(|e| e.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
+            if !session_evaluation["id"].as_str().is_some_and(command_store::is_session_id) {
+                return Err("expected a session Evaluation before connecting Postgres".into());
+            }
             let config = json!({
                 "repository": sources, "workingDirectory": working,
                 "careerMaterialPaths": [sources.join("cv.md")],
@@ -1000,6 +1050,16 @@ mod tests {
                 != "ready"
             {
                 return Err("save_config was not ready".into());
+            }
+            if call("list_evaluations", json!({})).map_err(|e| e.to_string())? != json!([])
+                || !call("load_evaluation", json!({"evaluation_id": session_evaluation["id"]})).is_err_and(|e| e["code"] == "not_found") {
+                return Err("connecting Postgres must discard session work without migrating history".into());
+            }
+            // Switching back cannot resurrect discarded session data or migrate it into history.
+            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?["status"] != "ready"
+                || !call("load_evaluation", json!({"evaluation_id": session_evaluation["id"]})).is_err_and(|e| e["code"] == "not_found")
+                || call("save_config", json!({"config": config})).map_err(|e| e.to_string())?["status"] != "ready" {
+                return Err("discarded session work must stay unavailable after disconnecting Postgres".into());
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             let evaluation = call(

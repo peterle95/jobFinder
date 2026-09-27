@@ -1,0 +1,268 @@
+use super::*;
+use serde_json::{json, Value};
+
+fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
+    tauri::test::mock_builder()
+        .manage(Store::new(root.join("app"), root.join("webview")))
+        .manage(Session::default())
+        .manage(ActiveRuns::default())
+        .invoke_handler(tauri::generate_handler![
+            save_config,
+            run_diagnostics,
+            start_evaluation,
+            retry_evaluation,
+            recalculate_evaluation,
+            create_evaluation,
+            persist_run,
+            load_evaluation,
+            list_evaluations,
+            remember_qualification,
+            list_remembered_qualifications,
+            generate_documents,
+        ])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
+}
+
+fn call(
+    window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    body: Value,
+) -> Result<Value, Value> {
+    tauri::test::get_ipc_response(
+        window,
+        tauri::webview::InvokeRequest {
+            cmd: cmd.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        },
+    )
+    .map(|response| response.deserialize().unwrap())
+}
+
+fn disk(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(disk(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(path).unwrap());
+        }
+    }
+    files
+}
+
+#[test]
+fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restart() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let sources = root.path().join("sources");
+    let working = root.path().join("working");
+    std::fs::create_dir(&sources).unwrap();
+    std::fs::create_dir(&working).unwrap();
+    let source = sources.join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let second_window = tauri::WebviewWindowBuilder::new(&app, "second", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        call(&window, "list_evaluations", json!({})).unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        call(
+            &window,
+            "save_config",
+            json!({"config": {
+                "schemaVersion": 2, "repository": sources, "workingDirectory": working,
+                "careerMaterialPaths": [source], "dbHost": "127.0.0.1", "dbPort": 1,
+                "dbName": "session_commands_test", "dbUser": "session_commands_test",
+            }})
+        )
+        .unwrap()["status"],
+        "ready"
+    );
+    let before = disk(root.path());
+    secrets::set(secrets::JEV, "").unwrap();
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let checks = call(&window, "run_diagnostics", json!({})).unwrap();
+    for id in ["jev", "postgres", "opencode"] {
+        assert_eq!(
+            checks
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap()["status"],
+            "missing"
+        );
+    }
+    let submit = json!({ "posting": "Requirements:\nRust systems experience", "paths": [source], "timeout_ms": null, "on_event": "__CHANNEL__:1" });
+    let blocked = call(&window, "start_evaluation", submit.clone()).unwrap();
+    assert_eq!(blocked["lifecycle"], "failed");
+    assert!(blocked["acceptedReport"].is_null());
+    assert_eq!(
+        call(&window, "list_evaluations", json!({})).unwrap(),
+        json!([])
+    );
+
+    // No source chunks gives a genuine Unknown Criterion through the engine's normal report builder.
+    std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+    let mut unknown_submit = submit.clone();
+    unknown_submit["paths"] = json!([]);
+    let original = call(&window, "start_evaluation", unknown_submit.clone()).unwrap();
+    assert_eq!(original["lifecycle"], "accepted");
+    assert_eq!(original["acceptedReport"]["score"], 0);
+    assert_eq!(
+        call(
+            &second_window,
+            "load_evaluation",
+            json!({"evaluation_id": original["id"]})
+        )
+        .unwrap(),
+        original
+    );
+    let mut prior = original["reportRunId"].clone();
+    for (verdict, score) in [("partially_have", 50), ("have", 100)] {
+        let recalculated = call(
+            &window,
+            "recalculate_evaluation",
+            json!({
+                "evaluation_id": original["id"], "prior_run_id": prior,
+                "confirmations": [{"criterionIndex": 0, "verdict": verdict}],
+            }),
+        )
+        .unwrap();
+        assert_ne!(recalculated["reportRunId"], prior);
+        assert_eq!(recalculated["acceptedReport"]["score"], score);
+        assert_eq!(recalculated["runs"][0], original["runs"][0]);
+        assert_eq!(
+            recalculated["runs"].as_array().unwrap().last().unwrap()["priorRunId"],
+            prior
+        );
+        prior = recalculated["reportRunId"].clone();
+    }
+    assert_eq!(
+        call(
+            &window,
+            "recalculate_evaluation",
+            json!({
+                "evaluation_id": original["id"], "prior_run_id": original["reportRunId"],
+                "confirmations": [{"criterionIndex": 0, "verdict": "have_not"}],
+            })
+        )
+        .unwrap_err()["code"],
+        "conflict"
+    );
+    assert_eq!(
+        call(
+            &window,
+            "remember_qualification",
+            json!({"statement": "Rust systems experience", "verdict": "have"})
+        )
+        .unwrap_err()["code"],
+        "missing"
+    );
+    assert_eq!(
+        call(&window, "list_remembered_qualifications", json!({})).unwrap(),
+        json!([])
+    );
+    let another = call(&window, "start_evaluation", unknown_submit).unwrap();
+    assert_eq!(another["acceptedReport"]["score"], 0);
+    let negative = call(
+        &window,
+        "recalculate_evaluation",
+        json!({
+            "evaluation_id": another["id"], "prior_run_id": another["reportRunId"],
+            "confirmations": [{"criterionIndex": 0, "verdict": "have_not"}],
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        negative["acceptedReport"]["criteria"][0]["status"],
+        "misses"
+    );
+    assert_eq!(call(&window, "retry_evaluation", json!({
+        "evaluation_id": another["id"], "prior_run_id": original["reportRunId"], "timeout_ms": null, "on_event": "__CHANNEL__:2",
+    })).unwrap_err()["code"], "conflict");
+
+    let accepted = call(&window, "start_evaluation", submit.clone()).unwrap();
+    assert_eq!(accepted["acceptedReport"]["score"], 100);
+    assert_eq!(
+        accepted["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"],
+        "Rust systems experience"
+    );
+    for (mode, expected) in [
+        ("missing", "opencode_unavailable"),
+        ("success", "session_only"),
+    ] {
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
+        assert_eq!(call(&window, "generate_documents", json!({"request": {
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+        }})).unwrap_err()["code"], expected);
+    }
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    let failed_retry = call(&window, "retry_evaluation", json!({
+        "evaluation_id": accepted["id"], "prior_run_id": accepted["reportRunId"], "timeout_ms": null, "on_event": "__CHANNEL__:3",
+    })).unwrap();
+    assert_eq!(failed_retry["acceptedReport"], accepted["acceptedReport"]);
+    assert_eq!(failed_retry["runs"][1]["lifecycle"], "failed");
+    assert_eq!(
+        call(&window, "start_evaluation", submit).unwrap()["lifecycle"],
+        "failed"
+    );
+    assert_eq!(
+        disk(root.path()),
+        before,
+        "fallback commands must not write any Evaluation data"
+    );
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    drop(second_window);
+    drop(window);
+    drop(app);
+
+    let restarted = self::app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        call(&window, "list_evaluations", json!({})).unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        call(&window, "list_remembered_qualifications", json!({})).unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        call(
+            &window,
+            "load_evaluation",
+            json!({"evaluation_id": original["id"]})
+        )
+        .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        call(
+            &window,
+            "recalculate_evaluation",
+            json!({
+                "evaluation_id": original["id"], "prior_run_id": prior,
+                "confirmations": [{"criterionIndex": 0, "verdict": "have_not"}],
+            })
+        )
+        .unwrap_err()["code"],
+        "not_found"
+    );
+}

@@ -464,7 +464,9 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
     }));
     expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-    expect(await screen.findByText('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
+    expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
   });
@@ -582,6 +584,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
   let finish!: (value: typeof evaluation) => void;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return new Promise<typeof evaluation>(resolve => { finish = resolve; });
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
     throw new Error('Unexpected command');
@@ -616,6 +619,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
   vi.mocked(invoke).mockClear();
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
     throw new Error('Unexpected command');
   });
@@ -903,7 +907,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks;
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'list_evaluations') return [first, second];
     if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
       ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
@@ -954,4 +958,150 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
+});
+
+test.each([
+  [false, false, 'Local session only — history off • Connect Postgres / OpenCode'],
+  [false, true, 'Local session only — history off • Connect Postgres'],
+  [true, false, 'History on • Connect OpenCode'],
+  [true, true, 'History on • OpenCode connected'],
+])('shows add-on status across Evaluation, history and setup (%s / %s)', async (postgres, opencode, label) => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check,
+      status: check.id === 'opencode' ? opencode ? 'ready' : 'missing'
+        : ['postgres', 'migrations'].includes(check.id) ? postgres ? 'ready' : 'missing' : check.status,
+    }));
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: label });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.getByText(/Connecting Postgres starts history with future Evaluations/)).toBeTruthy();
+});
+
+test.each(['missing', 'unavailable'])('blocks Evaluation with a Jev setup prompt when engine is %s', async status => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => check.id === 'jev' ? { ...check, status } : check);
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await screen.findByRole('button', { name: 'Set up or check Jev' });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test.each(['Settings', 'Local History'])('keeps session confirmations in a new Run and discards the displayed report when Postgres connects through %s', async page => {
+  const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [] }],
+    strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  const run = { id: 'session-run-1', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: 'session-eval-1', posting: 'German B2', lifecycle: 'accepted', acceptedReport: report, reportRunId: run.id,
+    snapshots: [], runs: [run], documents: [] };
+  let connected = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => connected && ['postgres', 'migrations'].includes(check.id) ? { ...check, status: 'ready' } : check);
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications' || command === 'list_evaluations') return [];
+    if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: 'session-run-2', acceptedReport: { ...report, score: 50 },
+      runs: [run, { ...run, id: 'session-run-2', priorRunId: run.id, effort: 'user-confirmation' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain(evaluation.id);
+  fireEvent.click(await screen.findByRole('button', { name: 'I partially have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
+    confirmations: [{ criterionIndex: 0, verdict: 'partially_have' }] });
+  expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
+  expect((screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: page }));
+  if (page === 'Settings') await screen.findByText(checks[4].message);
+  else {
+    await screen.findByText(/No Evaluations saved yet/);
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  }
+  connected = true;
+  fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check saved settings' : 'Refresh' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+});
+
+test('a delayed ready diagnostic cannot discard a newer fallback Evaluation', async () => {
+  let checksCount = 0;
+  let evaluationsCount = 0;
+  let finishOldCheck!: (value: Diagnostic[]) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      if (++checksCount === 2) return new Promise<Diagnostic[]>(resolve => { finishOldCheck = resolve; });
+      return checks;
+    }
+    if (command === 'start_evaluation') return {
+      id: `session-${++evaluationsCount}`, posting: 'Rust', lifecycle: 'accepted', snapshots: [], documents: [],
+      runs: [{ id: `session-run-${evaluationsCount}`, lifecycle: 'completed' }],
+      acceptedReport: { score: 100, recommendation: `Session report ${evaluationsCount}`, criteria: [],
+        strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] },
+    };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Session report 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Session report 2');
+  await act(async () => { finishOldCheck(checks.map(check => ({ ...check, status: 'ready' }))); });
+  expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
+  expect(screen.getByText('Session report 2')).toBeTruthy();
+});
+
+test('retrying an expired session during a pending History check clears the report and refreshes the pill', async () => {
+  let checksCount = 0;
+  let finishHistoryCheck!: (value: Diagnostic[]) => void;
+  const readyChecks = checks.map(check => ({ ...check, status: 'ready' as const }));
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      if (++checksCount === 1) return checks;
+      if (checksCount === 2) return new Promise<Diagnostic[]>(resolve => { finishHistoryCheck = resolve; });
+      return readyChecks;
+    }
+    if (command === 'list_evaluations') return [];
+    if (command === 'retry_evaluation') throw { code: 'not_found', message: 'SECRET' };
+    if (command === 'load_evaluation') return {
+      id: 'session-old', posting: 'Rust', lifecycle: 'accepted', snapshots: [], documents: [],
+      runs: [{ id: 'session-run', lifecycle: 'completed' }],
+      acceptedReport: { score: 100, recommendation: 'Old session report', criteria: [],
+        strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] },
+    };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  await openEvaluationInMain('session-old');
+  await screen.findByText('Old session report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await waitFor(() => expect(checksCount).toBe(2));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await screen.findByText(/This Evaluation is no longer available/);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await act(async () => { finishHistoryCheck(readyChecks); });
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(document.body.textContent).not.toContain('SECRET');
 });

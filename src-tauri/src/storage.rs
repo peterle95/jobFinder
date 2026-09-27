@@ -88,7 +88,7 @@ impl From<SourceSnapshot> for SnapshotInput {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Evaluation {
     pub id: String,
@@ -113,7 +113,7 @@ pub struct EvaluationHistory {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub position: i32,
@@ -123,7 +123,7 @@ pub struct Snapshot {
     pub modified_unix_ms: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: String,
@@ -140,7 +140,7 @@ pub struct Run {
     pub diagnostics: Vec<RunDiagnostic>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunDiagnostic {
     pub position: i32,
@@ -299,7 +299,7 @@ fn validate_document_edit(
     Ok((id(evaluation_id)?, id(document_id)?))
 }
 
-fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
+pub(crate) fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
     validate_submission(&request.posting, request.snapshots.len())?;
     let mut total = 0_usize;
     for snapshot in &request.snapshots {
@@ -325,6 +325,11 @@ fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError
 fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), StorageError> {
     let evaluation_id = id(&request.evaluation_id)?;
     let prior_run_id = request.prior_run_id.as_deref().map(id).transpose()?;
+    validate_run_fields(request)?;
+    Ok((evaluation_id, prior_run_id))
+}
+
+pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), StorageError> {
     let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
     if !valid_text(&request.prompt, 1024 * 1024)
         || !valid_text(&request.prompt_version, 128)
@@ -358,7 +363,7 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
     if total > 64 * 1024 * 1024 {
         return Err(error("invalid", INVALID_MESSAGE));
     }
-    Ok((evaluation_id, prior_run_id))
+    Ok(())
 }
 
 pub async fn connect(config: &Config) -> Result<PgPool, StorageError> {

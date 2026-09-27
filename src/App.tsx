@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 
@@ -59,6 +59,19 @@ const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
 };
+
+const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
+const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
+const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
+
+function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSetup: () => void }) {
+  const postgres = storageReady(diagnostics);
+  const opencode = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
+  const missing = [!postgres && 'Postgres', !opencode && 'OpenCode'].filter(Boolean).join(' / ');
+  return <button type="button" className="addon-status" onClick={onSetup}>
+    {diagnostics.length === 0 ? 'Checking Postgres / OpenCode…' : `${postgres ? 'History on' : 'Local session only — history off'} • ${missing ? `Connect ${missing}` : 'OpenCode connected'}`}
+  </button>;
+}
 
 function criterionExplanation(criterion: Criterion) {
   if (criterion.qualification) {
@@ -123,8 +136,10 @@ function HistoryPanel({ history, historyNotice, busy, selectedId, onRefresh, onS
   </section>;
 }
 
-function HistoryApp({ onBack, onSelect, workBusy, selectedId }: {
+function HistoryApp({ onBack, onSelect, workBusy, selectedId, status, postgresReady, checkDiagnostics }: {
   onBack: () => void; onSelect: (evaluationId: string) => void; workBusy: boolean; selectedId: string | null;
+  status: ReactNode; postgresReady: boolean;
+  checkDiagnostics: () => Promise<Diagnostic[]>;
 }) {
   const desktop = isTauri();
   const [history, setHistory] = useState<EvaluationHistory[]>([]);
@@ -141,6 +156,7 @@ function HistoryApp({ onBack, onSelect, workBusy, selectedId }: {
     try {
       setHistory(await invoke<EvaluationHistory[]>('list_evaluations'));
       setHistoryNotice('');
+      await checkDiagnostics().catch(() => {});
     } catch {
       setHistoryNotice('Local history is unavailable. Check PostgreSQL and refresh.');
     } finally {
@@ -166,9 +182,10 @@ function HistoryApp({ onBack, onSelect, workBusy, selectedId }: {
   }, [desktop]);
 
   return <div className="shell">
-    <header><button type="button" onClick={onBack}>Back to Evaluation</button><span className="badge">Local workspace - Local History</span></header>
+    <header><button type="button" onClick={onBack}>Back to Evaluation</button>{status}<span className="badge">Local workspace - Local History</span></header>
     <main id="main" tabIndex={-1}>
     {workBusy && <p role="status">An operation is still running. Go back to view progress or cancel the active Run before opening another Evaluation.</p>}
+    {!postgresReady && <p className="helper">History is off in this local session. Connect Postgres for future Evaluations; session work is not migrated.</p>}
     <HistoryPanel history={history} historyNotice={historyNotice} busy={busy || workBusy} selectedId={selectedId}
       onRefresh={() => void refresh()} onSelect={onSelect} />
   </main></div>;
@@ -226,7 +243,7 @@ function RememberedQualificationsPanel() {
   </section>;
 }
 
-function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onChanged: () => void; workBusy: boolean }) {
+function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; checkDiagnostics: () => Promise<Diagnostic[]> }) {
   const [config, setConfig] = useState(defaults);
   const [jevKey, setJevKey] = useState('');
   const [adminUser, setAdminUser] = useState('postgres');
@@ -239,7 +256,7 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
   const desktop = isTauri();
 
   async function refresh() {
-    setDiagnostics(await invoke<Diagnostic[]>('run_diagnostics'));
+    setDiagnostics(await checkDiagnostics());
   }
 
   async function notifyHistoryChanged() {
@@ -343,11 +360,13 @@ function SettingsApp({ onBack, onChanged, workBusy }: { onBack: () => void; onCh
   }
 
   return <div className="shell">
-    <header><button type="button" onClick={onBack}>Back to Evaluation</button><span className="badge">Local workspace - Settings</span></header>
+    <header><button type="button" onClick={onBack}>Back to Evaluation</button>{status}<span className="badge">Local workspace - Settings</span></header>
     <main id="main" tabIndex={-1}>
       {workBusy && <p role="status">An operation is still running. Go back to view progress or cancel the active Run before changing settings.</p>}
       <div className="layout">
         <div className="settings-main">
+        <p className="helper">{sessionNote} Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
+        {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
         {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} />}
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
@@ -478,6 +497,7 @@ function EvaluationApp() {
   const [page, setPage] = useState<'evaluation' | 'history' | 'settings'>(() =>
     window.location.hash.startsWith('#/settings') ? 'settings' : window.location.hash.startsWith('#/history') ? 'history' : 'evaluation');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
+  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [busy, setBusy] = useState(true);
   const [posting, setPosting] = useState('');
   const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
@@ -485,6 +505,7 @@ function EvaluationApp() {
   const [confirmations, setConfirmations] = useState<Record<number, Verdict>>({});
   const [recalculateBusy, setRecalculateBusy] = useState(false);
   const selectionVersion = useRef(0);
+  const diagnosticsVersion = useRef(0);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
@@ -492,6 +513,36 @@ function EvaluationApp() {
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
   const desktop = isTauri();
+
+  function updateDiagnostics(checks: Diagnostic[]) {
+    setDiagnostics(checks);
+    if (storageReady(checks)) {
+      setEvaluation(previous => isSessionEvaluation(previous) ? null : previous);
+    }
+  }
+
+  async function refreshDiagnostics() {
+    const version = selectionVersion.current;
+    const check = ++diagnosticsVersion.current;
+    try {
+      const checks = await invoke<Diagnostic[]>('run_diagnostics');
+      // An older check must not invalidate an Evaluation started while it was pending.
+      if (version === selectionVersion.current && check === diagnosticsVersion.current) updateDiagnostics(checks);
+      return checks;
+    } catch (error) {
+      if (version === selectionVersion.current && check === diagnosticsVersion.current) setDiagnostics(['postgres', 'opencode', 'jev'].map(id => ({ id, status: 'unavailable', message: 'Checks could not complete. Open Settings and retry.' })));
+      throw error;
+    }
+  }
+
+  function clearExpiredEvaluation(error: unknown) {
+    if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'not_found') return false;
+    selectionVersion.current++;
+    setEvaluation(null);
+    setConfirmations({});
+    setEvalNotice('This Evaluation is no longer available. Start a new Evaluation; session work is not migrated when Postgres connects.');
+    return true;
+  }
 
   async function notifyHistoryChanged() {
     try {
@@ -531,6 +582,7 @@ function EvaluationApp() {
     }
     async function load() {
       await loadSavedConfig();
+      await refreshDiagnostics().catch(() => {});
       setBusy(false);
     }
     void load();
@@ -562,13 +614,15 @@ function EvaluationApp() {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
       setEvaluation(result);
+      void refreshDiagnostics().catch(() => {});
       await notifyHistoryChanged();
       const latestRun = result.runs.at(-1);
       setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
-        : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; review the Run lifecycle.`);
-    } catch {
-      setEvalNotice('The Evaluation could not complete. Verify PostgreSQL and Jev readiness, then retry.');
+        : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; ${result.lifecycle === 'cancelled' ? '' : 'check Jev in Settings and '}review the Run lifecycle.`);
+    } catch (error) {
+      if (!clearExpiredEvaluation(error)) setEvalNotice('The Evaluation could not complete. Check the source boundary and Jev readiness in Settings, then retry.');
+      void refreshDiagnostics().catch(() => {});
     } finally { setEvalBusy(false); }
   }
 
@@ -623,11 +677,14 @@ function EvaluationApp() {
       if (version === selectionVersion.current) {
         setEvaluation(result);
         setConfirmations({});
-        setEvalNotice(`Recalculated in Run ${result.reportRunId}. Your qualifications are remembered.`);
+        setEvalNotice(`Recalculated in Run ${result.reportRunId}. ${isSessionEvaluation(result) ? 'Session only; qualifications are not remembered.' : 'Your qualifications are remembered.'}`);
       }
       await notifyHistoryChanged();
-    } catch {
-      if (version === selectionVersion.current) setEvalNotice('Recalculation could not be saved. Your pending choices remain; retry or reload if the report changed.');
+    } catch (error) {
+      if (version === selectionVersion.current) {
+        if (!clearExpiredEvaluation(error)) setEvalNotice('Recalculation could not be saved. Your pending choices remain; retry or reload if the report changed.');
+        void refreshDiagnostics().catch(() => {});
+      }
     } finally { setRecalculateBusy(false); }
   }
 
@@ -698,35 +755,43 @@ function EvaluationApp() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
-  const canStart = !busy && !evalBusy && !documentBusy && !recalculateBusy && desktop && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+   const jevReady = diagnostics.some(item => item.id === 'jev' && item.status === 'ready');
+   const postgresReady = storageReady(diagnostics);
+   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
+   const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
+     : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
+   const canStart = !busy && !evalBusy && !documentBusy && !recalculateBusy && desktop && jevReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const workBusy = evalBusy || documentBusy || recalculateBusy;
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
   const cv = evaluation?.documents.find(document => document.kind === 'cv');
 
-  if (page === 'settings') return <SettingsApp onBack={() => setPage('evaluation')} onChanged={settingsChanged} workBusy={workBusy} />;
-  if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null}
+  const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
+  if (page === 'settings') return <SettingsApp onBack={() => { setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} checkDiagnostics={refreshDiagnostics} />;
+  if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics}
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
 
   return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions"><button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
+    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions">{status}<button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
     <main id="main" tabIndex={-1}>
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           <h2 id="evaluation-title">Evaluate one posting</h2>
+          {!postgresReady && <p className="helper">{sessionNote}</p>}
+          {!busy && !jevReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
           <textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
           <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
+            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !jevReady || documentBusy || recalculateBusy}>Retry latest Run</button> : null}
           </div>
             <p className="notice" role="status">{evalNotice}</p>
             {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
            {evaluation && <div className="evaluation-context" key={evaluation.id}><section className="source-context" aria-label="Evaluation source snapshots"><h3>Sources used</h3>
-             <p className="helper">Read-only copies saved with this Evaluation.</p>
+              <p className="helper">{sessionOnly ? 'Read-only copies held in memory for this session only.' : 'Read-only copies saved with this Evaluation.'}</p>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
            </section>
           {evaluation.runs.length ? <section aria-label="Run history"><h3>Evaluation activity</h3><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
@@ -768,16 +833,17 @@ function EvaluationApp() {
               </li>)}</ul></div>
           ))}
           <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || evalBusy || documentBusy || recalculateBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
-            <span className="helper">Have earns full points; Partially have earns half; Have not earns none. Choices stay pending until Recalculate saves a new Run and remembers your qualifications.</span></div>
+            <span className="helper">Have earns full points; Partially have earns half; Have not earns none. {sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</span></div>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
             {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
               <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
-             <div className="actions"><button type="button" onClick={() => void generateDocuments(['cv'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate CV</button>
-               <button type="button" onClick={() => void generateDocuments(['cover_letter'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate cover letter</button>
-               <button type="button" onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Generate both</button></div>
+              {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
+              <div className="actions" title={documentGate}><button type="button" aria-describedby={documentGate ? 'document-gate' : undefined} title={documentGate} onClick={() => void generateDocuments(['cv'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate CV</button>
+                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cover_letter'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate cover letter</button>
+                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate both</button></div>
              {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
-               <button type="button" onClick={() => void generateDocuments(replaceKinds, true)} disabled={!desktop || documentBusy || recalculateBusy || evalBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
+                <button type="button" title={documentGate} onClick={() => void generateDocuments(replaceKinds, true)} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
              {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
              {evaluation.documents.map(document => {
                const draft = documentDrafts[document.id] ?? document.content;
