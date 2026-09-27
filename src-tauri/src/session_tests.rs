@@ -197,7 +197,19 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     })).unwrap_err()["code"], "conflict");
 
     let accepted = call(&window, "start_evaluation", submit.clone()).unwrap();
+    assert!(command_store::is_session_id(accepted["id"].as_str().unwrap()));
+    assert_eq!(accepted["posting"], submit["posting"]);
+    assert_eq!(accepted["lifecycle"], "accepted");
+    assert_eq!(accepted["reportRunId"], accepted["runs"][0]["id"]);
+    assert_eq!(accepted["runs"][0]["lifecycle"], "completed");
+    assert_eq!(accepted["snapshots"][0]["content"], json!(b"Rust systems experience"));
     assert_eq!(accepted["acceptedReport"]["score"], 100);
+    assert_eq!(accepted["acceptedReport"]["criteria"][0]["weight"], 100);
+    assert_eq!(accepted["acceptedReport"]["criteria"][0]["status"], "meets");
+    assert_eq!(
+        accepted["acceptedReport"]["criteria"][0]["evidence"][0]["source"],
+        accepted["snapshots"][0]["sourcePath"]
+    );
     assert_eq!(
         accepted["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"],
         "Rust systems experience"
@@ -211,19 +223,44 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
             "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
         }})).unwrap_err()["code"], expected);
     }
-    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
-    let failed_retry = call(&window, "retry_evaluation", json!({
+    assert_eq!(disk(root.path()), before, "submission must not write Evaluation data");
+
+    // A user edit must not change sealed inputs or redirect the accepted report to a retry.
+    std::fs::write(&source, "").unwrap();
+    let before_retry = disk(root.path());
+    let retried = call(&window, "retry_evaluation", json!({
         "evaluation_id": accepted["id"], "prior_run_id": accepted["reportRunId"], "timeout_ms": null, "on_event": "__CHANNEL__:3",
     })).unwrap();
+    for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
+        assert_eq!(retried[field], accepted[field], "retry changed {field}");
+    }
+    assert_eq!(retried["runs"][0], accepted["runs"][0]);
+    assert_eq!(retried["runs"][1]["lifecycle"], "completed");
+    assert_eq!(retried["runs"][1]["priorRunId"], accepted["reportRunId"]);
+    assert_ne!(retried["runs"][1]["id"], accepted["reportRunId"]);
+    let decisions = |run: &Value| run["diagnostics"].as_array().unwrap().iter()
+        .map(|d| (d["kind"].clone(), d["content"].clone())).collect::<Vec<_>>();
+    assert_eq!(decisions(&retried["runs"][1]), decisions(&accepted["runs"][0]));
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    let failed_retry = call(&window, "retry_evaluation", json!({
+        "evaluation_id": accepted["id"], "prior_run_id": retried["runs"][1]["id"], "timeout_ms": null, "on_event": "__CHANNEL__:4",
+    })).unwrap();
     assert_eq!(failed_retry["acceptedReport"], accepted["acceptedReport"]);
-    assert_eq!(failed_retry["runs"][1]["lifecycle"], "failed");
+    assert_eq!(failed_retry["reportRunId"], accepted["reportRunId"]);
+    assert_eq!(failed_retry["snapshots"], accepted["snapshots"]);
+    assert_eq!(failed_retry["runs"][2]["lifecycle"], "failed");
+    assert_eq!(
+        call(&second_window, "load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(),
+        failed_retry
+    );
+    assert_eq!(call(&window, "list_evaluations", json!({})).unwrap(), json!([]));
     assert_eq!(
         call(&window, "start_evaluation", submit).unwrap()["lifecycle"],
         "failed"
     );
     assert_eq!(
         disk(root.path()),
-        before,
+        before_retry,
         "fallback commands must not write any Evaluation data"
     );
     std::env::remove_var("JOBFINDER_FAKE_JEV");
@@ -254,6 +291,10 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         "not_found"
     );
     assert_eq!(
+        call(&window, "load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
         call(
             &window,
             "recalculate_evaluation",
@@ -265,4 +306,5 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         .unwrap_err()["code"],
         "not_found"
     );
+    assert_eq!(disk(root.path()), before_retry, "restart must not persist session data");
 }

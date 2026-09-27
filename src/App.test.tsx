@@ -420,25 +420,26 @@ test('a stale Evaluation load never overwrites a newer selection', async () => {
   expect(screen.queryByText('First report')).toBeNull();
 });
 
-test('starts a Jev Evaluation with OpenCode missing and renders the accepted report with provenance', async () => {
+test('submits a full session report without Postgres, keeps provenance on retry, and drops it on remount', async () => {
   const report = {
     score: 100, recommendation: 'Strong match',
     criteria: [{ title: 'Relevant experience', weight: 100, status: 'meets', rationale: 'The frozen source supports the requirement.',
       evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Frozen excerpt.', url: null }] }],
     strengths: ['Relevant experience'], gaps: [], uncertainty: [], conflicts: [], actions: ['Confirm scope in interview'], sources: [],
   };
-  const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
+  const evaluation = { id: 'session-evaluation', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: 'session-run-1', createdAt: 'now',
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
-    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+    runs: [{ id: 'session-run-1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
-    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: 'session-run-2', priorRunId: 'session-run-1', lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'list_evaluations') return [];
     if (command === 'generate_documents') throw { code: 'opencode_unavailable', message: 'SECRET must not render' };
     throw new Error('Unexpected command');
   });
-  render(<App />);
+  const view = render(<App />);
   expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
   expect(screen.queryByText('Job posting')).toBeNull();
@@ -454,21 +455,41 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
+  expect(screen.getByText('Read-only copies held in memory for this session only.')).toBeTruthy();
+  expect(screen.getByText(/Session work is discarded on restart\./)).toBeTruthy();
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
-      evaluation_id: '1', prior_run_id: '1', timeout_ms: null, on_event: {},
+      evaluation_id: 'session-evaluation', prior_run_id: 'session-run-1', timeout_ms: null, on_event: {},
     }));
-    expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
+    expect(await screen.findByText(/retries Run session-run-1/)).toBeTruthy();
+    expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
     expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
     expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+    await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+    expect(screen.getByText('Strong match')).toBeTruthy();
+    expect(screen.getAllByText('Frozen excerpt.')).toHaveLength(2);
+
+    view.unmount();
+    render(<App />);
+    await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+    expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+    expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+    await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
   });
 
 test('explains requirement weights and verdicts with readable previews and intact source context', async () => {
