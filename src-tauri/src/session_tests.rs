@@ -132,7 +132,14 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         .unwrap(),
         original
     );
+    let invalid = call(&window, "recalculate_evaluation", json!({
+        "evaluation_id": original["id"], "prior_run_id": original["reportRunId"],
+        "confirmations": [{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have_not"}],
+    })).unwrap_err();
+    assert_eq!(invalid["code"], "invalid");
+    assert_eq!(call(&second_window, "load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), original);
     let mut prior = original["reportRunId"].clone();
+    let mut previous = original.clone();
     for (verdict, score) in [("partially_have", 50), ("have", 100)] {
         let recalculated = call(
             &window,
@@ -145,12 +152,27 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         .unwrap();
         assert_ne!(recalculated["reportRunId"], prior);
         assert_eq!(recalculated["acceptedReport"]["score"], score);
-        assert_eq!(recalculated["runs"][0], original["runs"][0]);
+        let runs = recalculated["runs"].as_array().unwrap();
+        let previous_runs = previous["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), previous_runs.len() + 1);
+        assert_eq!(&runs[..previous_runs.len()], previous_runs.as_slice());
+        for field in ["posting", "snapshots", "createdAt"] {
+            assert_eq!(recalculated[field], original[field]);
+        }
+        let run = runs.last().unwrap();
+        assert_eq!(run["id"], recalculated["reportRunId"]);
+        assert_eq!(run["effort"], "user-confirmation");
+        let confirmations: Vec<u8> = serde_json::from_value(run["diagnostics"][0]["content"].clone()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&confirmations).unwrap(), json!([{"criterionIndex": 0, "verdict": verdict}]));
+        assert_eq!(recalculated["acceptedReport"]["criteria"][0]["qualification"]["source"], "confirmed_by_you");
+        assert_eq!(call(&second_window, "load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), recalculated);
+        assert_eq!(call(&window, "list_remembered_qualifications", json!({})).unwrap(), json!([]));
         assert_eq!(
             recalculated["runs"].as_array().unwrap().last().unwrap()["priorRunId"],
             prior
         );
         prior = recalculated["reportRunId"].clone();
+        previous = recalculated;
     }
     assert_eq!(
         call(
@@ -164,6 +186,7 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         .unwrap_err()["code"],
         "conflict"
     );
+    assert_eq!(call(&second_window, "load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), previous);
     assert_eq!(
         call(
             &window,
@@ -179,6 +202,8 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     );
     let another = call(&window, "start_evaluation", unknown_submit).unwrap();
     assert_eq!(another["acceptedReport"]["score"], 0);
+    assert!(another["acceptedReport"]["criteria"][0]["qualification"].is_null());
+    assert!(another["acceptedReport"]["criteria"][0]["suggestion"].is_null());
     let negative = call(
         &window,
         "recalculate_evaluation",
@@ -188,6 +213,9 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         }),
     )
     .unwrap();
+    assert_ne!(negative["reportRunId"], another["reportRunId"]);
+    assert_eq!(negative["acceptedReport"]["score"], 0);
+    assert_eq!(negative["runs"][0], another["runs"][0]);
     assert_eq!(
         negative["acceptedReport"]["criteria"][0]["status"],
         "misses"

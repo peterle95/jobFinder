@@ -1104,6 +1104,60 @@ test.each(['missing', 'unavailable'])('blocks Evaluation with a Jev setup prompt
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
 });
 
+test.each([
+  ['have', 'I have this', 100, 'meets'],
+  ['partially_have', 'I partially have this', 50, 'partially_meets'],
+  ['have_not', "I don't have this", 0, 'misses'],
+] as const)('recalculates a session %s in a new Run and drops it on remount', async (verdict, label, score, status) => {
+  const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [] }],
+    strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  const run = { id: 'session-run-1', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: 'session-eval-1', posting: 'German B2', lifecycle: 'accepted', acceptedReport: report, reportRunId: run.id,
+    snapshots: [], runs: [run], documents: [] };
+  const sealed = JSON.stringify(evaluation);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'list_evaluations') return [];
+    if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: 'session-run-2',
+      acceptedReport: { ...report, score, criteria: [{ ...report.criteria[0], status,
+        qualification: { verdict, source: 'confirmed_by_you' } }], uncertainty: verdict === 'partially_have' ? ['German B2'] : [] },
+      runs: [run, { ...run, id: 'session-run-2', priorRunId: run.id, model: 'jobfinder.local', effort: 'user-confirmation',
+        diagnostics: [{ position: 0, kind: 'confirmations', content: [], recordedAt: 'now' }] }] };
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'German B2' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  fireEvent.click(await screen.findByRole('button', { name: label }));
+  expect(screen.getByText(`Pending: ${label}`)).toBeTruthy();
+  expect(screen.getByText('0 / 100 possible points')).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
+    confirmations: [{ criterionIndex: 0, verdict }] });
+  expect(screen.getByText(`${score} / 100 possible points`)).toBeTruthy();
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-2 completed - jobfinder.local/)).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Run session-run-1' })).toBeTruthy();
+  expect(screen.getByText('recalculates Run session-run-1')).toBeTruthy();
+  expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(screen.getByText('confirmed by you', { exact: true })).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
+  expect(JSON.stringify(evaluation)).toBe(sealed);
+  view.unmount();
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
+  expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
+});
+
 test.each(['Settings', 'Local History'])('keeps session confirmations in a new Run and discards the displayed report when Postgres connects through %s', async page => {
   const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [] }],
     strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
