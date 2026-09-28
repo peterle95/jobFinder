@@ -1047,6 +1047,13 @@ test.each([
   await screen.findByRole('button', { name: label });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.getByDisplayValue('Rust required')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
   await screen.findByText(/No Evaluations saved yet/);
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
@@ -1055,6 +1062,33 @@ test.each([
   await screen.findByRole('heading', { name: 'Make yourself at home' });
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
   expect(screen.getByText(/Connecting Postgres starts history with future Evaluations/)).toBeTruthy();
+});
+
+test('keeps history off until migrations are ready and refreshes add-on status after setup checks', async () => {
+  let migrations: Diagnostic['status'] = 'invalid';
+  let opencode: Diagnostic['status'] = 'ready';
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check,
+      status: check.id === 'migrations' ? migrations : check.id === 'opencode' ? opencode : 'ready',
+    }));
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' }));
+  await screen.findByRole('button', { name: 'Check saved settings' });
+  migrations = 'ready';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  opencode = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  migrations = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
 });
 
 test.each(['missing', 'unavailable'])('blocks Evaluation with a Jev setup prompt when engine is %s', async status => {
