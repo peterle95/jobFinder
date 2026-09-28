@@ -1091,10 +1091,15 @@ test('keeps history off until migrations are ready and refreshes add-on status a
   expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
 });
 
-test.each(['missing', 'unavailable'])('blocks Evaluation with a Jev setup prompt when engine is %s', async status => {
+test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(postgres =>
+  [false, true].map(opencode => ({ status, postgres, opencode })),
+)))('blocks Evaluation with a Jev setup prompt ($status, Postgres $postgres, OpenCode $opencode)', async ({ status, postgres, opencode }) => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: missing };
-    if (command === 'run_diagnostics') return checks.map(check => check.id === 'jev' ? { ...check, status } : check);
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? status
+      : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
+      : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
+    if (command === 'list_remembered_qualifications') return [];
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -1102,6 +1107,40 @@ test.each(['missing', 'unavailable'])('blocks Evaluation with a Jev setup prompt
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Set up or check Jev' }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+});
+
+test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ postgres, opencode }))))(
+  'fails closed when Jev goes down after readiness (Postgres $postgres, OpenCode $opencode)', async ({ postgres, opencode }) => {
+  let failed = false;
+  const id = postgres ? '43' : 'session-43';
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? (failed ? 'unavailable' : 'ready')
+      : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
+      : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
+    if (command === 'start_evaluation') {
+      failed = true;
+      return { id, posting: 'Rust required', lifecycle: 'failed', acceptedReport: null, reportRunId: null,
+        snapshots: [], documents: [], runs: [{ id, lifecycle: 'failed', model: 'unresolved', effort: 'structured-decision' }] };
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText(/Run failed. No report was accepted; check Jev in Settings/);
+  await screen.findByRole('button', { name: 'Set up or check Jev' });
+  expect(screen.getByRole('heading', { name: `Run ${id}` })).toBeTruthy();
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByText(/possible points/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
+  for (const name of ['Start Evaluation', 'Retry latest Run']) {
+    expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
 });
 
 test.each([
@@ -1184,9 +1223,13 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
   expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
   expect((screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: page }));
-  if (page === 'Settings') await screen.findByText(checks[4].message);
+  if (page === 'Settings') {
+    await screen.findByText(checks[4].message);
+    expect(screen.getByText(/Connecting Postgres starts history with future Evaluations; session work is not migrated/)).toBeTruthy();
+  }
   else {
     await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.getByText(/Connect Postgres for future Evaluations; session work is not migrated/)).toBeTruthy();
     await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
   }
   connected = true;
@@ -1194,6 +1237,10 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
   await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
 });
 
 test('a delayed ready diagnostic cannot discard a newer fallback Evaluation', async () => {

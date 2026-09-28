@@ -994,6 +994,7 @@ mod tests {
                 start_evaluation,
                 cancel_active_evaluation,
                 retry_evaluation,
+                recalculate_evaluation,
                 generate_documents,
                 save_generated_document,
                 load_evaluation,
@@ -1039,6 +1040,15 @@ mod tests {
             if !session_evaluation["id"].as_str().is_some_and(command_store::is_session_id) {
                 return Err("expected a session Evaluation before connecting Postgres".into());
             }
+            // Include a failed Run in the work abandoned on upgrade.
+            secrets::set(secrets::JEV, "").unwrap();
+            let session_failure = call("start_evaluation", json!({
+                "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                "timeout_ms": null, "on_event": "__CHANNEL__:21",
+            })).map_err(|e| e.to_string())?;
+            if session_failure["runs"][0]["lifecycle"] != "failed" || !session_failure["acceptedReport"].is_null() {
+                return Err("missing engine key must fail closed in session".into());
+            }
             let config = json!({
                 "repository": sources, "workingDirectory": working,
                 "careerMaterialPaths": [sources.join("cv.md")],
@@ -1051,9 +1061,20 @@ mod tests {
             {
                 return Err("save_config was not ready".into());
             }
+            let checks = call("run_diagnostics", json!({})).map_err(|e| e.to_string())?;
+            if !checks.as_array().unwrap().iter().any(|c| c["id"] == "migrations" && c["status"] == "ready") {
+                return Err("Postgres diagnostics must connect the store".into());
+            }
             if call("list_evaluations", json!({})).map_err(|e| e.to_string())? != json!([])
                 || !call("load_evaluation", json!({"evaluation_id": session_evaluation["id"]})).is_err_and(|e| e["code"] == "not_found") {
                 return Err("connecting Postgres must discard session work without migrating history".into());
+            }
+            if !call("load_evaluation", json!({"evaluation_id": session_failure["id"]})).is_err_and(|e| e["code"] == "not_found")
+                || !call("recalculate_evaluation", json!({
+                    "evaluation_id": session_evaluation["id"], "prior_run_id": session_evaluation["reportRunId"],
+                    "confirmations": [{"criterionIndex": 0, "verdict": "have"}],
+                })).is_err_and(|e| e["code"] == "not_found") {
+                return Err("discarded session Runs must not be loadable or recalculable".into());
             }
             // Switching back cannot resurrect discarded session data or migrate it into history.
             if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?["status"] != "ready"
@@ -1311,20 +1332,35 @@ mod tests {
             {
                 return Err("retry of an older Run did not use the current filter".into());
             }
-            std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
-            let failed = call(
-                "start_evaluation",
-                json!({
-                    "posting": "Another posting",
-                    "paths": [sources.join("cv.md")],
-                    "timeout_ms": null,
-                    "on_event": "__CHANNEL__:8",
-                }),
-            )
-            .map_err(|error| error.to_string())?;
-            std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if failed["lifecycle"] != "failed" || !failed["acceptedReport"].is_null() {
-                return Err(format!("failure must persist without a report: {failed}"));
+            let mut failures = Vec::new();
+            for mode in [None, Some("failure")] {
+                if let Some(mode) = mode { std::env::set_var("JOBFINDER_FAKE_JEV", mode); }
+                else { std::env::remove_var("JOBFINDER_FAKE_JEV"); }
+                let failed = call("start_evaluation", json!({
+                    "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:8",
+                })).map_err(|e| e.to_string())?;
+                if failed["lifecycle"] != "failed" || !failed["acceptedReport"].is_null()
+                    || !failed["reportRunId"].is_null() || failed["runs"][0]["lifecycle"] != "failed"
+                    || failed["runs"][0]["diagnostics"].as_array().is_none_or(Vec::is_empty) {
+                    return Err(format!("engine failure must retain a failed Run without a report: {mode:?}"));
+                }
+                failures.push(failed);
+            }
+            // A fresh application has no Session data or shared pool: failures must come from Postgres.
+            let restarted = tauri::test::mock_builder()
+                .manage(Store::new(temp.path().join("app"), temp.path().join("webview")))
+                .manage(Session::default())
+                .invoke_handler(tauri::generate_handler![load_evaluation, list_evaluations])
+                .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+            let restarted_window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
+            let history = session_tests::call(&restarted_window, "list_evaluations", json!({})).map_err(|e| e.to_string())?;
+            for failed in failures {
+                let loaded = session_tests::call(&restarted_window, "load_evaluation", json!({"evaluation_id": failed["id"]})).map_err(|e| e.to_string())?;
+                if loaded != failed || !history.as_array().unwrap().iter().any(|row|
+                    row["id"] == failed["id"] && row["lifecycle"] == "failed" && row["score"].is_null()) {
+                    return Err("missing-key and outage Runs must survive restart in history without scores".into());
+                }
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "incomplete");
             let incomplete = call(

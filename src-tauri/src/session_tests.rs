@@ -24,7 +24,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .unwrap()
 }
 
-fn call(
+pub(super) fn call(
     window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
     cmd: &str,
     body: Value,
@@ -111,6 +111,9 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     let blocked = call(&window, "start_evaluation", submit.clone()).unwrap();
     assert_eq!(blocked["lifecycle"], "failed");
     assert!(blocked["acceptedReport"].is_null());
+    assert!(blocked["reportRunId"].is_null());
+    assert_eq!(blocked["runs"][0]["lifecycle"], "failed");
+    assert_eq!(call(&second_window, "load_evaluation", json!({"evaluation_id": blocked["id"]})).unwrap(), blocked);
     assert_eq!(
         call(&window, "list_evaluations", json!({})).unwrap(),
         json!([])
@@ -282,10 +285,12 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         failed_retry
     );
     assert_eq!(call(&window, "list_evaluations", json!({})).unwrap(), json!([]));
-    assert_eq!(
-        call(&window, "start_evaluation", submit).unwrap()["lifecycle"],
-        "failed"
-    );
+    let outage = call(&window, "start_evaluation", submit).unwrap();
+    assert_eq!(outage["lifecycle"], "failed");
+    assert!(outage["acceptedReport"].is_null());
+    assert!(outage["reportRunId"].is_null());
+    assert_eq!(outage["runs"][0]["lifecycle"], "failed");
+    assert_eq!(call(&second_window, "load_evaluation", json!({"evaluation_id": outage["id"]})).unwrap(), outage);
     assert_eq!(
         disk(root.path()),
         before_retry,
@@ -335,4 +340,7 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
         "not_found"
     );
     assert_eq!(disk(root.path()), before_retry, "restart must not persist session data");
+    for failed in [&blocked, &outage] {
+        assert_eq!(call(&window, "load_evaluation", json!({"evaluation_id": failed["id"]})).unwrap_err()["code"], "not_found");
+    }
 }
