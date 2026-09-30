@@ -31,6 +31,12 @@ Download the signed `jobFinder_<version>_x64-setup.exe` from the GitHub release 
 
 Evaluation requires a Jev API key entered in setup and selected career materials. Postgres and OpenCode are optional add-ons. Without Postgres, Evaluations and Confirmations run in memory, history stays empty, and Remembered Qualifications are disabled. Session work is discarded on restart or when Postgres connects; it is never migrated. CV/cover-letter generation requires an accepted, Postgres-backed Evaluation and available OpenCode. The status pill links to setup and shows which add-ons are missing.
 
+## Generate and export a CV
+
+After an accepted, Postgres-backed Evaluation, select **Generate CV** (requires OpenCode). The editable Markdown sits beside a formatted preview, following option A selected in [#34](https://github.com/peterle95/jobFinder/issues/34). Edits update the preview immediately; **Save CV** keeps them in jobFinder and **Copy CV** copies the Markdown.
+
+Select **Print / Save as PDF** beside Save/Copy, choose **Microsoft Print to PDF** on Windows, and choose a destination. Use A4 paper and turn off print headers and footers. Export includes the current draft, even unsaved edits, and prints only the CV in black on white. The native dialog controls final pagination; no PDF is saved until you confirm it. Rendering and PDF export are local. Cover letters remain editable/copyable Markdown.
+
 ## Jev Evaluation and privacy
 
 **Jev evaluates, OpenCode writes, Rust scores.** Jev / TypeSafe makes structured fit decisions; it never writes report prose, scores, or evidence excerpts. Rust segments the posting, extracts text from persisted snapshots, retrieves career chunks, builds the report, validates provenance, and computes the final score and recommendation.

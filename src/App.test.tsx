@@ -972,6 +972,10 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
   let rejectFirstGeneration: (error: Error) => void = () => {};
   const clipboard = vi.fn().mockResolvedValue(undefined);
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {
+    expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Local edit');
+    expect(document.querySelector('.cv-print-sheet')?.textContent).not.toContain('Accepted evidence.');
+  });
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
@@ -994,10 +998,21 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
+  expect(screen.getByText(/Choose Microsoft Print to PDF in the print dialog/)).toBeTruthy();
+  print.mockImplementationOnce(() => { throw new Error('printer unavailable'); });
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(screen.getByText(/The print dialog could not open/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '   ' } });
+  expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   for (const page of ['Settings', 'Local History']) {
     fireEvent.click(screen.getByRole('button', { name: page }));
     fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
@@ -1026,6 +1041,9 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
+  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  print.mockRestore();
 });
 
 test.each([

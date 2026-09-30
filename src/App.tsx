@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
+import CvPreview from './CvPreview';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
@@ -755,6 +756,15 @@ function EvaluationApp() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
+  function printCv() {
+    try {
+      window.print();
+      setDocumentNotice('Choose Microsoft Print to PDF in the print dialog to save your CV. Unsaved edits are included; use Save CV to keep them in jobFinder.');
+    } catch {
+      setDocumentNotice('The print dialog could not open. Your CV is still available; try Print / Save as PDF again.');
+    }
+  }
+
    const jevReady = diagnostics.some(item => item.id === 'jev' && item.status === 'ready');
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
@@ -849,11 +859,14 @@ function EvaluationApp() {
                const draft = documentDrafts[document.id] ?? document.content;
                const editing = document.id in documentDrafts;
                const label = documentName(document.kind);
-               return <section className="generated-document" key={document.id}><label>{label}<textarea value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
-                 <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
-                 <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                                       <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button></div>
-               </section>;
+                return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea aria-label={label} value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+                  <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
+                  <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
+                                        <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
+                    {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div>
+                  {document.kind === 'cv' && <p className="helper cv-export-help">Print the current draft, including unsaved edits. Choose Microsoft Print to PDF, A4, and turn off headers and footers in the print dialog.</p>}</div>
+                  {document.kind === 'cv' && <CvPreview markdown={draft} />}
+                </section>;
              })}
             </section>}
           </article>}
