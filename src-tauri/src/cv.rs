@@ -80,7 +80,10 @@ pub fn validate_facts(facts: &[Fact], language: &str) -> Result<(), StorageError
         }
         if fact.kind == "experience" || fact.kind == "gap" {
             if fact.kind == "gap" && fact.ongoing { return Err(invalid()); }
-            range(fact.start.as_deref().ok_or_else(invalid)?, fact.end.as_deref(), fact.ongoing, current_month())?;
+            // Undated gap facts remain editable but cannot resolve a dated gap.
+            if fact.kind != "gap" || fact.start.is_some() || fact.end.is_some() {
+                range(fact.start.as_deref().ok_or_else(invalid)?, fact.end.as_deref(), fact.ongoing, current_month())?;
+            }
         } else if fact.start.is_some() || fact.end.is_some() || fact.ongoing { return Err(invalid()); }
     }
     Ok(())
@@ -109,7 +112,12 @@ pub fn timeline(periods: &[Period], now: i32) -> Result<Timeline, StorageError> 
 }
 
 fn quoted_months(text: &str) -> Vec<i32> {
-    let tokens: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if c.is_alphanumeric() { start.get_or_insert(index); }
+        else if let Some(begin) = start.take() { tokens.push((begin, index, text[begin..index].to_lowercase())); }
+    }
     let year = |s: &str| s.parse::<i32>().ok().filter(|y| s.len() == 4 && (1900..=2200).contains(y));
     let month = |s: &str| match s {
         "jan" | "january" | "januar" => Some(1), "feb" | "february" | "februar" => Some(2),
@@ -120,14 +128,26 @@ fn quoted_months(text: &str) -> Vec<i32> {
         "dec" | "december" | "dez" | "dezember" => Some(12),
         _ => s.parse::<i32>().ok().filter(|m| (1..=12).contains(m)),
     };
-    // ponytail: adjacent month/year formats only; unfamiliar dates stay uncounted until confirmed as a structured fact.
+    let paired_month = |year_index: usize, month_index: usize| {
+        let token = &tokens[month_index];
+        let m = month(&token.2)?;
+        let (left, right) = if year_index < month_index { (&tokens[year_index], token) } else { (token, &tokens[year_index]) };
+        let separator = &text[left.1..right.0];
+        let numeric = token.2.bytes().all(|c| c.is_ascii_digit());
+        let valid = if numeric { matches!(separator, "-" | "/" | ".") }
+            else { !separator.is_empty() && (separator.trim().is_empty() || separator.trim() == ".") };
+        valid.then_some(m)
+    };
+    // ponytail: explicit numeric separators or named months only; unfamiliar formats need a confirmed structured fact.
     let mut result = Vec::new();
-    let mut index = 0;
-    while index + 1 < tokens.len() {
-        let pair = year(&tokens[index]).zip(month(&tokens[index + 1]))
-            .or_else(|| year(&tokens[index + 1]).zip(month(&tokens[index])));
-        if let Some((y, m)) = pair { result.push(y * 12 + m - 1); index += 2; }
-        else { index += 1; }
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(y) = year(&token.2) {
+            let after = (index + 1 < tokens.len()).then(|| paired_month(index, index + 1)).flatten();
+            let before = index.checked_sub(1).and_then(|previous| paired_month(index, previous));
+            // Ambiguous punctuation is not evidence of a particular month.
+            let m = match (before, after) { (Some(m), None) | (None, Some(m)) => Some(m), _ => None };
+            if let Some(m) = m { result.push(y * 12 + m - 1); }
+        }
     }
     result
 }
@@ -558,6 +578,20 @@ mod tests {
         value["periods"][0]["start"] = json!("2010-01");
         let checked = validate_review(value, "", "", &[], &[fact], &[]).unwrap();
         assert_eq!(timeline(&checked.periods, current_month()).unwrap().relevant_months, 12);
+    }
+
+    #[test]
+    fn role_numbers_do_not_supply_months_and_undated_gaps_remain_editable() {
+        for excerpt in ["Engineer 2: 2020-03 – 2021-04", "Engineer 2: 03/2020 – 04/2021", "Engineer 2: März 2020 – April 2021"] {
+            let value = json!({"findings":[],"periods":[{"start":"2020-03","end":"2021-04","ongoing":false,"relevant":true,"excerpt":excerpt}],"minimum":null});
+            assert!(validate_review(value.clone(), "", "", &[excerpt.into()], &[], &[]).is_ok());
+            let mut invented = value;
+            invented["periods"][0]["start"] = json!("2020-02");
+            invented["periods"][0]["end"] = json!("2021-03");
+            assert!(validate_review(invented, "", "", &[excerpt.into()], &[], &[]).is_err());
+        }
+        let gap: Fact = serde_json::from_value(json!({"id":"gap-old","kind":"gap","statement":"Family care","start":null,"end":null,"ongoing":false,"reuse":false,"replaces":[]})).unwrap();
+        assert!(validate_facts(&[gap], "en").is_ok());
     }
 
     #[test]
