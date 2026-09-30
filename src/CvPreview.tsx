@@ -17,7 +17,6 @@ export default function CvPreview({ markdown }: { markdown: string }) {
   return <>
     <section className="cv-preview" aria-label="CV page preview">
       <h4>PDF preview</h4>
-      <p className="helper">A4 · black on white. The print dialog controls final pagination.</p>
       <CvPaper markdown={markdown} />
     </section>
     {createPortal(<div className="cv-print-sheet" aria-hidden="true"><CvPaper markdown={markdown} /></div>, document.body)}

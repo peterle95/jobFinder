@@ -859,12 +859,10 @@ function EvaluationApp() {
                const draft = documentDrafts[document.id] ?? document.content;
                const editing = document.id in documentDrafts;
                const label = documentName(document.kind);
-                return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea aria-label={label} value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
-                  <p className="helper">{editing ? 'Editing unsaved changes.' : document.content === document.generatedContent ? 'Original generated version.' : 'Saved edit; original generated version retained.'}</p>
-                  <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
-                                        <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
-                    {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div>
-                  {document.kind === 'cv' && <p className="helper cv-export-help">Print the current draft, including unsaved edits. Choose Microsoft Print to PDF, A4, and turn off headers and footers in the print dialog.</p>}</div>
+                 return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea aria-label={label} value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+                   <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
+                                         <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
+                     {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div></div>
                   {document.kind === 'cv' && <CvPreview markdown={draft} />}
                 </section>;
              })}

@@ -1002,7 +1002,6 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
-  expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
   expect(print).toHaveBeenCalledTimes(1);
   expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());

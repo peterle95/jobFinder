@@ -1,10 +1,10 @@
 .cv-workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
 .cv-workspace > * { min-width: 0; }
-.generated-document.cv-workspace textarea { min-height: 460px; font-size: 13px; line-height: 1.6; font-weight: 400; }
+.generated-document.cv-workspace textarea { height: 460px; min-height: 460px; font-size: 13px; line-height: 1.6; font-weight: 400; }
 .cv-workspace .actions { gap: 10px; }
-.cv-export-help { margin-top: 12px; }
+.cv-preview { min-width: 0; }
 .cv-preview h4 { margin: 0 0 6px; font-size: 14px; }
-.cv-preview > .helper { margin-bottom: 12px; }
+.cv-preview .cv-paper { height: 460px; overflow: auto; margin: 0; max-width: none; }
 .cv-paper { max-width: 210mm; margin: 0 auto; padding: clamp(20px, 3vw, 40px); background: white; border: 1px solid #c7d5e7; box-shadow: 0 8px 28px #10203314; color: black; font: 14px/1.5 Arial, 'Segoe UI', sans-serif; overflow-wrap: anywhere; }
 .cv-paper h1, .cv-paper h2, .cv-paper h3, .cv-paper h4, .cv-paper h5, .cv-paper h6 { font-family: inherit; font-weight: 700; line-height: 1.3; letter-spacing: normal; break-inside: avoid; break-after: avoid; }
 .cv-paper h1 { font-size: 26px; margin: 0 0 10px; }
