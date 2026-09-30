@@ -50,6 +50,8 @@ test('rechecks edits automatically, preserves findings on failure, and cannot ap
   await screen.findByText('Actual contribution needs detail.');
   fireEvent.click(screen.getByRole('button', { name: 'Suggest rewrite' }));
   await screen.findByText('Wrote regression tests.');
+  view.rerender(<CvWorkspace {...props} reportRunId="2" />);
+  expect((screen.getByRole('button', { name: 'Accept rewrite' }) as HTMLButtonElement).disabled).toBe(true);
   view.rerender(<CvWorkspace {...props} content="My newer draft" />);
   expect((screen.getByRole('button', { name: 'Accept rewrite' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Reject rewrite' }));

@@ -6,6 +6,9 @@ type Fact = { id: string; kind: string; statement: string; start: string | null;
 type Finding = { key: string; category: string; priority: string; excerpt: string; relatedText: string; reason: string; action: string; target: string };
 type Workspace = { language: string; facts: Fact[]; dismissed: string[]; revision: number; review: { content: string; reportRunId: string | null; findings: Finding[]; stale: boolean } | null };
 type Response = { workspace: Workspace; reusable: Fact[]; rewrite: string | null };
+type Action = { action: 'load' } | { action: 'saveFacts'; language: string; facts: Fact[] }
+  | { action: 'review'; content: string } | { action: 'dismiss'; key: string; dismissed: boolean }
+  | { action: 'forget'; id: string } | { action: 'rewrite'; content: string; selected: string; start: number; end: number; instruction: string };
 export type CvSelection = { start: number; end: number; text: string };
 const blank = (): Fact => ({ id: crypto.randomUUID(), kind: 'other', statement: '', start: null, end: null, ongoing: false, reuse: false, replaces: [] });
 const kinds = { experience: 'Experience (employment, internship, freelance, project)', achievement: 'Achievement / impact', skill: 'Skill', location: 'Current location', relocation: 'Relocation intent', work_authorization: 'Work authorization', gap: 'Gap explanation', other: 'Other detail' };
@@ -21,7 +24,7 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
   const [fact, setFact] = useState<Fact>(blank);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [instruction, setInstruction] = useState('Make this specific and concise using only supported facts.');
-  const [proposal, setProposal] = useState<{ selection: CvSelection; text: string; original: string } | null>(null);
+  const [proposal, setProposal] = useState<{ selection: CvSelection; text: string; original: string; reportRunId: string | null; facts: string } | null>(null);
   const [failedReview, setFailedReview] = useState<string | null>(null);
   const mounted = useRef(true);
   const locked = useRef(false);
@@ -34,7 +37,7 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  async function perform(action: Record<string, unknown>, loading = false): Promise<Response | null> {
+  async function perform(action: Action, loading = false): Promise<Response | null> {
     if (locked.current) return null;
     locked.current = true;
     setBusy(true);
@@ -92,7 +95,7 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
   async function suggest() {
     if (!selection?.text || !content.slice(selection.start, selection.end).includes(selection.text)) return;
     const result = await perform({ action: 'rewrite', content, selected: selection.text, start: selection.start, end: selection.end, instruction });
-    if (result?.rewrite) setProposal({ selection, text: result.rewrite, original: content });
+    if (result?.rewrite) setProposal({ selection, text: result.rewrite, original: content, reportRunId, facts: JSON.stringify(workspace?.facts) });
   }
 
   const findings = review?.findings ?? [];
@@ -119,10 +122,11 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
         <label>Detail type<select value={fact.kind} onChange={event => setFact({ ...fact, kind: event.target.value, start: null, end: null, ongoing: false })}>{Object.entries(kinds).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         {!!fact.replaces.length && <p className="helper">Your confirmed detail will replace this disputed information for this CV only: {fact.replaces.map(text => <q key={text}>{text} </q>)}</p>}
         <label>Confirmed detail<textarea ref={factInput} required maxLength={8000} value={fact.statement} onChange={event => setFact({ ...fact, statement: event.target.value })} placeholder="Describe what is true, including your actual contribution and any genuine metrics." /></label>
-        {fact.kind === 'experience' && <div className="fields">
+        {fact.kind === 'gap' && <p className="helper">Confirm the gap's exact months and a one-line explanation in your chosen CV language. Generation uses this explanation verbatim.</p>}
+        {(fact.kind === 'experience' || fact.kind === 'gap') && <div className="fields">
           <label>Start month<input type="month" required value={fact.start ?? ''} onChange={event => setFact({ ...fact, start: event.target.value })} /></label>
           <label>End month<input type="month" required={!fact.ongoing} disabled={fact.ongoing} value={fact.end ?? ''} min={fact.start ?? undefined} onChange={event => setFact({ ...fact, end: event.target.value })} /></label>
-          <label className="cv-check"><input type="checkbox" checked={fact.ongoing} onChange={event => setFact({ ...fact, ongoing: event.target.checked, end: null })} />Ongoing role</label>
+          {fact.kind === 'experience' && <label className="cv-check"><input type="checkbox" checked={fact.ongoing} onChange={event => setFact({ ...fact, ongoing: event.target.checked, end: null })} />Ongoing role</label>}
         </div>}
         <label className="cv-check"><input type="checkbox" checked={fact.reuse} onChange={event => setFact({ ...fact, reuse: event.target.checked })} />Offer this fact for future CVs</label>
         <div className="actions"><button type="submit" disabled={!fact.statement.trim()}>Confirm fact for this CV</button>
@@ -152,8 +156,8 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
       <label>Rewrite instruction<input maxLength={4000} value={instruction} onChange={event => setInstruction(event.target.value)} /></label>
       <button type="button" disabled={blocked || !selection?.text || !instruction.trim()} onClick={() => void suggest()}>Suggest rewrite</button>
       {proposal && <div><h5>Proposed replacement</h5><pre className="cv-proposal">{proposal.text}</pre><div className="actions">
-        <button type="button" disabled={blocked || proposal.original !== content} onClick={() => { onRewrite(proposal.selection, proposal.text); setProposal(null); }}>Accept rewrite</button>
-        <button type="button" onClick={() => setProposal(null)}>Reject rewrite</button></div>{proposal.original !== content && <p className="helper">The draft changed; request a new rewrite.</p>}</div>}
+        <button type="button" disabled={blocked || proposal.original !== content || proposal.reportRunId !== reportRunId || proposal.facts !== JSON.stringify(workspace?.facts)} onClick={() => { onRewrite(proposal.selection, proposal.text); setProposal(null); }}>Accept rewrite</button>
+        <button type="button" onClick={() => setProposal(null)}>Reject rewrite</button></div>{(proposal.original !== content || proposal.reportRunId !== reportRunId || proposal.facts !== JSON.stringify(workspace?.facts)) && <p className="helper">The draft or supporting evidence changed; request a new rewrite.</p>}</div>}
     </section>}
   </section>;
 }

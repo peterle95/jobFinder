@@ -584,9 +584,12 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
+        let mut model_run_ms = 0;
         let mut workspace = if kinds.iter().any(|kind| kind == "cv") {
             let mut workspace = cv::load(&pool, &request.evaluation_id).await?;
+            let review_started = std::time::Instant::now();
             workspace.review = Some(cv::review(&config, &evaluation, &workspace, "").await?);
+            model_run_ms += review_started.elapsed().as_millis() as i64;
             Some(workspace)
         } else { None };
         let temporary = tempfile::Builder::new()
@@ -608,7 +611,11 @@ async fn generate_documents(
             prompt.push_str(&cv::generation_instructions(&evaluation, workspace, workspace.review.as_ref().unwrap()));
         }
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
+        let prompt_build_ms = started.elapsed().as_millis() as i64 - model_run_ms;
+        let model_started = std::time::Instant::now();
         let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
+        model_run_ms += model_started.elapsed().as_millis() as i64;
+        let normalization_started = std::time::Instant::now();
         let cleanup = temporary.close();
         if cleanup.is_err() {
             return Err(storage::StorageError {
@@ -639,9 +646,13 @@ async fn generate_documents(
                 message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
             });
         }
+        let mut review_ms = 0;
         if let Some(workspace) = &mut workspace {
             let content = &documents.iter().find(|d| d.kind == "cv").unwrap().content;
+            let review_started = std::time::Instant::now();
             let checked = cv::review(&config, &evaluation, workspace, content).await?;
+            review_ms = review_started.elapsed().as_millis() as i64;
+            model_run_ms += review_ms;
             if !checked.safe_to_generate() {
                 return Err(storage::StorageError { code: "unsupported_cv", message: "The generated CV contained unsupported claims and was not saved. Existing edits are preserved. Review CV facts and retry." });
             }
@@ -663,6 +674,7 @@ async fn generate_documents(
                 effort: output.effort.unwrap_or_else(|| "unknown".into()), duration_ms: started.elapsed().as_millis() as i64,
                 report_run_id: evaluation.report_run_id.clone(), cv_workspace: workspace,
                 expected_documents: evaluation.documents.iter().filter(|d| kinds.contains(&d.kind)).map(|d| (d.kind.clone(), d.updated_at.clone())).collect(),
+                prompt_build_ms, model_run_ms, normalization_ms: normalization_started.elapsed().as_millis() as i64 - review_ms,
             },
         )
         .await

@@ -1,6 +1,6 @@
 .cv-tools { margin: 18px 0; padding: 18px; border: 1px solid var(--line, #c8cdd5); border-radius: 12px; }
 .cv-tools h4 { margin: 12px 0; }
-.cv-tools select { min-height: 40px; max-width: 100%; padding: 8px; border-radius: 6px; }
+.cv-tools select { min-height: 44px; max-width: 100%; padding: 8px; border-radius: 6px; }
 .cv-tools textarea { min-height: 90px; }
 .cv-tools .cv-check { display: flex; align-items: center; gap: 8px; }
 .cv-tools input[type="checkbox"] { width: auto; min-height: 0; }

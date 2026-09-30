@@ -177,6 +177,9 @@ pub struct DocumentGeneration {
     pub report_run_id: Option<String>,
     pub cv_workspace: Option<crate::cv::Workspace>,
     pub expected_documents: Vec<(String, String)>,
+    pub prompt_build_ms: i64,
+    pub model_run_ms: i64,
+    pub normalization_ms: i64,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -723,6 +726,7 @@ pub async fn persist_generated_documents(
     replace_existing: bool,
     generation: DocumentGeneration,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
+    let persistence_started = std::time::Instant::now();
     let evaluation_id = id(evaluation_id)?;
     let kinds = validate_document_inputs(&documents)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
@@ -764,14 +768,9 @@ pub async fn persist_generated_documents(
         return Err(error("stale_cv", "Document edits changed during generation. Reload before explicitly replacing the current document."));
     }
     if let Some(workspace) = &generation.cv_workspace {
-        let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM cv_workspaces WHERE evaluation_id = $1 FOR UPDATE")
-            .bind(evaluation_id).fetch_optional(&mut *transaction).await.map_err(operation_error)?;
-        if revision.unwrap_or(0) != workspace.revision {
-            return Err(error("stale_cv", "CV facts changed during generation. Retry with the current facts."));
-        }
-        sqlx::query("INSERT INTO cv_workspaces (evaluation_id, language, facts, dismissed, review, revision) VALUES ($1, $2, $3, '[]', $4, 1) ON CONFLICT (evaluation_id) DO UPDATE SET review = EXCLUDED.review, dismissed = '[]', revision = cv_workspaces.revision + 1")
-            .bind(evaluation_id).bind(&workspace.language).bind(serde_json::json!(workspace.facts)).bind(workspace.review.as_ref().map(|r| serde_json::json!(r)))
-            .execute(&mut *transaction).await.map_err(operation_error)?;
+        let mut workspace = workspace.clone();
+        workspace.dismissed.clear();
+        crate::cv::save_on(&mut transaction, evaluation_id, &workspace, false).await?;
     }
     let run_id: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, 'document_generation', $2, $3, $4, $5, $6, 'completed', clock_timestamp(), clock_timestamp(), $7) RETURNING id")
         .bind(evaluation_id).bind(&generation.prompt).bind(crate::opencode::DOCUMENTS_PROMPT_VERSION).bind(crate::opencode::CONTRACT_VERSION)
@@ -795,6 +794,9 @@ pub async fn persist_generated_documents(
             updated_at: row.get(4),
         });
     }
+    sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(run_id).bind(generation.prompt_build_ms).bind(generation.model_run_ms).bind(generation.normalization_ms)
+        .bind(persistence_started.elapsed().as_millis() as i64).execute(&mut *transaction).await.map_err(operation_error)?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(persisted)
 }
@@ -1313,6 +1315,7 @@ mod tests {
                 prompt: "Generate a supported CV".into(), model: "test".into(), effort: "test".into(),
                 duration_ms: 0, report_run_id: Some(first_run.id.clone()), cv_workspace: None,
                 expected_documents,
+                prompt_build_ms: 0, model_run_ms: 0, normalization_ms: 0,
             };
             let persisted = persist_generated_documents(
                 &exercise_pool,
