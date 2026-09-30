@@ -238,6 +238,7 @@ fn append_session(
     }
     let now = timestamp();
     let run = Run {
+        purpose: "evaluation".into(),
         id: session_id()?,
         prior_run_id: request.prior_run_id,
         prompt: request.prompt,

@@ -970,7 +970,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   const secondDocument = { id: '22', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' };
   const run = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' };
   const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
-  let rejectFirstGeneration: (error: Error) => void = () => {};
+  let rejectFirstGeneration: (error: { code: string }) => void = () => {};
   const clipboard = vi.fn().mockResolvedValue(undefined);
   const print = vi.spyOn(window, 'print').mockImplementation(() => {
     expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Local edit');
@@ -989,7 +989,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
       if (request.evaluationId === first.id && request.kinds.includes('cover_letter') && !request.replaceExisting) {
         return new Promise<Array<typeof firstDocument>>((_, reject) => { rejectFirstGeneration = reject; });
       }
-      if (!request.replaceExisting) throw new Error('protected');
+      if (!request.replaceExisting) throw { code: 'conflict' };
       return [{ ...firstDocument, generatedContent: '# Replacement CV', content: '# Replacement CV' }];
     }
     throw new Error('Unexpected command');
@@ -1034,7 +1034,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
   await openEvaluationInMain('2');
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
-  rejectFirstGeneration(new Error('protected'));
+  rejectFirstGeneration({ code: 'conflict' });
   await screen.findByRole('button', { name: 'Replace cover letter' });
   await openEvaluationInMain('2');
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();

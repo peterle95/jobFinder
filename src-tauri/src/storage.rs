@@ -127,6 +127,7 @@ pub struct Snapshot {
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub id: String,
+    pub purpose: String,
     pub prior_run_id: Option<String>,
     pub prompt: String,
     pub prompt_version: String,
@@ -166,6 +167,16 @@ pub enum QualificationVerdict {
     Have,
     PartiallyHave,
     HaveNot,
+}
+
+pub struct DocumentGeneration {
+    pub prompt: String,
+    pub model: String,
+    pub effort: String,
+    pub duration_ms: i64,
+    pub report_run_id: Option<String>,
+    pub cv_workspace: Option<crate::cv::Workspace>,
+    pub expected_documents: Vec<(String, String)>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -572,6 +583,7 @@ async fn insert_run(
     }
     Ok(Run {
         id: run_number,
+        purpose: "evaluation".into(),
         prior_run_id: request.prior_run_id,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
@@ -709,6 +721,7 @@ pub async fn persist_generated_documents(
     evaluation_id: &str,
     documents: Vec<GeneratedDocumentInput>,
     replace_existing: bool,
+    generation: DocumentGeneration,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
     let evaluation_id = id(evaluation_id)?;
     let kinds = validate_document_inputs(&documents)?;
@@ -739,12 +752,38 @@ pub async fn persist_generated_documents(
     {
         return Err(error("conflict", DOCUMENT_EXISTS_MESSAGE));
     }
+    let report_run_id: Option<String> = sqlx::query_scalar("SELECT run_id::text FROM current_evaluation_reports WHERE evaluation_id = $1")
+        .bind(evaluation_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
+    if report_run_id != generation.report_run_id {
+        return Err(error("stale_cv", "The accepted report changed during generation. Retry with the current report."));
+    }
+    let rows = sqlx::query("SELECT kind, updated_at::text FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2) FOR UPDATE")
+        .bind(evaluation_id).bind(&kinds).fetch_all(&mut *transaction).await.map_err(operation_error)?;
+    let versions: std::collections::BTreeMap<String, String> = rows.into_iter().map(|row| (row.get(0), row.get(1))).collect();
+    if versions != generation.expected_documents.into_iter().collect() {
+        return Err(error("stale_cv", "Document edits changed during generation. Reload before explicitly replacing the current document."));
+    }
+    if let Some(workspace) = &generation.cv_workspace {
+        let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM cv_workspaces WHERE evaluation_id = $1 FOR UPDATE")
+            .bind(evaluation_id).fetch_optional(&mut *transaction).await.map_err(operation_error)?;
+        if revision.unwrap_or(0) != workspace.revision {
+            return Err(error("stale_cv", "CV facts changed during generation. Retry with the current facts."));
+        }
+        sqlx::query("INSERT INTO cv_workspaces (evaluation_id, language, facts, dismissed, review, revision) VALUES ($1, $2, $3, '[]', $4, 1) ON CONFLICT (evaluation_id) DO UPDATE SET review = EXCLUDED.review, dismissed = '[]', revision = cv_workspaces.revision + 1")
+            .bind(evaluation_id).bind(&workspace.language).bind(serde_json::json!(workspace.facts)).bind(workspace.review.as_ref().map(|r| serde_json::json!(r)))
+            .execute(&mut *transaction).await.map_err(operation_error)?;
+    }
+    let run_id: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, 'document_generation', $2, $3, $4, $5, $6, 'completed', clock_timestamp(), clock_timestamp(), $7) RETURNING id")
+        .bind(evaluation_id).bind(&generation.prompt).bind(crate::opencode::DOCUMENTS_PROMPT_VERSION).bind(crate::opencode::CONTRACT_VERSION)
+        .bind(&generation.model).bind(&generation.effort).bind(generation.duration_ms)
+        .fetch_one(&mut *transaction).await.map_err(operation_error)?;
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
-        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, $2, $3, $3) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
+        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content, generation_run_id) VALUES ($1, $2, $3, $3, $4) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, generation_run_id = EXCLUDED.generation_run_id, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
             .bind(evaluation_id)
             .bind(&document.kind)
             .bind(&document.content)
+            .bind(run_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(operation_error)?;
@@ -811,7 +850,7 @@ async fn load_evaluation_on(
         .fetch_all(&mut *connection)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text, purpose FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -826,6 +865,7 @@ async fn load_evaluation_on(
             .map_err(operation_error)?;
         runs.push(Run {
             id: run_row.get(1),
+            purpose: run_row.get(12),
             prior_run_id: run_row.get(2),
             prompt: run_row.get(3),
             prompt_version: run_row.get(4),
@@ -1269,6 +1309,11 @@ mod tests {
                 "conflict"
             );
 
+            let generation = |expected_documents| DocumentGeneration {
+                prompt: "Generate a supported CV".into(), model: "test".into(), effort: "test".into(),
+                duration_ms: 0, report_run_id: Some(first_run.id.clone()), cv_workspace: None,
+                expected_documents,
+            };
             let persisted = persist_generated_documents(
                 &exercise_pool,
                 &first.id,
@@ -1277,6 +1322,7 @@ mod tests {
                     content: "generated CV".into(),
                 }],
                 false,
+                generation(vec![]),
             )
             .await
             .unwrap();
@@ -1298,6 +1344,7 @@ mod tests {
                         content: "generated CV retry".into(),
                     }],
                     false,
+                    generation(vec![]),
                 )
                 .await
                 .unwrap_err()
@@ -1314,6 +1361,7 @@ mod tests {
                     content: "replacement CV".into(),
                 }],
                 true,
+                generation(vec![(edited.kind.clone(), edited.updated_at.clone())]),
             )
             .await
             .unwrap();
@@ -1367,7 +1415,7 @@ mod tests {
             let loaded = load_evaluation(&restarted, &first.id).await.unwrap();
             assert_eq!(loaded.posting, "immutable posting one");
             assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
-            assert_eq!(loaded.runs.len(), 2);
+            assert_eq!(loaded.runs.len(), 4);
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
             assert_eq!(loaded.documents.len(), 1);
             assert_eq!(loaded.documents[0].kind, "cv");

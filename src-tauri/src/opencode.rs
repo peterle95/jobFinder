@@ -14,7 +14,7 @@ use tokio::{
 };
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
-pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
+pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v2";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -716,7 +716,11 @@ fn fake_output(mode: &str, prompt: &str) -> RunOutput {
     if mode == "failure" {
         return failed_output("process_failed", Some(1), Vec::new());
     }
-    let documents = if prompt.contains("Requested document kinds:") {
+    let documents = if prompt.starts_with("CV_REVIEW_V1") {
+        Some(vec![GeneratedDocumentOutput { kind: "cv".into(), content: serde_json::json!({"findings":[],"periods":[],"minimum":null}).to_string() }])
+    } else if prompt.starts_with("CV_REWRITE_V1") {
+        Some(vec![GeneratedDocumentOutput { kind: "cv".into(), content: "Rewritten supported text.".into() }])
+    } else if prompt.contains("Requested document kinds:") {
         Some(
             ["cv", "cover_letter"]
                 .into_iter()

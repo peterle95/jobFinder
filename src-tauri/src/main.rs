@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod evaluation;
+mod cv;
 mod jev;
 mod opencode;
 mod setup;
@@ -532,6 +533,19 @@ async fn recalculate_evaluation(
 }
 
 #[tauri::command]
+async fn cv_workspace(
+    request: cv::Request,
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<cv::Response, storage::StorageError> {
+    let config = store.load().config.ok_or(storage::StorageError { code: "configuration", message: "Save valid settings before using CV facts." })?;
+    let pool = configured_pool(&store, &session).await?;
+    let result = cv::handle(&pool, &config, request).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
@@ -550,6 +564,7 @@ async fn generate_documents(
     })?;
     let pool = configured_pool(&store, &session).await?;
     let result = async {
+        let started = std::time::Instant::now();
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
         let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
             code: "conflict",
@@ -569,6 +584,11 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
+        let mut workspace = if kinds.iter().any(|kind| kind == "cv") {
+            let mut workspace = cv::load(&pool, &request.evaluation_id).await?;
+            workspace.review = Some(cv::review(&config, &evaluation, &workspace, "").await?);
+            Some(workspace)
+        } else { None };
         let temporary = tempfile::Builder::new()
             .prefix("jobfinder-frozen-documents-")
             .tempdir_in(&config.working_directory)
@@ -577,13 +597,16 @@ async fn generate_documents(
                 message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
             })?;
         let mapping = frozen_snapshot_mapping(temporary.path(), &evaluation.snapshots)?;
-        let prompt = opencode::documents_prompt(
+        let mut prompt = opencode::documents_prompt(
             &evaluation.posting,
             accepted_report,
             &temporary.path().to_string_lossy(),
             &mapping,
             &kinds,
         );
+        if let Some(workspace) = &workspace {
+            prompt.push_str(&cv::generation_instructions(&evaluation, workspace, workspace.review.as_ref().unwrap()));
+        }
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
         let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
         let cleanup = temporary.close();
@@ -616,6 +639,14 @@ async fn generate_documents(
                 message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
             });
         }
+        if let Some(workspace) = &mut workspace {
+            let content = &documents.iter().find(|d| d.kind == "cv").unwrap().content;
+            let checked = cv::review(&config, &evaluation, workspace, content).await?;
+            if !checked.safe_to_generate() {
+                return Err(storage::StorageError { code: "unsupported_cv", message: "The generated CV contained unsupported claims and was not saved. Existing edits are preserved. Review CV facts and retry." });
+            }
+            workspace.review = Some(checked);
+        }
         storage::persist_generated_documents(
             &pool,
             &request.evaluation_id,
@@ -627,6 +658,12 @@ async fn generate_documents(
                 })
                 .collect(),
             request.replace_existing,
+            storage::DocumentGeneration {
+                prompt, model: output.resolved_model.unwrap_or_else(|| "unknown".into()),
+                effort: output.effort.unwrap_or_else(|| "unknown".into()), duration_ms: started.elapsed().as_millis() as i64,
+                report_run_id: evaluation.report_run_id.clone(), cv_workspace: workspace,
+                expected_documents: evaluation.documents.iter().filter(|d| kinds.contains(&d.kind)).map(|d| (d.kind.clone(), d.updated_at.clone())).collect(),
+            },
         )
         .await
     }
@@ -720,6 +757,7 @@ fn main() {
             retry_evaluation,
             recalculate_evaluation,
             generate_documents,
+            cv_workspace,
             save_generated_document,
             load_evaluation,
             list_evaluations,
@@ -804,6 +842,7 @@ mod tests {
                 cancel_active_evaluation,
                 retry_evaluation,
                 generate_documents,
+                cv_workspace,
                 save_generated_document,
                 load_evaluation,
                 list_evaluations,
@@ -996,6 +1035,7 @@ mod tests {
                 retry_evaluation,
                 recalculate_evaluation,
                 generate_documents,
+                cv_workspace,
                 save_generated_document,
                 load_evaluation,
                 list_evaluations,
@@ -1163,6 +1203,17 @@ mod tests {
             if std::fs::read_dir(&working).map_err(|e| e.to_string())?.next().is_some() {
                 return Err("blocked generation left files in the working directory".into());
             }
+            let facts = json!([
+                {"id":"location-1","kind":"location","statement":"Currently in Berlin","start":null,"end":null,"ongoing":false,"reuse":false,"replaces":[]},
+                {"id":"role-1","kind":"experience","statement":"Software internship","start":"2020-01","end":"2020-12","ongoing":false,"reuse":true,"replaces":[]}
+            ]);
+            let confirmed = call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":0,"action":"saveFacts","language":"de","facts":facts}})).map_err(|e| e.to_string())?;
+            if confirmed["workspace"]["language"] != "de" || confirmed["reusable"].as_array().map_or(0, Vec::len) != 1 {
+                return Err("CV facts did not preserve language or opt-in reuse".into());
+            }
+            if call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":0,"action":"saveFacts","language":"en","facts":[]}})).unwrap_err()["code"] != "stale_cv" {
+                return Err("stale CV facts overwrote confirmed details".into());
+            }
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let documents = call(
                 "generate_documents",
@@ -1225,6 +1276,17 @@ mod tests {
             if saved["content"] != "# Edited CV" {
                 return Err("generated document save did not return edited content".into());
             }
+            let before_correction = call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":0,"action":"load"}})).map_err(|e| e.to_string())?;
+            if before_correction["workspace"]["review"]["content"] != cv["content"] || before_correction["workspace"]["facts"] != facts {
+                return Err("generation review or confirmed facts were not retained".into());
+            }
+            let mut corrected = facts.clone();
+            corrected[0]["statement"] = json!("Currently in Munich");
+            corrected[0]["replaces"] = json!(["Currently in Berlin"]);
+            let correction = call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":before_correction["workspace"]["revision"],"action":"saveFacts","language":"de","facts":corrected}})).map_err(|e| e.to_string())?;
+            if correction["workspace"]["review"]["stale"] != true {
+                return Err("a fact correction hid or silently reused an old review".into());
+            }
             let reloaded = call(
                 "load_evaluation",
                 json!({ "evaluation_id": evaluation["id"] }),
@@ -1254,6 +1316,13 @@ mod tests {
             if second_accepted["lifecycle"] != "accepted" {
                 return Err("second Evaluation was not accepted".into());
             }
+            let future = call("cv_workspace", json!({"request":{"evaluationId":second_accepted["id"],"revision":0,"action":"load"}})).map_err(|e| e.to_string())?;
+            if future["workspace"]["facts"] != json!([]) || future["reusable"].as_array().map_or(0, Vec::len) != 1 || future["reusable"][0]["id"] != "role-1" {
+                return Err("future CV silently reused facts or leaked a CV-only detail".into());
+            }
+            call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":correction["workspace"]["revision"],"action":"forget","id":"role-1"}})).map_err(|e| e.to_string())?;
+            let no_reuse = call("cv_workspace", json!({"request":{"evaluationId":evaluation["id"],"revision":correction["workspace"]["revision"],"action":"saveFacts","language":"en","facts":corrected}})).map_err(|e| e.to_string())?;
+            if no_reuse["reusable"] != json!([]) { return Err("saving unrelated CV settings restored a forgotten reusable fact".into()); }
             if call(
                 "save_generated_document",
                 json!({
@@ -1283,8 +1352,8 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if retried["runs"].as_array().map_or(0, Vec::len) != 2
-                || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
+            if retried["runs"].as_array().map_or(0, Vec::len) != 3
+                || retried["runs"][2]["priorRunId"] != evaluation["runs"][0]["id"]
                 || retried["snapshots"][0]["content"] != json!(source_bytes)
                 || retried["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"]
                     != std::str::from_utf8(source_bytes).unwrap()
@@ -1296,7 +1365,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": retried["runs"][1]["id"],
+                    "prior_run_id": retried["runs"][2]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:10",
                 }),
@@ -1304,7 +1373,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed_retry["lifecycle"] != "accepted"
-                || failed_retry["runs"][2]["lifecycle"] != "failed"
+                || failed_retry["runs"][3]["lifecycle"] != "failed"
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, typ
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import CvPreview from './CvPreview';
+import CvWorkspace, { type CvSelection } from './CvWorkspace';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
@@ -47,6 +48,7 @@ type Report = {
 };
 type RunDiagnostic = { position: number; kind: string; content: number[]; recordedAt: string };
 type Run = {
+  purpose?: 'evaluation' | 'document_generation';
   id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
   model: string; effort: string; diagnostics?: RunDiagnostic[];
 };
@@ -513,6 +515,8 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const [cvSelection, setCvSelection] = useState<CvSelection | null>(null);
+  const cvEditor = useRef<HTMLTextAreaElement>(null);
   const desktop = isTauri();
 
   function updateDiagnostics(checks: Diagnostic[]) {
@@ -634,7 +638,7 @@ function EvaluationApp() {
   }
 
   async function retryEvaluation() {
-    const priorRun = evaluation?.runs.at(-1);
+    const priorRun = evaluation?.runs.filter(run => run.purpose !== 'document_generation').at(-1);
     if (!evaluation || !priorRun) return;
     await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
   }
@@ -720,7 +724,7 @@ function EvaluationApp() {
       } : previous);
       setDocumentDrafts(previous => {
         const remaining = { ...previous };
-        documents.forEach(document => delete remaining[document.id]);
+        documents.forEach(document => { if (remaining[document.id] === documentDrafts[document.id]) delete remaining[document.id]; });
         return remaining;
       });
       setReplaceKinds([]);
@@ -729,10 +733,15 @@ function EvaluationApp() {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setReplaceKinds([]);
         setDocumentNotice('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
-      } else if (!replaceExisting) {
+      } else if (!replaceExisting && typeof error === 'object' && error !== null && 'code' in error && error.code === 'conflict') {
         setReplaceKinds(kinds);
         setDocumentNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
-      } else setDocumentNotice('Generated Documents could not be replaced. Existing content remains unchanged.');
+      } else {
+        setReplaceKinds([]);
+        setDocumentNotice(typeof error === 'object' && error !== null && 'code' in error && error.code === 'unsupported_cv'
+          ? 'The generated CV contained unsupported claims and was not saved. Review CV facts and retry; existing edits remain available.'
+          : 'Generated Documents could not be saved. Check OpenCode and CV facts, then retry. Existing content remains unchanged.');
+      }
     } finally { setDocumentBusy(false); }
   }
 
@@ -743,7 +752,7 @@ function EvaluationApp() {
     try {
       const saved = await invoke<GeneratedDocument>('save_generated_document', { evaluationId: evaluation.id, documentId: document.id, content });
       setEvaluation(previous => previous?.id === evaluation.id ? { ...previous, documents: previous.documents.map(item => item.id === saved.id ? saved : item) } : previous);
-      setDocumentDrafts(previous => { const { [document.id]: _, ...remaining } = previous; return remaining; });
+      setDocumentDrafts(previous => { if (previous[document.id] !== content) return previous; const { [document.id]: _, ...remaining } = previous; return remaining; });
       setDocumentNotice(`${documentName(document.kind)} edits saved.`);
     } catch { setDocumentNotice(`${documentName(document.kind)} edits could not be saved. The local draft remains available.`); }
     finally { setDocumentBusy(false); }
@@ -776,6 +785,15 @@ function EvaluationApp() {
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
   const cv = evaluation?.documents.find(document => document.kind === 'cv');
+  const cvContent = cv ? documentDrafts[cv.id] ?? cv.content : '';
+
+  function editCvExcerpt(excerpt: string) {
+    const editor = cvEditor.current;
+    if (!editor) return;
+    editor.focus();
+    const start = cvContent.indexOf(excerpt);
+    if (start >= 0) { editor.setSelectionRange(start, start + excerpt.length); setCvSelection({ start, end: start + excerpt.length, text: excerpt }); }
+  }
 
   const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
   if (page === 'settings') return <SettingsApp onBack={() => { setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} checkDiagnostics={refreshDiagnostics} />;
@@ -849,6 +867,14 @@ function EvaluationApp() {
             {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
               <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
               {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
+              {desktop && postgresReady && !sessionOnly && <CvWorkspace key={evaluation.id} evaluationId={evaluation.id} reportRunId={evaluation.reportRunId ?? null}
+                content={cvContent} documentVersion={cv?.updatedAt} disabled={workBusy} onBusyChange={setDocumentBusy}
+                selection={cvSelection && cvContent.slice(cvSelection.start, cvSelection.end) === cvSelection.text ? cvSelection : null}
+                onEdit={editCvExcerpt} onRewrite={(selection, replacement) => {
+                  if (!cv || cvContent.slice(selection.start, selection.end) !== selection.text) return;
+                  setDocumentDrafts(previous => ({ ...previous, [cv.id]: cvContent.slice(0, selection.start) + replacement + cvContent.slice(selection.end) }));
+                  setCvSelection(null);
+                }} />}
               <div className="actions" title={documentGate}><button type="button" aria-describedby={documentGate ? 'document-gate' : undefined} title={documentGate} onClick={() => void generateDocuments(['cv'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate CV</button>
                 <button type="button" title={documentGate} onClick={() => void generateDocuments(['cover_letter'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate cover letter</button>
                 <button type="button" title={documentGate} onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!!documentGate || !desktop || documentBusy || recalculateBusy || evalBusy}>Generate both</button></div>
@@ -859,10 +885,12 @@ function EvaluationApp() {
                const draft = documentDrafts[document.id] ?? document.content;
                const editing = document.id in documentDrafts;
                const label = documentName(document.kind);
-                 return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea aria-label={label} value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
+                  return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea ref={document.kind === 'cv' ? cvEditor : undefined} aria-label={label} value={draft}
+                    onSelect={event => { if (document.kind === 'cv') { const { selectionStart: start, selectionEnd: end, value } = event.currentTarget; if (end > start) setCvSelection({ start, end, text: value.slice(start, end) }); } }}
+                    onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
                    <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
                                          <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
-                     {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div></div>
+                      {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={!draft.trim()}>Print / Save as PDF</button>}</div></div>
                   {document.kind === 'cv' && <CvPreview markdown={draft} />}
                 </section>;
              })}
