@@ -6,3 +6,6 @@
 .cv-tools input[type="checkbox"] { width: auto; min-height: 0; }
 .cv-tools blockquote, .cv-proposal { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; padding: 10px; border-left: 3px solid #8a98af; }
 .cv-findings:empty { display: none; }
+.content-entry-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
+.content-entry-grid > * { min-width: 0; }
+@media (max-width: 900px) { .content-entry-grid { grid-template-columns: 1fr; } }

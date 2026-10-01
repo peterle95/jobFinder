@@ -2,6 +2,7 @@
 
 mod evaluation;
 mod cv;
+mod algorithm;
 mod jev;
 mod opencode;
 mod setup;
@@ -546,12 +547,28 @@ async fn cv_workspace(
 }
 
 #[tauri::command]
+async fn application_content_library(request: algorithm::LibraryRequest, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<algorithm::SavedLibrary, storage::StorageError> {
+    let pool = configured_pool(&store, &session).await?;
+    let result = algorithm::library(&pool, request).await;
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
+async fn preview_content_selection(evaluation_id: String, selection: algorithm::Selection, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<algorithm::Preview, storage::StorageError> {
+    let pool = configured_pool(&store, &session).await?;
+    let result = algorithm::preview(&pool, &evaluation_id, &selection).await.map(|(_, _, preview, _)| preview);
+    pool.close().await;
+    result
+}
+
+#[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    if opencode::diagnostic().await.status != "ready" {
+    if request.method == storage::GenerationMethod::Opencode && opencode::diagnostic().await.status != "ready" {
         return Err(storage::StorageError { code: "opencode_unavailable", message: "Connect OpenCode to generate documents" });
     }
     if command_store::is_session_id(&request.evaluation_id) {
@@ -563,6 +580,11 @@ async fn generate_documents(
         message: "Save a valid local configuration before generating documents.",
     })?;
     let pool = configured_pool(&store, &session).await?;
+    if request.method == storage::GenerationMethod::Algorithm {
+        let result = algorithm::generate(&pool, &request, &kinds).await;
+        pool.close().await;
+        return result;
+    }
     let result = async {
         let started = std::time::Instant::now();
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
@@ -585,12 +607,13 @@ async fn generate_documents(
             });
         }
         let mut model_run_ms = 0;
+        let mut language_workspace = cv::load(&pool, &request.evaluation_id).await?;
+        let document_language = language_workspace.language.clone();
         let mut workspace = if kinds.iter().any(|kind| kind == "cv") {
-            let mut workspace = cv::load(&pool, &request.evaluation_id).await?;
             let review_started = std::time::Instant::now();
-            workspace.review = Some(cv::review(&config, &evaluation, &workspace, "").await?);
+            language_workspace.review = Some(cv::review(&config, &evaluation, &language_workspace, "").await?);
             model_run_ms += review_started.elapsed().as_millis() as i64;
-            Some(workspace)
+            Some(language_workspace)
         } else { None };
         let temporary = tempfile::Builder::new()
             .prefix("jobfinder-frozen-documents-")
@@ -607,6 +630,7 @@ async fn generate_documents(
             &mapping,
             &kinds,
         );
+        prompt.push_str(&format!("\nWrite BOTH document kinds in {}.\n", if document_language == "de" { "German" } else { "English" }));
         if let Some(workspace) = &workspace {
             prompt.push_str(&cv::generation_instructions(&evaluation, workspace, workspace.review.as_ref().unwrap()));
         }
@@ -670,9 +694,11 @@ async fn generate_documents(
                 .collect(),
             request.replace_existing,
             storage::DocumentGeneration {
+                method: storage::GenerationMethod::Opencode, expected_cv_revision: None,
                 prompt, model: output.resolved_model.unwrap_or_else(|| "unknown".into()),
                 effort: output.effort.unwrap_or_else(|| "unknown".into()), duration_ms: started.elapsed().as_millis() as i64,
                 report_run_id: evaluation.report_run_id.clone(), cv_workspace: workspace,
+                library_revision: None,
                 expected_documents: evaluation.documents.iter().filter(|d| kinds.contains(&d.kind)).map(|d| (d.kind.clone(), d.updated_at.clone())).collect(),
                 prompt_build_ms, model_run_ms, normalization_ms: normalization_started.elapsed().as_millis() as i64 - review_ms,
             },
@@ -769,6 +795,8 @@ fn main() {
             retry_evaluation,
             recalculate_evaluation,
             generate_documents,
+            application_content_library,
+            preview_content_selection,
             cv_workspace,
             save_generated_document,
             load_evaluation,
@@ -854,6 +882,8 @@ mod tests {
                 cancel_active_evaluation,
                 retry_evaluation,
                 generate_documents,
+                application_content_library,
+                preview_content_selection,
                 cv_workspace,
                 save_generated_document,
                 load_evaluation,
@@ -1047,6 +1077,8 @@ mod tests {
                 retry_evaluation,
                 recalculate_evaluation,
                 generate_documents,
+                application_content_library,
+                preview_content_selection,
                 cv_workspace,
                 save_generated_document,
                 load_evaluation,
@@ -1200,7 +1232,7 @@ mod tests {
                 return Err("generation setup changed the source file".into());
             }
             for kinds in [json!(["cv"]), json!(["cover_letter"]), json!(["cv", "cover_letter"])] {
-                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false}})).unwrap_err();
+                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false, "method":"opencode"}})).unwrap_err();
                 if unavailable["code"] != "opencode_unavailable"
                     || unavailable["message"] != "Connect OpenCode to generate documents"
                 {
@@ -1215,6 +1247,33 @@ mod tests {
             if std::fs::read_dir(&working).map_err(|e| e.to_string())?.next().is_some() {
                 return Err("blocked generation left files in the working directory".into());
             }
+            // Algorithm must work while OpenCode is explicitly unavailable, with durable approvals.
+            let (fixture, mut selection, _) = algorithm::tests::fixture();
+            let mut library = call("application_content_library", json!({"request":{"action":"save", "revision":0, "content":fixture.content}})).map_err(|e| e.to_string())?;
+            if library["content"]["facts"][0]["approved"] != false {
+                return Err("saving content must not grant approval".into());
+            }
+            for id in ["name", "email", "role", "body-a", "body-b", "bullet"] {
+                library = call("application_content_library", json!({"request":{"action":"approve", "revision":library["revision"], "id":id, "language":"en", "approved":true}})).map_err(|e| e.to_string())?;
+            }
+            selection.revision = library["revision"].as_i64().unwrap();
+            selection.report_run_id = evaluation["reportRunId"].as_str().unwrap().into();
+            let request = json!({"evaluationId":evaluation["id"], "kinds":["cv","cover_letter"], "replaceExisting":false, "selection":selection});
+            let algorithm_documents = call("generate_documents", json!({"request":request})).map_err(|e| e.to_string())?;
+            if algorithm_documents.as_array().map_or(0, Vec::len) != 2 { return Err("algorithm must generate both documents".into()); }
+            let generated = call("load_evaluation", json!({"evaluation_id":evaluation["id"]})).map_err(|e| e.to_string())?;
+            let algorithm_run = generated["runs"].as_array().unwrap().last().unwrap();
+            let provenance: Value = serde_json::from_str(algorithm_run["prompt"].as_str().unwrap()).map_err(|e| e.to_string())?;
+            if algorithm_run["model"] != "jobfinder.algorithm" || provenance["method"] != "algorithm" || provenance["contentSelection"]["revision"] != library["revision"] || provenance["structures"].as_array().map_or(0, Vec::len) != 2 {
+                return Err("missing algorithm Run provenance".into());
+            }
+            if call("generate_documents", json!({"request":request})).unwrap_err()["code"] != "conflict" { return Err("algorithm overwrote existing documents".into()); }
+            let withdrawn = call("application_content_library", json!({"request":{"action":"approve", "revision":library["revision"], "id":"role", "language":"en", "approved":false}})).map_err(|e| e.to_string())?;
+            let unchanged = call("load_evaluation", json!({"evaluation_id":evaluation["id"]})).map_err(|e| e.to_string())?;
+            if unchanged["documents"] != generated["documents"] || unchanged["acceptedReport"] != evaluation["acceptedReport"] { return Err("library edit rewrote history or scores".into()); }
+            let mut replacement = request.clone(); replacement["replaceExisting"] = true.into();
+            if call("generate_documents", json!({"request":replacement})).unwrap_err()["code"] != "stale_library" { return Err("stale selection was reused".into()); }
+            if withdrawn["content"]["passages"].as_array().unwrap().iter().any(|p| p["variants"]["en"]["approved"] == true) { return Err("withdrawing facts must withdraw dependent passages".into()); }
             let facts = json!([
                 {"id":"location-1","kind":"location","statement":"Currently in Berlin","start":null,"end":null,"ongoing":false,"reuse":false,"replaces":[]},
                 {"id":"role-1","kind":"experience","statement":"Software internship","start":"2020-01","end":"2020-12","ongoing":false,"reuse":true,"replaces":[]}
@@ -1233,7 +1292,8 @@ mod tests {
                     "request": {
                         "evaluationId": evaluation["id"],
                         "kinds": ["cv", "cover_letter"],
-                        "replaceExisting": false,
+                        "replaceExisting": true,
+                        "method": "opencode",
                     },
                 }),
             )
@@ -1364,8 +1424,8 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if retried["runs"].as_array().map_or(0, Vec::len) != 3
-                || retried["runs"][2]["priorRunId"] != evaluation["runs"][0]["id"]
+            if retried["runs"].as_array().map_or(0, Vec::len) != 4
+                || retried["runs"][3]["priorRunId"] != evaluation["runs"][0]["id"]
                 || retried["snapshots"][0]["content"] != json!(source_bytes)
                 || retried["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"]
                     != std::str::from_utf8(source_bytes).unwrap()
@@ -1377,7 +1437,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": retried["runs"][2]["id"],
+                    "prior_run_id": retried["runs"][3]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:10",
                 }),
@@ -1385,7 +1445,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed_retry["lifecycle"] != "accepted"
-                || failed_retry["runs"][3]["lifecycle"] != "failed"
+                || failed_retry["runs"][4]["lifecycle"] != "failed"
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());

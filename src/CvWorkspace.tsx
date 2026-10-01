@@ -103,7 +103,7 @@ export default function CvWorkspace({ evaluationId, reportRunId, content, docume
     <h4>CV facts & language</h4>
     <p className="helper">Confirm details for this CV. Reuse is opt-in; saved facts are offered for review in future CVs. Edits and fact corrections never change the accepted Evaluation or its score.</p>
     <div className="actions">
-      <label>CV language<select disabled={blocked} value={workspace?.language ?? 'en'} onChange={event => void saveFacts(workspace!.facts, event.target.value)}><option value="en">English</option><option value="de">Deutsch</option></select></label>
+      <label>Document language<select disabled={blocked} value={workspace?.language ?? 'en'} onChange={event => void saveFacts(workspace!.facts, event.target.value)}><option value="en">English</option><option value="de">Deutsch</option></select></label>
       <button type="button" disabled={busy || disabled} onClick={() => { setFailedReview(null); void perform({ action: 'load' }, true); }}>Reload CV facts</button>
     </div>
     {!!workspace?.facts.length && <ul className="source-list">{workspace.facts.map(item => <li key={item.id}>

@@ -470,7 +470,7 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
     expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
+    expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect Postgres and start a new Evaluation to save Generated Documents');
     expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
@@ -915,6 +915,55 @@ test('saving in-app settings updates the Evaluation source boundary without an e
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ paths: [newPath] })));
 });
 
+test('Algorithm is default, reconfirms each request, blocks pending qualifications and prints only the chosen document without model reviews', async () => {
+  const criterion = { title: 'Rust', weight: 100, status: 'unknown', rationale: 'Unknown', evidence: [] };
+  const evaluation = { id: '80', posting: 'Engineer', lifecycle: 'accepted', reportRunId: '81', createdAt: 'now', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: 0, recommendation: 'Review', criteria: [criterion], strengths: [], gaps: [], uncertainty: ['Rust'], conflicts: [], actions: [], sources: [] } };
+  const documents = [{ id: '82', kind: 'cv', generatedContent: 'Alex\n\n## Experience\n\n2020-01', content: 'Alex\n\n## Experience\n\n2020-01', updatedAt: 'now' },
+    { id: '83', kind: 'cover_letter', generatedContent: 'Letter only', content: 'Letter only', updatedAt: 'now' }];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(c => ({ ...c, status: c.id === 'opencode' ? 'missing' : 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'application_content_library') return { revision: 3, content: { facts: [{ id: 'current', title: 'Current role', kind: 'experience', ongoing: true, approved: true, variants: { en: { text: 'Engineer', approved: true } } }], passages: [] } };
+    if (command === 'preview_content_selection') return { candidates: [], documents: [], warnings: [], uncovered: ['Rust'], current: [['current', 'Current role']] };
+    if (command === 'generate_documents') {
+      expect(args).toEqual({ request: { evaluationId: '80', kinds: ['cv', 'cover_letter'], replaceExisting: false, method: 'algorithm', selection: expect.objectContaining({ revision: 3, reportRunId: '81', language: 'en', current: { current: true } }) } });
+      return documents;
+    }
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Engineer' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  expect((await screen.findByRole('button', { name: 'Algorithm' })).getAttribute('aria-pressed')).toBe('true');
+  const generate = screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement;
+  await screen.findByLabelText('Current role');
+  expect(generate.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('Current role'), { target: { value: 'true' } });
+  await waitFor(() => expect(generate.disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'I have this' }));
+  expect(generate.disabled).toBe(true);
+  expect(generate.title).toContain('Recalculate');
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+  fireEvent.click(generate);
+  await screen.findByDisplayValue('Letter only');
+  await waitFor(() => expect((screen.getByLabelText('Current role') as HTMLSelectElement).value).toBe(''));
+  expect(generate.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: 'Manually edited CV' } });
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {
+    expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+    expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Letter only');
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF — cover letter' }));
+  expect(print).toHaveBeenCalledOnce();
+  await new Promise(resolve => setTimeout(resolve, 1300));
+  expect(invoke).not.toHaveBeenCalledWith('cv_workspace', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('run_opencode', expect.anything());
+  print.mockRestore();
+});
+
 test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without blocking Evaluation acceptance', async opencode => {
   const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
@@ -942,6 +991,7 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
   });
   expect(screen.queryByLabelText('CV')).toBeNull();
   expect(screen.queryByLabelText('cover letter')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'OpenCode' }));
   for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
     const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
     expect(button.disabled).toBe(opencode === 'missing');
@@ -956,7 +1006,7 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
     await screen.findByDisplayValue('# Generated CV');
     expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
-    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
+    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false, method: 'opencode' } });
   }
   expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
   expect(screen.getByText(/Run 41 completed - fake-jev/)).toBeTruthy();
@@ -1024,11 +1074,12 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
   await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Local edit'));
   expect(screen.getByText('CV copied.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'OpenCode' }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
   await screen.findByText(/Existing generated content is protected/);
-  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: false } });
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: false, method: 'opencode' } });
   fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true, method: 'opencode' } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);

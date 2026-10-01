@@ -57,7 +57,14 @@ pub struct GenerateDocumentsRequest {
     pub evaluation_id: String,
     pub kinds: Vec<String>,
     pub replace_existing: bool,
+    #[serde(default)]
+    pub method: GenerationMethod,
+    pub selection: Option<crate::algorithm::Selection>,
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationMethod { #[default] Algorithm, Opencode }
 
 #[derive(Debug)]
 pub struct GeneratedDocumentInput {
@@ -170,12 +177,15 @@ pub enum QualificationVerdict {
 }
 
 pub struct DocumentGeneration {
+    pub method: GenerationMethod,
+    pub expected_cv_revision: Option<i64>,
     pub prompt: String,
     pub model: String,
     pub effort: String,
     pub duration_ms: i64,
     pub report_run_id: Option<String>,
     pub cv_workspace: Option<crate::cv::Workspace>,
+    pub library_revision: Option<i64>,
     pub expected_documents: Vec<(String, String)>,
     pub prompt_build_ms: i64,
     pub model_run_ms: i64,
@@ -772,8 +782,18 @@ pub async fn persist_generated_documents(
         workspace.dismissed.clear();
         crate::cv::save_on(&mut transaction, evaluation_id, &workspace, false).await?;
     }
+    if let Some(expected) = generation.expected_cv_revision {
+        let revision = sqlx::query_scalar::<_, i64>("SELECT revision FROM cv_workspaces WHERE evaluation_id = $1")
+            .bind(evaluation_id).fetch_optional(&mut *transaction).await.map_err(operation_error)?.unwrap_or(0);
+        if revision != expected { return Err(error("stale_cv", "Known CV facts or conflicts changed during generation. Reload Content Selection and retry.")); }
+    }
+    if let Some(expected) = generation.library_revision {
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM application_content_library WHERE id = TRUE FOR SHARE")
+            .fetch_one(&mut *transaction).await.map_err(operation_error)?;
+        if revision != expected { return Err(crate::algorithm::stale()); }
+    }
     let run_id: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, purpose, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, 'document_generation', $2, $3, $4, $5, $6, 'completed', clock_timestamp(), clock_timestamp(), $7) RETURNING id")
-        .bind(evaluation_id).bind(&generation.prompt).bind(crate::opencode::DOCUMENTS_PROMPT_VERSION).bind(crate::opencode::CONTRACT_VERSION)
+        .bind(evaluation_id).bind(&generation.prompt).bind(if generation.method == GenerationMethod::Algorithm { "documents.algorithm.v1" } else { crate::opencode::DOCUMENTS_PROMPT_VERSION }).bind(crate::opencode::CONTRACT_VERSION)
         .bind(&generation.model).bind(&generation.effort).bind(generation.duration_ms)
         .fetch_one(&mut *transaction).await.map_err(operation_error)?;
     let mut persisted = Vec::with_capacity(documents.len());
@@ -1027,6 +1047,7 @@ mod tests {
             evaluation_id: "1".into(),
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
+            method: GenerationMethod::Algorithm, selection: None,
         };
         assert_eq!(
             validate_generate_documents_request(&request).unwrap().1,
@@ -1312,8 +1333,10 @@ mod tests {
             );
 
             let generation = |expected_documents| DocumentGeneration {
+                method: GenerationMethod::Opencode, expected_cv_revision: None,
                 prompt: "Generate a supported CV".into(), model: "test".into(), effort: "test".into(),
                 duration_ms: 0, report_run_id: Some(first_run.id.clone()), cv_workspace: None,
+                library_revision: None,
                 expected_documents,
                 prompt_build_ms: 0, model_run_ms: 0, normalization_ms: 0,
             };

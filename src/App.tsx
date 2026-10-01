@@ -2,6 +2,8 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, typ
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import CvPreview from './CvPreview';
+import ApplicationContent, { type ContentSelection } from './ApplicationContent';
+import { flushSync } from 'react-dom';
 import CvWorkspace, { type CvSelection } from './CvWorkspace';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
@@ -512,6 +514,10 @@ function EvaluationApp() {
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
+  const [generationMethod, setGenerationMethod] = useState<'algorithm' | 'opencode'>('algorithm');
+  const [contentSelection, setContentSelection] = useState<ContentSelection | null>(null);
+  const [generation, setGeneration] = useState(0);
+  const [printDocumentId, setPrintDocumentId] = useState<string | null>(null);
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
@@ -713,11 +719,11 @@ function EvaluationApp() {
   const documentName = (kind: GeneratedDocument['kind']) => kind === 'cv' ? 'CV' : 'cover letter';
 
   async function generateDocuments(kinds: GeneratedDocument['kind'][], replaceExisting = false) {
-    if (!evaluation) return;
+    if (!evaluation || documentGate || documentBusy) return;
     setDocumentBusy(true);
     setDocumentNotice(replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
-      const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation.id, kinds, replaceExisting } });
+      const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation.id, kinds, replaceExisting, method: generationMethod, ...(generationMethod === 'algorithm' ? { selection: contentSelection } : {}) } });
       setEvaluation(previous => previous?.id === evaluation.id ? {
         ...previous,
         documents: [...previous.documents.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents],
@@ -728,7 +734,10 @@ function EvaluationApp() {
         return remaining;
       });
       setReplaceKinds([]);
-      setDocumentNotice('Generated Documents saved. Original generated versions are retained with each editable document.');
+      setGeneration(n => n + 1);
+      setContentSelection(null);
+      const omitted = kinds.filter(kind => !documents.some(d => d.kind === kind));
+      setDocumentNotice(`Generated Documents saved.${omitted.length ? ` ${omitted.map(documentName).join(', ')} blocked: review required content in Content Selection.` : ''} Generation inputs are retained in Run history.`);
     } catch (error) {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setReplaceKinds([]);
@@ -740,7 +749,7 @@ function EvaluationApp() {
         setReplaceKinds([]);
         setDocumentNotice(typeof error === 'object' && error !== null && 'code' in error && error.code === 'unsupported_cv'
           ? 'The generated CV contained unsupported claims and was not saved. Review CV facts and retry; existing edits remain available.'
-          : 'Generated Documents could not be saved. Check OpenCode and CV facts, then retry. Existing content remains unchanged.');
+           : 'Generated Documents could not be saved. Review Content Selection, current-information confirmations and connection settings, then retry. Existing content remains unchanged.');
       }
     } finally { setDocumentBusy(false); }
   }
@@ -765,10 +774,11 @@ function EvaluationApp() {
     } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
-  function printCv() {
+  function printDocument(id: string) {
     try {
+      flushSync(() => setPrintDocumentId(id));
       window.print();
-      setDocumentNotice('Choose Microsoft Print to PDF in the print dialog to save your CV. Unsaved edits are included; use Save CV to keep them in jobFinder.');
+      setDocumentNotice('Choose Microsoft Print to PDF in the print dialog. Unsaved edits are included; save the document to keep them in jobFinder.');
     } catch {
       setDocumentNotice('The print dialog could not open. Your CV is still available; try Print / Save as PDF again.');
     }
@@ -777,8 +787,10 @@ function EvaluationApp() {
    const jevReady = diagnostics.some(item => item.id === 'jev' && item.status === 'ready');
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
-   const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
-     : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
+   const documentGate = Object.keys(confirmations).length ? 'Save pending qualification changes through Recalculate before generating documents'
+     : generationMethod === 'opencode' && !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
+     : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents'
+     : generationMethod === 'algorithm' && (!contentSelection || contentSelection.reportRunId !== evaluation?.reportRunId) ? 'Review Content Selection and confirm or omit current information before generation' : '';
    const canStart = !busy && !evalBusy && !documentBusy && !recalculateBusy && desktop && jevReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const workBusy = evalBusy || documentBusy || recalculateBusy;
@@ -865,9 +877,11 @@ function EvaluationApp() {
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
             {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
-              <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
+              <p className="helper">Algorithm composes approved content without model calls. OpenCode is an explicit alternative. Both use the saved accepted report; save pending qualifications with Recalculate first.</p>
+              <div className="actions" role="group" aria-label="Generation method"><button type="button" disabled={workBusy} aria-pressed={generationMethod === 'opencode'} onClick={() => { setGenerationMethod('opencode'); setReplaceKinds([]); }}>OpenCode</button><button type="button" disabled={workBusy} aria-pressed={generationMethod === 'algorithm'} onClick={() => { setGenerationMethod('algorithm'); setReplaceKinds([]); }}>Algorithm</button></div>
               {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
-              {desktop && postgresReady && !sessionOnly && <CvWorkspace key={evaluation.id} evaluationId={evaluation.id} reportRunId={evaluation.reportRunId ?? null}
+              {desktop && postgresReady && !sessionOnly && generationMethod === 'algorithm' && <ApplicationContent key={evaluation.id} evaluationId={evaluation.id} reportRunId={evaluation.reportRunId ?? ''} sources={evaluation.snapshots} disabled={workBusy} generation={generation} onChange={setContentSelection} />}
+              {desktop && postgresReady && !sessionOnly && generationMethod === 'opencode' && <CvWorkspace key={evaluation.id} evaluationId={evaluation.id} reportRunId={evaluation.reportRunId ?? null}
                 content={cvContent} documentVersion={cv?.updatedAt} disabled={workBusy} onBusyChange={setDocumentBusy}
                 selection={cvSelection && cvContent.slice(cvSelection.start, cvSelection.end) === cvSelection.text ? cvSelection : null}
                 onEdit={editCvExcerpt} onRewrite={(selection, replacement) => {
@@ -885,13 +899,13 @@ function EvaluationApp() {
                const draft = documentDrafts[document.id] ?? document.content;
                const editing = document.id in documentDrafts;
                const label = documentName(document.kind);
-                  return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea ref={document.kind === 'cv' ? cvEditor : undefined} aria-label={label} value={draft}
+                  return <section className="generated-document cv-workspace" key={document.id}><div><label>{label}<textarea ref={document.kind === 'cv' ? cvEditor : undefined} aria-label={label} value={draft}
                     onSelect={event => { if (document.kind === 'cv') { const { selectionStart: start, selectionEnd: end, value } = event.currentTarget; if (end > start) setCvSelection({ start, end, text: value.slice(start, end) }); } }}
                     onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
                    <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || documentBusy || !editing}>Save {label}</button>
                                          <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
-                      {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={!draft.trim()}>Print / Save as PDF</button>}</div></div>
-                  {document.kind === 'cv' && <CvPreview markdown={draft} />}
+                      <button type="button" className="primary" onClick={() => printDocument(document.id)} disabled={!draft.trim()}>Print / Save as PDF{document.kind === 'cover_letter' ? ' — cover letter' : ''}</button></div></div>
+                  <CvPreview markdown={draft} kind={document.kind} printable={printDocumentId === document.id || (printDocumentId === null && document.kind === 'cv')} />
                 </section>;
              })}
             </section>}

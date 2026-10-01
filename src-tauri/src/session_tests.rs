@@ -251,8 +251,11 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     ] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
         assert_eq!(call(&window, "generate_documents", json!({"request": {
-            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false, "method": "opencode",
         }})).unwrap_err()["code"], expected);
+        assert_eq!(call(&window, "generate_documents", json!({"request": {
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+        }})).unwrap_err()["code"], "session_only");
     }
     assert_eq!(disk(root.path()), before, "submission must not write Evaluation data");
 

@@ -51,7 +51,7 @@ fn month(value: &str) -> Result<i32, StorageError> {
     Ok(year * 12 + month - 1)
 }
 
-fn current_month() -> i32 {
+pub(crate) fn current_month() -> i32 {
     use chrono::Datelike;
     let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
     now.year() * 12 + now.month0() as i32
