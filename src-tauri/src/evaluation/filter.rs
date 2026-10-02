@@ -41,15 +41,20 @@ fn qualification_heading(text: &str) -> bool {
     matches!(heading(text).as_str(),
         "requirements" | "qualifications" | "required qualifications" | "preferred qualifications"
         | "what you bring" | "your profile" | "about you" | "skills" | "experience"
+        | "who you are" | "your qualifications" | "your skills" | "your experience"
+        | "required skills" | "preferred skills" | "technical skills" | "skills required"
+        | "candidate profile" | "the ideal candidate" | "what you should bring"
         | "skills and experience" | "skills & experience" | "what we're looking for"
         | "what we are looking for" | "who we're looking for" | "what you'll need"
         | "what you need" | "what you will need" | "what you bring to the table"
-        | "essential skills" | "key requirements" | "minimum qualifications"
+        | "essential skills" | "key skills" | "key requirements" | "minimum qualifications"
+        | "requisiti" | "requisiti richiesti" | "il tuo profilo"
         | "nice to have" | "nice to haves" | "must have" | "must haves" | "bonus points"
         | "anforderungen" | "qualifikation" | "qualifikationen" | "voraussetzungen" | "kenntnisse"
         | "dein profil" | "ihr profil" | "deine qualifikationen" | "ihre qualifikationen"
         | "das bringst du mit" | "das bringen sie mit" | "was du mitbringst" | "was sie mitbringen"
-        | "was du mitbringen solltest" | "das solltest du mitbringen" | "was wir erwarten"
+        | "was du mitbringen solltest" | "das solltest du mitbringen" | "was solltest du mitbringen" | "was wir erwarten"
+        | "was bringst du mit" | "was sollten sie mitbringen"
         | "was wir von dir erwarten" | "was wir von ihnen erwarten" | "das zeichnet dich aus"
         | "damit überzeugst du uns" | "du passt zu uns, wenn" | "wünschenswert" | "von vorteil")
 }
@@ -276,6 +281,34 @@ Wir antworten innerhalb von drei Werktagen."#);
         let (selected, report) = prepare(&posting);
         assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), requirements);
         assert_eq!(report.items.iter().filter(|item| !item.included).count(), duties.len());
+    }
+
+    #[test]
+    fn excludes_section_labels_but_preserves_their_qualifications() {
+        for (label, qualification) in [
+            ("Requisiti", "Conoscenza e applicazione dei principali Design Pattern;"),
+            ("Was solltest du mitbringen?", "Idealerweise hast du bereits Erfahrungen in der Entwicklung von SaaS Produkten gemacht."),
+            ("Key Skills", "A solid track record as a Front-End or Senior Front-End Engineer, with Angular as your core strength."),
+        ].into_iter().chain([
+            "About you", "Who you are", "Your qualifications", "Your skills", "Your experience",
+            "Required skills", "Preferred skills", "Technical skills", "Skills required",
+            "Candidate profile", "The ideal candidate", "What you should bring",
+            "Was bringst du mit?", "Was sollten Sie mitbringen?", "Requisiti richiesti", "Il tuo profilo",
+        ].into_iter().map(|label| (label, "Experience building APIs is required."))) {
+            for decorated in [label.to_owned(), format!("## **{label}:**"), format!("**{label}**"), format!("• {label}")] {
+                let posting = format!("{decorated}\n• {qualification}\n• C++\n• C#");
+                let extracted = requirements(&posting);
+                assert_eq!(extracted.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                    [qualification, "C++", "C#"], "{posting}");
+                assert!(extracted.iter().all(|r| qualification_heading(&r.heading)), "{posting}");
+                let (selected, _) = prepare(&posting);
+                assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                    [qualification, "C++", "C#"], "{posting}");
+            }
+            let inline = format!("{label}: {qualification}");
+            assert_eq!(prepare(&inline).0.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                [qualification], "{inline}");
+        }
     }
 
     #[test]
