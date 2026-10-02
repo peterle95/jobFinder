@@ -883,8 +883,12 @@ async fn load_evaluation_on(
     })
 }
 
-pub async fn list_evaluations(pool: &PgPool) -> Result<Vec<EvaluationHistory>, StorageError> {
-    let rows = sqlx::query("SELECT e.id::text, LEFT(SPLIT_PART(posting, E'\\n', 1), 240), lifecycle, (c.report ->> 'score')::integer, c.report ->> 'recommendation', created_at::text FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id ORDER BY created_at DESC, e.id DESC LIMIT 100")
+pub async fn list_evaluations(pool: &PgPool, search: &str) -> Result<Vec<EvaluationHistory>, StorageError> {
+    if search.len() > 4000 {
+        return Err(error("invalid", "Keep the history search within 1000 characters."));
+    }
+    let rows = sqlx::query("SELECT e.id::text, LEFT(SPLIT_PART(posting, E'\\n', 1), 240), lifecycle, (c.report ->> 'score')::integer, c.report ->> 'recommendation', created_at::text FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id WHERE strpos(lower(posting), lower($1)) > 0 ORDER BY created_at DESC, e.id DESC LIMIT 100")
+        .bind(search.trim())
         .fetch_all(pool)
         .await
         .map_err(operation_error)?;
@@ -899,6 +903,14 @@ pub async fn list_evaluations(pool: &PgPool) -> Result<Vec<EvaluationHistory>, S
             created_at: row.get(5),
         })
         .collect())
+}
+
+pub async fn clear_evaluations(pool: &PgPool) -> Result<(), StorageError> {
+    sqlx::query("DELETE FROM evaluations")
+        .execute(pool)
+        .await
+        .map_err(operation_error)?;
+    Ok(())
 }
 
 pub async fn delete_evaluation(pool: &PgPool, evaluation_id: &str) -> Result<(), StorageError> {
@@ -1125,7 +1137,7 @@ mod tests {
             let sealed: serde_json::Value = sqlx::query_scalar("SELECT accepted_report FROM evaluations WHERE id = $1")
                 .bind(id(&evaluation.id).unwrap()).fetch_one(pool).await.unwrap();
             assert_eq!(sealed, report);
-            assert_eq!(list_evaluations(pool).await.unwrap()[0].score, Some(80));
+            assert_eq!(list_evaluations(pool, "").await.unwrap()[0].score, Some(80));
             let memories = list_remembered_qualifications(pool).await.unwrap();
             assert_eq!(memories.len(), 2);
             assert_eq!(memories[0].verdict, QualificationVerdict::Have);
@@ -1137,7 +1149,7 @@ mod tests {
             }
             assert_eq!(load_evaluation(pool, &evaluation.id).await.unwrap().report_run_id, second.report_run_id);
             delete_evaluation(pool, &evaluation.id).await.unwrap();
-            assert!(list_evaluations(pool).await.unwrap().is_empty());
+            assert!(list_evaluations(pool, "").await.unwrap().is_empty());
             // Confirming a rephrasing persists its own exact key for the next Evaluation.
             let posting = "German B2 certification\nRust systems experience";
             let requirements = crate::evaluation::requirements(posting);
@@ -1402,6 +1414,25 @@ mod tests {
             assert_eq!(preserved.posting, "posting two");
             assert_eq!(preserved.runs[0].id, other_run.id);
             assert!(preserved.documents.is_empty());
+            let older = create_evaluation(&restarted, CreateEvaluationRequest {
+                posting: "Old role\nRust 100% _literal".into(),
+                snapshots: vec![snapshot("cv.md", b"frozen source")],
+            }).await.unwrap();
+            restarted.execute("INSERT INTO evaluations (posting) SELECT 'Newer posting ' || n FROM generate_series(1, 105) n").await.unwrap();
+            assert_eq!(list_evaluations(&restarted, "").await.unwrap().len(), 100);
+            assert_eq!(list_evaluations(&restarted, "  RUST 100% _literal  ").await.unwrap()[0].id, older.id);
+            assert!(list_evaluations(&restarted, "%' OR true --").await.unwrap().is_empty());
+            assert!(list_evaluations(&restarted, "no such posting").await.unwrap().is_empty());
+            let remembered = remember_qualification(&restarted, "Rust", QualificationVerdict::Have).await.unwrap();
+            clear_evaluations(&restarted).await.unwrap();
+            assert!(list_evaluations(&restarted, "").await.unwrap().is_empty());
+            for table in ["evaluations", "source_snapshots", "runs", "diagnostics", "generated_documents", "recalculated_reports", "run_stage_timings"] {
+                let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                    .fetch_one(&restarted).await.unwrap();
+                assert_eq!(count, 0, "{table} should be cleared through cascades");
+            }
+            assert_eq!(list_remembered_qualifications(&restarted).await.unwrap(), vec![remembered]);
+            clear_evaluations(&restarted).await.unwrap();
             restarted.close().await;
         })
         .await;

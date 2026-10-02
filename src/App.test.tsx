@@ -774,11 +774,201 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   for (const lifecycle of ['accepted', 'incomplete', 'cancelled', 'failed', 'submitted']) {
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
-  fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
+  fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
+});
+
+test('history searches stored posting text, refreshes the active query, resets, and confirms clearing even with no matches', async () => {
+  window.location.hash = '#/history';
+  let entries = [{ id: '1', title: 'Older engineer role', lifecycle: 'failed', createdAt: '2026-09-09T12:00:00Z', score: null, recommendation: null }];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') {
+      const search = (args as { search?: string } | undefined)?.search;
+      return !search || search === 'RUST' ? entries : [];
+    }
+    if (command === 'clear_evaluations') { entries = []; return; }
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByText('Older engineer role');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  const search = screen.getByRole('searchbox', { name: 'Search past job postings' });
+  fireEvent.change(search, { target: { value: '  RUST  ' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('list_evaluations', { search: 'RUST' }));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByText('Older engineer role')).toBeTruthy();
+  const searches = vi.mocked(invoke).mock.calls.filter(([command, args]) => command === 'list_evaluations' && args).length;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await waitFor(() => expect(vi.mocked(invoke).mock.calls.filter(([command, args]) => command === 'list_evaluations' && args)).toHaveLength(searches + 1));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  expect((search as HTMLInputElement).value).toBe('');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Search' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.change(search, { target: { value: 'unmatched' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await screen.findByText('No saved job postings match your search.');
+  fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+  expect(screen.getByRole('alert').textContent).toContain('even those hidden by this search');
+  expect(invoke).not.toHaveBeenCalledWith('clear_evaluations');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith('clear_evaluations');
+  fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('clear_evaluations'));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+  view.unmount();
+  render(<App />);
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+});
+
+test.each(['single', 'all', 'already deleted'])('deleting %s history reconciles the selected report and surviving entries', async kind => {
+  const selected = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] } };
+  let entries = [
+    { id: '1', title: selected.posting, lifecycle: 'accepted', createdAt: selected.createdAt, score: 92, recommendation: 'Strong match' },
+    { id: '2', title: 'Other posting', lifecycle: 'failed', createdAt: selected.createdAt, score: null, recommendation: null },
+  ];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return selected;
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation') {
+      entries = entries.filter(item => item.id !== (args as { evaluationId: string }).evaluationId);
+      if (kind === 'already deleted') throw { code: 'not_found' };
+      return;
+    }
+    if (command === 'clear_evaluations') { entries = []; return; }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  await openEvaluationInMain('1');
+  await screen.findByLabelText('Accepted report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('Rust engineer');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Clear all' }) as HTMLButtonElement).disabled).toBe(false));
+  if (kind !== 'all') {
+    fireEvent.click(screen.getByRole('button', { name: 'Delete posting: Rust engineer' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('delete_evaluation', { evaluationId: '1' }));
+    await waitFor(() => expect(screen.queryByText('Rust engineer')).toBeNull());
+    expect(screen.getByText('Other posting')).toBeTruthy();
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+    await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.queryByLabelText('Accepted report')).toBeNull();
+  expect(screen.getByText(/The selected Evaluation was deleted/)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test.each(['single', 'all'])('pending %s deletion blocks conflicting work across navigation and refreshes remounted history', async kind => {
+  let finish!: () => void;
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const loaded = (id: string) => ({ id, posting: id === '1' ? 'First posting' : 'Second posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', snapshots: [], runs: [], documents: [], acceptedReport: report });
+  let entries = ['1', '2'].map(id => ({ ...loaded(id), title: loaded(id).posting, score: 92, recommendation: 'Strong match' }));
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return loaded((args as { evaluation_id: string }).evaluation_id);
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation' || command === 'clear_evaluations') {
+      await new Promise<void>(resolve => { finish = resolve; });
+      entries = kind === 'all' ? [] : entries.filter(item => item.id !== '1'); return;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  await openEvaluationInMain('1');
+  await screen.findByLabelText('Accepted report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('First posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Delete posting: First posting' }) as HTMLButtonElement).disabled).toBe(false));
+  if (kind === 'single') fireEvent.click(screen.getByRole('button', { name: 'Delete posting: First posting' }));
+  else {
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  const second = await screen.findByRole('button', { name: /^Second posting/ });
+  expect((second as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Delete posting: First posting' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  await openEvaluationInMain('2');
+  expect(invoke).not.toHaveBeenCalledWith('load_evaluation', { evaluation_id: '2' });
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('First posting');
+  await act(async () => finish());
+  await waitFor(() => expect(screen.queryByText('First posting')).toBeNull());
+  if (kind === 'all') {
+    await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+    expect(screen.queryByLabelText('Accepted report')).toBeNull();
+    expect(screen.getByText(/The selected Evaluation was deleted/)).toBeTruthy();
+    return;
+  }
+  const remaining = screen.getByRole('button', { name: /^Second posting/ });
+  await waitFor(() => expect((remaining as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(remaining);
+  await screen.findByLabelText('Accepted report');
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Second posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  expect(screen.queryByText(/The selected Evaluation was deleted/)).toBeNull();
+});
+
+test.each(['single', 'all'])('failed %s history deletion keeps entries and allows retry without exposing backend errors', async kind => {
+  window.location.hash = '#/history';
+  let fail = true;
+  let finish!: () => void;
+  let entries = [{ id: '1', title: 'Stored posting', lifecycle: 'failed', createdAt: '2026-09-09T12:00:00Z', score: null, recommendation: null }];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation' || command === 'clear_evaluations') {
+      await new Promise<void>(resolve => { finish = resolve; });
+      if (fail) throw new Error('SECRET');
+      entries = []; return;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText('Stored posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Clear all' }) as HTMLButtonElement).disabled).toBe(false));
+  const remove = () => {
+    if (kind === 'single') fireEvent.click(screen.getByRole('button', { name: 'Delete posting: Stored posting' }));
+    else {
+      fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+    }
+  };
+  remove();
+  for (const name of ['Refresh', 'Reset', 'Clear all', 'Delete posting: Stored posting']) {
+    expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await act(async () => finish());
+  await screen.findByText('History could not be deleted. Check PostgreSQL and try again.');
+  expect(screen.getByText('Stored posting')).toBeTruthy();
+  expect(document.body.textContent).not.toContain('SECRET');
+  fail = false;
+  remove();
+  await act(async () => finish());
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
 });
 
 test('main window loads the Evaluation requested from the history window', async () => {
@@ -853,8 +1043,11 @@ test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back 
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: result.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: page }));
-  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /Older posting/ });
+  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /^Older posting/ });
   expect((blocked as HTMLButtonElement).disabled).toBe(true);
+  if (page === 'Local History') {
+    for (const name of ['Clear all', 'Delete posting: Older posting']) expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
   expect(screen.getByText(/An operation is still running/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: 'Cancel active Run' }));

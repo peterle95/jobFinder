@@ -133,9 +133,9 @@ impl<'a> CommandStore<'a> {
         }
     }
 
-    pub async fn list(&self) -> Result<Vec<EvaluationHistory>, StorageError> {
+    pub async fn list(&self, search: &str) -> Result<Vec<EvaluationHistory>, StorageError> {
         match self {
-            Self::Postgres(pool) => storage::list_evaluations(pool).await,
+            Self::Postgres(pool) => storage::list_evaluations(pool, search).await,
             Self::Session(_) => Ok(vec![]),
         }
     }

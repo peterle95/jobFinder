@@ -664,13 +664,25 @@ async fn load_evaluation(
 
 #[tauri::command]
 async fn list_evaluations(
+    search: Option<String>,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
 ) -> Result<Vec<storage::EvaluationHistory>, storage::StorageError> {
     if store.load().config.is_none() { return Ok(vec![]); }
     let backend = CommandStore::resolve(&store, &session).await?;
-    let result = backend.list().await;
+    let result = backend.list(search.as_deref().unwrap_or("")).await;
     backend.close().await;
+    result
+}
+
+#[tauri::command]
+async fn clear_evaluations(
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<(), storage::StorageError> {
+    let pool = configured_pool(&store, &session).await?;
+    let result = storage::clear_evaluations(&pool).await;
+    pool.close().await;
     result
 }
 
@@ -724,6 +736,7 @@ fn main() {
             load_evaluation,
             list_evaluations,
             delete_evaluation,
+            clear_evaluations,
             remember_qualification,
             list_remembered_qualifications,
             delete_remembered_qualification

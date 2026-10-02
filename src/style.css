@@ -56,8 +56,15 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .status.missing, .status.pending { background: #fff0cb; color: #704800; }
 .sources { margin-bottom: 24px; }
 .history { margin-bottom: 24px; }
-.history .section-heading button { min-height: 36px; padding: 5px 10px; font-size: 12px; }
+.history .section-heading { flex-wrap: wrap; }
+.history-controls { gap: 8px; }
+.history-controls input { width: min(260px, 100%); margin: 0; }
+.history-controls button { padding: 8px 10px; font-size: 12px; }
+.danger-button { color: #8b2917; }
+.history-confirm { margin-top: 16px; padding: 16px; border: 1px solid #d79c91; border-radius: 12px; background: #fff1ed; }
 .history-list { padding: 0; margin: 20px 0 0; list-style: none; display: grid; gap: 8px; }
+.history-list > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.history-delete { display: grid; place-items: center; padding: 10px; }
 .history-entry { width: 100%; min-height: 0; display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; text-align: left; padding: 12px; border-radius: 12px; }
 .history-entry.selected { border-color: #244f9c; background: #e6efff; }
 .history-title { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
