@@ -13,7 +13,7 @@ One attempt to process an Evaluation, retaining its request description, decisio
 _Avoid_: Evaluation attempt, execution
 
 **Generated Document**:
-An editable Markdown CV or cover letter produced for an Evaluation.
+An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
 
 **Criterion**:
