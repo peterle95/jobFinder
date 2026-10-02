@@ -922,6 +922,21 @@ mod tests {
     use sqlx::Executor;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn embedded_history_retains_applied_cv_migrations() {
+        // The cv branch already shipped these migrations to the shared local database.
+        // Retain their versions and exact bytes when switching branches.
+        for (version, checksum) in [
+            (202609300008, "640533e4b08a71c07037b44828cb44a51db23be80c097a257b378df5f0afb383c2eba77748158e1b825c22f20b5eb6ff"),
+            (202610010009, "cad6e6f25b37d95b1a1e216b73aa2c41740dcaf44b626198526386393bf4c8f30b1acf71162e723ff3f10ab1a2d37b51"),
+        ] {
+            let migration = MIGRATOR.iter().find(|migration| migration.version == version)
+                .unwrap_or_else(|| panic!("previously applied migration {version} is missing"));
+            let actual: String = migration.checksum.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(actual, checksum, "previously applied migration {version} was modified");
+        }
+    }
+
     fn snapshot(path: &str, content: &[u8]) -> SnapshotInput {
         SnapshotInput {
             source_path: path.into(),

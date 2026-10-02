@@ -85,6 +85,8 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .quiet-button { min-height: 44px; padding: 8px 12px; font-size: 12px; color: #244f9c; border-color: #bbcee8; background: #ffffffa8; }
 .evaluation-context { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 20px; align-items: start; margin-top: 20px; }
 .evaluation-context > *, .run-card { min-width: 0; }
+.evaluation-context summary { min-height: 44px; padding: 12px 0; cursor: pointer; color: #244f9c; font-weight: 650; }
+.criterion details summary .diagnostic-heading { margin-bottom: 0; }
 .source-context, .run-card { border: 1px solid #d5e1ef; border-radius: 16px; padding: 18px; background: #f9fcff; }
 .source-context > .helper { margin: 8px 0; }
 .source-context .snapshot-list { margin-bottom: 0; background: #edf3fc; color: #34465f; }

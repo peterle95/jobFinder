@@ -507,6 +507,7 @@ function EvaluationApp() {
   const [recalculateBusy, setRecalculateBusy] = useState(false);
   const selectionVersion = useRef(0);
   const diagnosticsVersion = useRef(0);
+  const criteriaListRef = useRef<HTMLUListElement>(null);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
@@ -800,28 +801,31 @@ function EvaluationApp() {
             <p className="notice" role="status">{evalNotice}</p>
             {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
-           {evaluation && <div className="evaluation-context" key={evaluation.id}><section className="source-context" aria-label="Evaluation source snapshots"><h3>Sources used</h3>
+           {evaluation && <div className="evaluation-context" key={`${evaluation.id}-${evaluation.runs.length}`}><details className="source-context" aria-label="Evaluation source snapshots"><summary>Sources used ({evaluation.snapshots.length})</summary>
               <p className="helper">{sessionOnly ? 'Read-only copies held in memory for this session only.' : 'Read-only copies saved with this Evaluation.'}</p>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
-           </section>
-          {evaluation.runs.length ? <section aria-label="Run history"><h3>Evaluation activity</h3><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
+           </details>
+          {evaluation.runs.length ? <details aria-label="Run history"><summary>Evaluation activity ({evaluation.runs.length} {evaluation.runs.length === 1 ? 'Run' : 'Runs'})</summary><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
              <div className="diagnostic-heading"><h4>Run {run.id}</h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
              {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
              {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
              <RunTechnicalDetails run={run} />
-          </li>)}</ul></section> : null}</div>}
+          </li>)}</ul></details> : null}</div>}
         {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
           <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
             <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
                <small>Evaluation {evaluation.lifecycle} - Run {reportRun?.id} {reportRun?.lifecycle} - {reportRun?.model} - {reportRun?.effort}</small></div></div>
-          <h3>Requirements & why they match</h3>
-          <p className="criteria-guide">Each percentage is a requirement’s share of the overall score, not the evaluator’s confidence. Meets earns full points; partially meets earns half; other results earn no points.</p>
+          <details key={`${evaluation.id}-${evaluation.reportRunId}-requirements`}><summary>Requirements & why they match ({evaluation.acceptedReport.criteria.length})</summary>
+          <div className="section-heading"><div>
+          <p className="criteria-guide">Each percentage is a requirement’s share of the overall score, not the evaluator’s confidence. Meets earns full points; partially meets earns half; other results earn no points.</p></div>
+          <div className="actions"><button type="button" className="quiet-button" onClick={() => criteriaListRef.current?.querySelectorAll('details').forEach(d => { d.open = true; })}>Expand all requirements</button>
+          <button type="button" className="quiet-button" onClick={() => criteriaListRef.current?.querySelectorAll('details').forEach(d => { d.open = false; })}>Collapse all requirements</button></div></div>
           <details className="assessment-guide"><summary>How are these results decided?</summary>
             <p>The evaluator compares each requirement by meaning with passages from your CV / career materials and your saved corrections. Equivalent wording can support “Meets”; related but incomplete evidence can support “Partially meets”. An explicit shortfall is “Misses”, contradictory evidence is “Conflicts”, and insufficient evidence is “Unknown”. Your confirmations and exact saved answers take priority; high-confidence equivalent saved corrections are also applied.</p>
             <p>The excerpts below help you review the decision. Previews are selected by matching words, not a separate assessment. The evaluator records a verdict for the full cited passage; it does not identify exactly which part of a requirement is missing.</p>
           </details>
-          <ul className="criteria">{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion">
-            <div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div>
+          <ul className="criteria" ref={criteriaListRef} key={`${evaluation.id}-${evaluation.reportRunId}`}>{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion"><details>
+            <summary><div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div></summary>
             {criterion.qualification ? <>
               <span className="badge">{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</span>
               {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
@@ -835,7 +839,8 @@ function EvaluationApp() {
             <p className="criterion-explanation"><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
             <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? 0.5 : 0)} / {criterion.weight} possible points</strong>.</p>
             {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <EvidencePassage key={position} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
-          </li>)}</ul>
+          </details></li>)}</ul>
+          </details>
           {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts]].map(([heading, items]) => (
             (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
               <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}
