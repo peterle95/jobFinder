@@ -563,6 +563,7 @@ function EvaluationApp() {
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
+  const [documentGenerating, setDocumentGenerating] = useState(false);
   const [historyDeleteBusy, setHistoryDeleteBusy] = useState(false);
   const historyDeletion = useRef(false);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -773,10 +774,10 @@ function EvaluationApp() {
   async function generateDocuments(kinds: GeneratedDocument['kind'][], replaceExisting = false) {
     if (!evaluation) return;
     setDocumentBusy(true);
+    setDocumentGenerating(true);
     setDocumentNotice(replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
-      const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation.id, kinds, replaceExisting } });
-      setEvaluation(previous => previous?.id === evaluation.id ? {
+      const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation.id, kinds, replaceExisting } });      setEvaluation(previous => previous?.id === evaluation.id ? {
         ...previous,
         documents: [...previous.documents.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents],
       } : previous);
@@ -791,11 +792,20 @@ function EvaluationApp() {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setReplaceKinds([]);
         setDocumentNotice('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
+      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
+        setReplaceKinds([]);
+        setDocumentNotice('Document generation cancelled. Existing content remains unchanged.');
       } else if (!replaceExisting) {
         setReplaceKinds(kinds);
         setDocumentNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
       } else setDocumentNotice('Generated Documents could not be replaced. Existing content remains unchanged.');
-    } finally { setDocumentBusy(false); }
+    } finally { setDocumentBusy(false); setDocumentGenerating(false); }
+  }
+
+  async function cancelDocuments() {
+    setDocumentNotice('Cancelling document generation...');
+    try { await invoke('cancel_active_evaluation'); }
+    catch { setDocumentNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
   }
 
   async function saveDocument(document: GeneratedDocument) {
@@ -928,7 +938,8 @@ function EvaluationApp() {
               {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
               <div className="actions" title={documentGate}><button type="button" aria-describedby={documentGate ? 'document-gate' : undefined} title={documentGate} onClick={() => void generateDocuments(['cv'])} disabled={!!documentGate || !desktop || workBusy}>Generate CV</button>
                 <button type="button" title={documentGate} onClick={() => void generateDocuments(['cover_letter'])} disabled={!!documentGate || !desktop || workBusy}>Generate cover letter</button>
-                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!!documentGate || !desktop || workBusy}>Generate both</button></div>
+                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!!documentGate || !desktop || workBusy}>Generate both</button>
+                {documentGenerating && <button type="button" onClick={() => void cancelDocuments()} disabled={!desktop}>Cancel generation</button>}</div>
              {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
                 <button type="button" title={documentGate} onClick={() => void generateDocuments(replaceKinds, true)} disabled={!!documentGate || !desktop || workBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
              {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}

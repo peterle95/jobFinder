@@ -795,6 +795,34 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
   expect(screen.getByText('Cancelling the active Run...')).toBeTruthy();
 });
 
+test('exposes cancellation while Generated Documents are active', async () => {
+  const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '60', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '61', createdAt: 'now',
+    snapshots: [], runs: [{ id: '61', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  let rejectGeneration: (error: unknown) => void = () => {};
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') return new Promise((_, reject) => { rejectGeneration = reject; });
+    if (command === 'cancel_active_evaluation') return undefined;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByRole('button', { name: 'Generate CV' });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel generation' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
+  expect(screen.getByText('Cancelling document generation...')).toBeTruthy();
+  rejectGeneration({ code: 'cancelled', message: 'Document generation was cancelled.' });
+  await screen.findByText('Document generation cancelled. Existing content remains unchanged.');
+  expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Cancel generation' })).toBeNull();
+});
+
 test('does not report a failed save when only the subsequent checks fail', async () => {
   window.location.hash = '#/settings';
   render(<App />);

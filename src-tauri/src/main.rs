@@ -48,7 +48,7 @@ impl ActiveRuns {
         if active.is_some() {
             return Err(storage::StorageError {
                 code: "conflict",
-                message: "Another Evaluation Run is already active. Cancel it or wait for its terminal outcome before starting another.",
+                message: "Another operation is already active. Cancel it or wait for its terminal outcome before starting another.",
             });
         }
         let (sender, receiver) = watch::channel(false);
@@ -458,7 +458,7 @@ fn cancel_active_evaluation(
     } else {
         Err(storage::StorageError {
             code: "not_found",
-            message: "No active Evaluation Run is available to cancel.",
+            message: "No active operation is available to cancel.",
         })
     }
 }
@@ -536,6 +536,7 @@ async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
+    active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
     if opencode::diagnostic().await.status != "ready" {
         return Err(storage::StorageError { code: "opencode_unavailable", message: "Connect OpenCode to generate documents" });
@@ -548,7 +549,14 @@ async fn generate_documents(
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    let pool = configured_pool(&store, &session).await?;
+    let cancellation = active_runs.begin()?;
+    let pool = match configured_pool(&store, &session).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            active_runs.finish();
+            return Err(error);
+        }
+    };
     let result = async {
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
         let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
@@ -585,7 +593,8 @@ async fn generate_documents(
             &kinds,
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result = opencode::run_trusted(&config, &prompt, None, identities, None, |_| {}).await;
+        let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+        let completed_without_cancellation = active_runs.complete();
         let cleanup = temporary.close();
         if cleanup.is_err() {
             return Err(storage::StorageError {
@@ -593,10 +602,22 @@ async fn generate_documents(
                 message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
             });
         }
+        if !completed_without_cancellation {
+            return Err(storage::StorageError {
+                code: "cancelled",
+                message: "Document generation was cancelled. Existing content remains unchanged.",
+            });
+        }
         let output = run_result.map_err(|_| storage::StorageError {
             code: "invalid",
             message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
         })?;
+        if output.lifecycle == "cancelled" {
+            return Err(storage::StorageError {
+                code: "cancelled",
+                message: "Document generation was cancelled. Existing content remains unchanged.",
+            });
+        }
         if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
             return Err(storage::StorageError {
                 code: "opencode_unavailable",
@@ -631,6 +652,11 @@ async fn generate_documents(
         .await
     }
     .await;
+    // Early validation failures return before complete(); release the slot.
+    // After a Run, complete() already cleared it so this is a no-op.
+    if result.is_err() {
+        active_runs.finish();
+    }
     pool.close().await;
     result
 }
