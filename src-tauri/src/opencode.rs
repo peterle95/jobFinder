@@ -14,7 +14,7 @@ use tokio::{
 };
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
-pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v1";
+pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v2";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
@@ -633,6 +633,10 @@ async fn compatibility(
 }
 
 pub async fn diagnostic() -> Diagnostic {
+    #[cfg(test)]
+    if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
+        return Diagnostic { id: "opencode", status: if mode == "missing" { "missing" } else { "ready" }, message: "OpenCode test adapter." };
+    }
     let Some(executable) = executable().await else {
         return Diagnostic {
             id: "opencode",
@@ -665,8 +669,10 @@ pub async fn diagnostic() -> Diagnostic {
 }
 
 /// Fixed prompt for Generated Documents. It passes a compact accepted-report
-/// summary and frozen relative filenames; OpenCode must read only the
-/// temporary frozen files and return Markdown in the document envelope.
+/// summary (score, recommendation, strengths, and per-criterion title, weight,
+/// status, rationale, and qualification verdict) plus frozen relative
+/// filenames; OpenCode must read only the temporary frozen files and return
+/// Markdown in the document envelope.
 pub fn documents_prompt(
     posting: &str,
     accepted_report: &Value,
@@ -674,17 +680,31 @@ pub fn documents_prompt(
     sources: &[(String, String)],
     kinds: &[String],
 ) -> String {
+    let criteria = accepted_report
+        .get("criteria")
+        .and_then(Value::as_array)
+        .map(|criteria| {
+            criteria
+                .iter()
+                .map(|criterion| {
+                    serde_json::json!({
+                        "title": criterion.get("title"),
+                        "weight": criterion.get("weight"),
+                        "status": criterion.get("status"),
+                        "rationale": criterion.get("rationale"),
+                        "qualification": criterion.get("qualification"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
     let accepted_report = serde_json::json!({
         "score": accepted_report.get("score"),
         "recommendation": accepted_report.get("recommendation"),
         "strengths": accepted_report.get("strengths"),
-        "gaps": accepted_report.get("gaps"),
-        "uncertainty": accepted_report.get("uncertainty"),
-        "conflicts": accepted_report.get("conflicts"),
-        "actions": accepted_report.get("actions"),
+        "criteria": criteria,
     });
     let mut prompt = String::from(
-        "Generate application documents from the accepted Evaluation. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
+        "Generate tailored application documents from the accepted Evaluation for THIS posting; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Foreground evidence for high-weight meets and partially_meets criteria first (weight descending; confirmed have before partially-have), mirroring posting language only where frozen evidence supports it. Silently omit have-not, misses, conflicts, and unknown items from the CV; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
     );
     prompt.push_str("Prompt version: ");
     prompt.push_str(DOCUMENTS_PROMPT_VERSION);
@@ -1613,7 +1633,14 @@ mod tests {
             &json!({
                 "score": 100,
                 "recommendation": "Strong match",
-                "criteria": [{ "evidence": [{ "source": source_path }] }],
+                "criteria": [{
+                    "title": "Rust delivery",
+                    "weight": 60,
+                    "status": "meets",
+                    "rationale": "Built and shipped Rust services.",
+                    "qualification": { "statement": "Shipped Rust services", "verdict": "have", "source": "confirmed_by_you" },
+                    "evidence": [{ "source": source_path, "excerpt": "must not leak into prompt" }]
+                }],
                 "strengths": ["Relevant delivery"],
                 "gaps": [],
                 "uncertainty": [],
@@ -1631,7 +1658,18 @@ mod tests {
         assert!(prompt.contains("Do not include report"));
         assert!(!prompt.contains(source_path));
         assert!(prompt.contains("snapshot-0.bin"));
-        assert!(!prompt.contains("\"criteria\""));
-        assert!(!prompt.contains("\"source\""));
+        // Tailored grounding: compact criteria + qualification verdicts travel,
+        // raw evidence excerpts and source paths stay out (model reads frozen files).
+        assert!(prompt.contains("\"criteria\""));
+        assert!(prompt.contains("Rust delivery"));
+        assert!(prompt.contains("\"qualification\""));
+        assert!(!prompt.contains("\"evidence\""));
+        assert!(!prompt.contains("must not leak into prompt"));
+        // Agreed tailoring rules are visible to the model.
+        assert!(prompt.contains("do not produce a generic CV"));
+        assert!(prompt.contains("traceable"));
+        assert!(prompt.contains("never invent"));
+        assert!(prompt.contains("single-column"));
+        assert!(prompt.contains("documents.v2"));
     }
 }

@@ -13,7 +13,7 @@ One attempt to process an Evaluation, retaining its request description, decisio
 _Avoid_: Evaluation attempt, execution
 
 **Generated Document**:
-An editable Markdown CV or cover letter produced for an Evaluation.
+An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
 
 **Criterion**:
@@ -37,5 +37,5 @@ A per-item have / partially-have / have-not verdict the user records on an Uncer
 _Avoid_: Vote, acknowledgement
 
 **Remembered Qualification**:
-A persisted Confirmation (normalized statement, have / partially-have / have-not, timestamp) that future Evaluations can match by exact or confidently equivalent meaning, retaining the supporting statement in the report. Unresolved related statements can be suggested for confirmation. Latest verdict for the same normalized statement wins; no verdict history is kept.
+A persisted Confirmation describing a qualification and the user's Have / Partially have / Have not verdict, reusable in later Evaluations with its original statement retained. Equivalent or broader positive qualifications may support all or part of a requirement together with other positive qualifications, without changing their saved verdicts; latest verdict for the same statement wins.
 _Avoid_: Memory, profile, preference

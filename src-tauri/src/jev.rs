@@ -6,12 +6,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
 use tokio::sync::watch;
 
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+const MAX_REQUEST: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
-// ponytail: 47-question batches succeed, 150+ fail; split instead of tuning the server.
+// Token-limit rejections are split further; question count alone cannot bound tokens.
 const MAX_QUESTIONS_PER_REQUEST: usize = 50;
 
 #[derive(Clone, Serialize)]
@@ -85,8 +86,9 @@ pub fn validate(bytes: &[u8], batch: &Batch) -> Result<Response, &'static str> {
                 .probabilities
                 .values()
                 .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-            // ponytail: 2-decimal rounding can drift sum by ~0.01; scoring uses choice/confidence only.
-            || (answer.probabilities.values().sum::<f64>() - 1.0).abs() > 0.011
+            // Each two-decimal probability can drift by 0.005, including in larger memory groups.
+            || (answer.probabilities.values().sum::<f64>() - 1.0).abs()
+                > (0.005 * question.criteria.len() as f64).max(0.011)
             || answer
                 .probabilities
                 .values()
@@ -106,7 +108,7 @@ async fn request(
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     let body = serde_json::to_vec(batch).map_err(|_| ("invalid", None))?;
     // Bounded serialized payload, including repeated per-question retrieval.
-    if body.len() > 2 * 1024 * 1024 {
+    if body.len() > MAX_REQUEST {
         return Err(("request_overflow", None));
     }
     for attempt in 0..=3u32 {
@@ -118,7 +120,8 @@ async fn request(
             .send()
             .await
             .map_err(|_| ("unavailable", None))?;
-        match response.status().as_u16() {
+        let status = response.status().as_u16();
+        match status {
             401 => return Err(("invalid_key", None)),
             422 => return Err(("invalid_request", None)),
             429 | 529 if attempt < 3 => {
@@ -134,7 +137,7 @@ async fn request(
                 .await;
                 continue;
             }
-            200 => {}
+            200 | 400 => {}
             _ => return Err(("unavailable", None)),
         }
         if response
@@ -153,6 +156,11 @@ async fn request(
                 return Err(("response_overflow", None));
             }
             bytes.extend_from_slice(&chunk);
+        }
+        if status == 400 {
+            let token_limit = serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|error| error["detail"]["error_type"] == "max_tokens_exceeded");
+            return Err((if token_limit { "request_overflow" } else { "invalid_request" }, None));
         }
         let response =
             validate(&bytes, batch).map_err(|reason| (reason, Some(bytes)))?;
@@ -196,8 +204,14 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
                 if mode == "classification_mix" { "unknown" } else { "meets" }.to_owned()
             } else if q.criteria.contains_key("explicit") {
                 "unknown".into()
-            } else if q.criteria.contains_key("applies") {
-                if mode == "semantic_memory" { "applies" } else { "unknown" }.into()
+            } else if q.instructions["memory_id"].is_string() {
+                if q.criteria.contains_key("equivalent") {
+                    if mode == "semantic_memory" { "equivalent" } else { "different" }
+                } else if mode == "semantic_memory" && !id.ends_with("_partial") { "applies" } else { "unknown" }.into()
+            } else if q.criteria.contains_key("covered") {
+                "covered".into()
+            } else if let Some(ids) = q.instructions["memory_ids"].as_array() {
+                if mode == "semantic_memory" { ids[0].as_str().unwrap() } else { "unknown" }.into()
             } else {
                 q.criteria
                     .keys()
@@ -234,40 +248,82 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
 
 async fn decide(
     client: &reqwest::Client,
+    endpoint: &str,
     key: &str,
     batch: &Batch,
     mode: Option<&str>,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     match mode {
         Some(mode) => fake(batch, mode),
-        None => request(client, ENDPOINT, key, batch).await,
+        None => request(client, endpoint, key, batch).await,
     }
+}
+
+fn scoped_batch(batch: &Batch, ids: &[String]) -> Batch {
+    let questions: BTreeMap<_, _> = ids
+        .iter()
+        .map(|id| (id.clone(), batch.questions[id].clone()))
+        .collect();
+    let mut state = batch.state.clone();
+    for (field, references) in [
+        ("posting_segments", &["segment_id", "requirement_id"][..]),
+        ("career_chunks", &["chunk_id"][..]),
+        ("saved_qualifications", &["memory_ids", "memory_id"][..]),
+    ] {
+        let referenced = questions.values().flat_map(|question| references.iter().flat_map(move |name| {
+            let reference = &question.instructions[*name];
+            reference.as_str().into_iter()
+                .chain(reference.as_array().into_iter().flatten().filter_map(Value::as_str))
+        })).collect::<BTreeSet<_>>();
+        if let Some(entries) = state.get_mut(field).and_then(Value::as_object_mut) {
+            entries.retain(|id, _| referenced.contains(id.as_str()));
+        }
+    }
+    Batch { state, model: batch.model.clone(), questions }
+}
+
+fn request_batches(batch: &Batch) -> Result<Vec<Batch>, &'static str> {
+    if batch.questions.is_empty() { return Ok(vec![batch.clone()]); }
+    let ids = batch.questions.keys().cloned().collect::<Vec<_>>();
+    let mut pending = ids.chunks(MAX_QUESTIONS_PER_REQUEST).map(|ids| ids.to_vec()).rev().collect::<Vec<_>>();
+    let mut batches = Vec::new();
+    while let Some(ids) = pending.pop() {
+        let sub = scoped_batch(batch, &ids);
+        if serde_json::to_vec(&sub).map_err(|_| "invalid")?.len() > MAX_REQUEST {
+            if ids.len() == 1 { return Err("request_overflow"); }
+            let (first, second) = ids.split_at(ids.len() / 2);
+            pending.push(second.to_vec());
+            pending.push(first.to_vec());
+        } else {
+            batches.push(sub);
+        }
+    }
+    Ok(batches)
 }
 
 async fn decide_batched(
     client: &reqwest::Client,
+    endpoint: &str,
     key: &str,
     batch: &Batch,
     mode: Option<&str>,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
-    if batch.questions.len() <= MAX_QUESTIONS_PER_REQUEST {
-        return decide(client, key, batch, mode).await;
-    }
-    let ids: Vec<String> = batch.questions.keys().cloned().collect();
     let mut answers = BTreeMap::new();
     let mut usage: BTreeMap<String, u64> = BTreeMap::new();
     let mut model: Option<String> = None;
-    for chunk in ids.chunks(MAX_QUESTIONS_PER_REQUEST) {
-        let questions = chunk
-            .iter()
-            .map(|id| (id.clone(), batch.questions[id].clone()))
-            .collect();
-        let sub = Batch {
-            state: batch.state.clone(),
-            model: batch.model.clone(),
-            questions,
+    let mut pending = request_batches(batch).map_err(|reason| (reason, None))?
+        .into_iter().rev().collect::<Vec<_>>();
+    while let Some(sub) = pending.pop() {
+        let response = match decide(client, endpoint, key, &sub, mode).await {
+            Err(("request_overflow", _)) if sub.questions.len() > 1 => {
+                let ids = sub.questions.keys().cloned().collect::<Vec<_>>();
+                let (first, second) = ids.split_at(ids.len() / 2);
+                pending.push(scoped_batch(&sub, second));
+                pending.push(scoped_batch(&sub, first));
+                continue;
+            }
+            result => result?,
         };
-        let response = decide(client, key, &sub, mode).await?;
         model.get_or_insert(response.model);
         answers.extend(response.answers);
         for (k, v) in response.usage {
@@ -377,6 +433,7 @@ where
         if !requirements.is_empty() {
             let response = match decide_batched(
                 &client,
+                ENDPOINT,
                 &key,
                 &evaluation::classification(&requirements),
                 mode.as_deref(),
@@ -407,8 +464,11 @@ where
                 activity: "classified",
             }));
             let batch = evaluation::matching(&requirements, &classes, &chunks, remembered);
+            if batch.state["saved_qualifications"].as_object().is_some_and(|entries| !entries.is_empty()) {
+                diagnostics.push(RunDiagnostic { stream: "qualification_profile", content: serde_json::to_vec(&batch.state["saved_qualifications"]).unwrap() });
+            }
             if !batch.questions.is_empty() {
-                let response = match decide_batched(&client, &key, &batch, mode.as_deref()).await
+                let response = match decide_batched(&client, ENDPOINT, &key, &batch, mode.as_deref()).await
                 {
                     Ok(response) => response,
                     Err((reason, raw)) => {
@@ -431,6 +491,24 @@ where
                     timestamp: 0,
                     activity: "matched",
                 }));
+            }
+            // ID discovery is not applicability confidence. Verify sources independently,
+            // then compose only verified positive components when a compound needs them.
+            for compose in [false, true] {
+                let batch = if compose {
+                    evaluation::qualification_composition(&requirements, &classes, remembered, &matches)
+                } else {
+                    evaluation::qualification_verification(&requirements, &classes, remembered, &matches)
+                };
+                if batch.questions.is_empty() { continue; }
+                let response = decide_batched(&client, ENDPOINT, &key, &batch, mode.as_deref()).await
+                    .map_err(|(reason, raw)| {
+                        if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: "jev", content: bytes }); }
+                        reason
+                    })?;
+                diagnostics.push(RunDiagnostic { stream: "jev", content: serde_json::to_vec(&response).unwrap() });
+                model = response.model;
+                matches.extend(response.answers);
             }
         }
         let report =
@@ -547,11 +625,18 @@ mod tests {
         body: String,
         declared_length: Option<usize>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        server_replies(statuses.into_iter().map(|status| (status, body.clone())).collect(), declared_length).await
+    }
+
+    async fn server_replies(
+        replies: Vec<(u16, String)>,
+        declared_length: Option<usize>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for status in statuses {
+            for (status, body) in replies {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 loop {
@@ -594,6 +679,7 @@ mod tests {
             (vec![429, 529, 200], None),
             (vec![429; 4], Some("unavailable")),
             (vec![401], Some("invalid_key")),
+            (vec![400], Some("invalid_request")),
             (vec![422], Some("invalid_request")),
             (vec![500], Some("unavailable")),
         ] {
@@ -653,6 +739,109 @@ mod tests {
         assert!(validate(&serde_json::to_vec(&value).unwrap(), &batch()).is_ok());
     }
 
+    #[tokio::test]
+    async fn provider_token_limit_splits_matching_and_keeps_all_decisions() {
+        use crate::storage::QualificationVerdict::PartiallyHave;
+        let requirements = evaluation::requirements("Strong English communication skills");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+            content: b"English proficiency".to_vec(), byte_length: 19, modified_unix_ms: None }];
+        let (chunks, _) = evaluation::chunks(&snapshots);
+        let remembered = (0..96).map(|index| (format!("saved qualification {index}"), PartiallyHave)).collect();
+        let batch = evaluation::matching(&requirements, &classes, &chunks, &remembered);
+        let ids = batch.questions.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(ids.len(), 4);
+        // Live Jev's HTTP 400 token-limit envelope, not an option-count rejection.
+        let limit = json!({"detail": {"error_type": "max_tokens_exceeded"}}).to_string();
+        let mut replies = vec![(400, limit.clone())];
+        for pair in ids.chunks(2) {
+            replies.push((400, limit.clone()));
+            for id in pair {
+                let sub = scoped_batch(&batch, std::slice::from_ref(id));
+                let mut response = fake(&sub, "semantic_memory").unwrap();
+                response.usage = BTreeMap::from([("input_tokens".into(), 10), ("output_tokens".into(), 4)]);
+                replies.push((200, serde_json::to_string(&response).unwrap()));
+            }
+        }
+        let (url, task) = server_replies(replies, None).await;
+        let merged = decide_batched(&client().unwrap(), &url, "test-key", &batch, None).await.unwrap();
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(merged.answers.keys().cloned().collect::<Vec<_>>(), ids);
+        assert_eq!(merged.usage["input_tokens"], 40);
+        assert_eq!(merged.usage["output_tokens"], 16);
+        for request in requests {
+            let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let sent_ids = sent["questions"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            assert_eq!(sent, serde_json::to_value(scoped_batch(&batch, &sent_ids)).unwrap());
+        }
+        let mut answers = merged.answers;
+        let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &answers);
+        answers.extend(fake(&verification, "semantic_memory").unwrap().answers);
+        let report = evaluation::build_report_with_qualifications(&requirements, &chunks, &classes,
+            &answers, false, &remembered, &BTreeMap::new()).unwrap();
+        assert_eq!(report["criteria"][0]["qualification"]["verdict"], "partially_have");
+        assert_eq!(report["score"], 50);
+        // A single oversized question and unrelated client errors must terminate, not fan out.
+        for (status, body, reason) in [(400, limit, "request_overflow"),
+            (400, json!({"detail": {"error_type": "invalid_question"}}).to_string(), "invalid_request")] {
+            let (url, server) = server(vec![status], body, None).await;
+            let sub = scoped_batch(&batch, &ids[..if reason == "request_overflow" { 1 } else { 2 }]);
+            let (actual, raw) = decide_batched(&client().unwrap(), &url, "test-key", &sub, None).await.unwrap_err();
+            assert_eq!(actual, reason);
+            assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_recall_pattern_survives_transport_verification_composition_and_report_acceptance() {
+        use crate::storage::QualificationVerdict::Have;
+        let requirements = evaluation::requirements("Experience with Python and AWS");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let remembered = BTreeMap::from([("aws experience".into(), Have), ("python programming experience".into(), Have)]);
+        let discovery = evaluation::matching(&requirements, &classes, &[], &remembered);
+        let mut selected = fake(&discovery, "semantic_memory").unwrap();
+        selected.answers.get_mut("r0_memory0").unwrap().confidence = 0.50;
+        let selected_wire = serde_json::to_string(&selected).unwrap();
+        let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &selected.answers);
+        let mut verified = fake(&verification, "success").unwrap();
+        for (id, a) in &mut verified.answers {
+            // Captured live pattern: neither source alone covers Python AND AWS;
+            // each supports a component. The selector's confidence is not evidence.
+            a.choice = if id.ends_with("_partial") { "applies" } else { "unknown" }.into();
+            a.confidence = 0.95;
+            for (key, p) in &mut a.probabilities { *p = if key == &a.choice { 1.0 } else { 0.0 }; }
+        }
+        let verified_wire = serde_json::to_string(&verified).unwrap();
+        let mut all = selected.answers;
+        all.extend(verified.answers);
+        let composition = evaluation::qualification_composition(&requirements, &classes, &remembered, &all);
+        let composed = fake(&composition, "success").unwrap();
+        let (url, server) = server_replies(vec![
+            (200, selected_wire),
+            (200, verified_wire),
+            (200, serde_json::to_string(&composed).unwrap()),
+        ], None).await;
+        let client = client().unwrap();
+        let mut answers = decide_batched(&client, &url, "test-key", &discovery, None).await.unwrap().answers;
+        let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &answers);
+        answers.extend(decide_batched(&client, &url, "test-key", &verification, None).await.unwrap().answers);
+        let composition = evaluation::qualification_composition(&requirements, &classes, &remembered, &answers);
+        answers.extend(decide_batched(&client, &url, "test-key", &composition, None).await.unwrap().answers);
+        let sent = server.await.unwrap().into_iter().map(|r| serde_json::from_str::<Value>(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect::<Vec<_>>();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["state"]["saved_qualifications"]["m0"]["statement"], "aws experience");
+        assert!(sent[1]["state"]["saved_qualifications"]["m0"].get("verdict").is_none());
+        assert!(sent[1]["questions"]["r0_memory0_m0"]["instructions"]["question"].as_str().unwrap().contains("state.saved_qualifications.m0.statement"));
+        assert_eq!(sent[2]["questions"]["r0_memory_resolve"]["instructions"]["memory_ids"], json!(["m0", "m1"]));
+        let report = evaluation::build_report_with_qualifications(&requirements, &[], &classes, &answers, false, &remembered, &BTreeMap::new()).unwrap();
+        assert_eq!(report["criteria"][0]["status"], "meets");
+        assert_eq!(report["criteria"][0]["qualification"]["supportingQualifications"].as_array().unwrap().len(), 2);
+        assert!(evaluation::normalize_accepted_report(&report, &[]).is_some());
+        assert_eq!(report["score"], 100);
+    }
+
     #[test]
     fn extra_envelope_fields_and_rounding_drift_do_not_reject_valid_decisions() {
         let mut value = response();
@@ -660,6 +849,53 @@ mod tests {
         value["answers"]["r0"]["reasoning"] = json!("extra forward-compat field");
         value["answers"]["r0"]["probabilities"] = json!({"meets": 0.66, "unknown": 0.33});
         assert!(validate(&serde_json::to_vec(&value).unwrap(), &batch()).is_ok());
+    }
+
+    #[test]
+    fn rounded_probabilities_support_full_saved_qualification_groups() {
+        let requirements = evaluation::requirements("Strong English communication skills");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let remembered = (0..32).map(|index| (format!("saved qualification {index}"), crate::storage::QualificationVerdict::Have)).collect();
+        let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
+        let mut response = fake(&batch, "semantic_memory").unwrap();
+        // With 34 options, small non-selected probabilities can all round to zero.
+        response.answers.get_mut("r0_memory0").unwrap().probabilities.insert("m0".into(), 0.90);
+        assert!(validate(&serde_json::to_vec(&response).unwrap(), &batch).is_ok());
+        response.answers.get_mut("r0_memory0").unwrap().probabilities.insert("m0".into(), 0.50);
+        assert!(validate(&serde_json::to_vec(&response).unwrap(), &batch).is_err());
+    }
+
+    #[tokio::test]
+    async fn large_saved_profiles_split_by_bytes_without_dropping_statements() {
+        let requirements = evaluation::requirements("Strong English communication skills");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let remembered = (0..320).map(|index|
+            (format!("saved qualification {index} {}", "word ".repeat(1590)), crate::storage::QualificationVerdict::PartiallyHave)
+        ).collect::<BTreeMap<_, _>>();
+        let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
+        assert!(batch.questions.len() < MAX_QUESTIONS_PER_REQUEST);
+        assert!(serde_json::to_vec(&batch).unwrap().len() > MAX_REQUEST);
+        let batches = request_batches(&batch).unwrap();
+        assert!(batches.len() > 1);
+        let mut sent = BTreeSet::new();
+        for sub in &batches {
+            assert!(sub.questions.len() <= MAX_QUESTIONS_PER_REQUEST);
+            assert!(serde_json::to_vec(sub).unwrap().len() <= MAX_REQUEST);
+            let referenced = sub.questions.values().flat_map(|q| q.instructions["memory_ids"].as_array().unwrap())
+                .map(|id| id.as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+            assert_eq!(sub.state["saved_qualifications"].as_object().unwrap().keys().cloned().collect::<BTreeSet<_>>(), referenced);
+            sent.extend(referenced);
+        }
+        assert_eq!(sent.len(), remembered.len());
+        let merged = decide_batched(&client().unwrap(), ENDPOINT, "", &batch, Some("semantic_memory")).await.unwrap();
+        assert_eq!(merged.answers.len(), batch.questions.len());
+        let mut answers = merged.answers;
+        let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &answers);
+        answers.extend(decide_batched(&client().unwrap(), ENDPOINT, "", &verification, Some("semantic_memory")).await.unwrap().answers);
+        let report = evaluation::build_report_with_qualifications(&requirements, &[], &classes, &answers,
+            false, &remembered, &BTreeMap::new()).unwrap();
+        assert_eq!(report["criteria"][0]["qualification"]["verdict"], "partially_have");
+        assert_eq!(report["score"], 50);
     }
 
     #[tokio::test]
@@ -680,7 +916,7 @@ mod tests {
             model: "jev-latest".into(),
             questions,
         };
-        let merged = decide_batched(&client, "", &batch, Some("success"))
+        let merged = decide_batched(&client, ENDPOINT, "", &batch, Some("success"))
             .await
             .unwrap();
         assert_eq!(merged.answers.len(), MAX_QUESTIONS_PER_REQUEST + 10);
@@ -805,7 +1041,7 @@ mod tests {
         let (_sender, receiver) = watch::channel(false);
         let plain = evaluate_with_mode("Requirements:\nGerman B2 certification", &[], &BTreeMap::new(), None, receiver,
             |_| {}, Some("success".into())).await;
-        assert_eq!(suggested.diagnostics.len(), plain.diagnostics.len() + 1);
+        assert_eq!(suggested.diagnostics.len(), plain.diagnostics.len() + 2);
         for (before, after) in plain.diagnostics.iter().zip(&suggested.diagnostics) {
             assert_eq!(before.stream, after.stream);
             assert_eq!(before.content, after.content);
@@ -814,20 +1050,27 @@ mod tests {
 
     #[tokio::test]
     async fn semantic_corrections_reach_matching_and_saved_reports() {
-        use crate::storage::QualificationVerdict::Have;
+        use crate::storage::QualificationVerdict::{Have, HaveNot, PartiallyHave};
         let statement = "professional working proficiency in english";
-        let remembered = BTreeMap::from([(statement.into(), Have)]);
-        let (_sender, receiver) = watch::channel(false);
-        let result = evaluate_with_mode("Requirements:\nStrong English communication skills", &[],
-            &remembered, None, receiver, |_| {}, Some("semantic_memory".into())).await;
-        assert_eq!(result.lifecycle, "completed");
-        let report = result.report.unwrap();
-        assert_eq!(report["criteria"][0]["status"], "meets");
-        assert_eq!(report["criteria"][0]["qualification"]["statement"], statement);
-        assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
-        assert_eq!(report["score"], 100);
-        let matching: Value = serde_json::from_slice(&result.diagnostics.last().unwrap().content).unwrap();
-        assert_eq!(matching["answers"]["r0_m0"]["choice"], "applies");
+        for (verdict, status, score) in [(Have, "meets", 100), (PartiallyHave, "partially_meets", 50), (HaveNot, "misses", 0)] {
+            let remembered = BTreeMap::from([(statement.into(), verdict)]);
+            let (_sender, receiver) = watch::channel(false);
+            let result = evaluate_with_mode("Requirements:\nStrong English communication skills", &[],
+                &remembered, None, receiver, |_| {}, Some("semantic_memory".into())).await;
+            assert_eq!(result.lifecycle, "completed");
+            let report = result.report.unwrap();
+            assert_eq!(report["criteria"][0]["status"], status);
+            assert_eq!(report["criteria"][0]["qualification"]["statement"], statement);
+            assert_eq!(report["criteria"][0]["qualification"]["verdict"], json!(verdict));
+            assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
+            assert_eq!(report["score"], score);
+            let matching: Value = serde_json::from_slice(&result.diagnostics.iter().find(|d| d.stream == "jev" &&
+                serde_json::from_slice::<Value>(&d.content).unwrap()["answers"].get("r0_memory0").is_some()).unwrap().content).unwrap();
+            assert_eq!(matching["answers"]["r0_memory0"]["choice"], "m0");
+            let profile: Value = serde_json::from_slice(&result.diagnostics.iter().find(|d| d.stream == "qualification_profile").unwrap().content).unwrap();
+            assert_eq!(profile["m0"]["statement"], statement);
+            assert_eq!(profile["m0"]["verdict"], json!(verdict));
+        }
     }
 
     #[tokio::test]

@@ -420,25 +420,26 @@ test('a stale Evaluation load never overwrites a newer selection', async () => {
   expect(screen.queryByText('First report')).toBeNull();
 });
 
-test('starts a Jev Evaluation with OpenCode missing and renders the accepted report with provenance', async () => {
+test('submits a full session report without Postgres, keeps provenance on retry, and drops it on remount', async () => {
   const report = {
     score: 100, recommendation: 'Strong match',
     criteria: [{ title: 'Relevant experience', weight: 100, status: 'meets', rationale: 'The frozen source supports the requirement.',
       evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Frozen excerpt.', url: null }] }],
     strengths: ['Relevant experience'], gaps: [], uncertainty: [], conflicts: [], actions: ['Confirm scope in interview'], sources: [],
   };
-  const evaluation = { id: '1', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, createdAt: 'now',
+  const evaluation = { id: 'session-evaluation', posting: 'Senior engineer posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: 'session-run-1', createdAt: 'now',
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
-    runs: [{ id: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+    runs: [{ id: 'session-run-1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
-    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: '2', priorRunId: '1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: 'session-run-2', priorRunId: 'session-run-1', lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision', diagnostics: [] }] };
+    if (command === 'list_evaluations') return [];
     if (command === 'generate_documents') throw { code: 'opencode_unavailable', message: 'SECRET must not render' };
     throw new Error('Unexpected command');
   });
-  render(<App />);
+  const view = render(<App />);
   expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
   expect(screen.queryByText('Job posting')).toBeNull();
@@ -454,19 +455,41 @@ test('starts a Jev Evaluation with OpenCode missing and renders the accepted rep
   expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
+  expect(screen.getByText('Read-only copies held in memory for this session only.')).toBeTruthy();
+  expect(screen.getByText(/Session work is discarded on restart\./)).toBeTruthy();
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
     });
     fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
-      evaluation_id: '1', prior_run_id: '1', timeout_ms: null, on_event: {},
+      evaluation_id: 'session-evaluation', prior_run_id: 'session-run-1', timeout_ms: null, on_event: {},
     }));
-    expect(await screen.findByText(/retries Run 1/)).toBeTruthy();
+    expect(await screen.findByText(/retries Run session-run-1/)).toBeTruthy();
+    expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-    expect(await screen.findByText('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
+    expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
     expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
     expect(document.body.textContent).not.toContain('SECRET');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+    await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+    expect(screen.getByText('Strong match')).toBeTruthy();
+    expect(screen.getAllByText('Frozen excerpt.')).toHaveLength(2);
+
+    view.unmount();
+    render(<App />);
+    await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+    expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+    expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+    await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
   });
 
 test('explains requirement weights and verdicts with readable previews and intact source context', async () => {
@@ -490,16 +513,20 @@ test('explains requirement weights and verdicts with readable previews and intac
   });
   render(<App />);
   await openEvaluationInMain('1');
-  await screen.findByRole('heading', { name: 'Requirements & why they match' });
+  await screen.findByText(/Requirements & why they match/);
   const row = (title: string) => screen.getByRole('heading', { name: title }).closest('li')!;
   const meets = row(titles[0]);
   expect(within(meets).getByText('19%').parentElement?.textContent).toBe('19% of overall score');
+  const outer = meets.querySelector(':scope > details') as HTMLDetailsElement;
+  expect(outer.open).toBe(false);
+  fireEvent.click(meets.querySelector(':scope > details > summary') as HTMLElement);
+  expect(outer.open).toBe(true);
   expect(within(meets).getByText('19 / 19 possible points')).toBeTruthy();
   expect(within(meets).getByText(/meet the whole requirement/)).toBeTruthy();
   expect(meets.querySelector('blockquote')?.textContent).toBe('Built TypeScript and React interfaces.');
   expect(within(meets).getByText('cv.md')).toBeTruthy();
   expect(within(meets).getByText('CV / career materials')).toBeTruthy();
-  const details = meets.querySelector('details')!;
+  const details = meets.querySelector('.evidence-list details') as HTMLDetailsElement;
   expect(details.open).toBe(false);
   fireEvent.click(within(meets).getByText('View full cited passage and source'));
   expect(details.open).toBe(true);
@@ -542,6 +569,59 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
 });
 
+test.each([
+  ['confirmed by you', 'confirmed_by_you', 'Ability to build APIs.', undefined, 'ability to build apis'],
+  ['Saved correction', 'remembered', undefined, undefined, 'ability to build apis'],
+  ['Saved correction', 'remembered', 'Ability to build APIs.', 'exact', 'ability to build apis'],
+  ['Saved correction', 'remembered', 'experience designing rest apis', 'semantic', 'experience designing rest apis'],
+  ['suggested from memory — confirm', undefined, 'experience designing rest apis', undefined, 'experience designing rest apis'],
+] as const)('opens stored qualifications from %s (%s, %s, %s)', async (badge, source, statement, matchKind, savedStatement) => {
+  const title = 'Ability to build APIs.';
+  const criterion = { title, weight: 100, status: 'partially_meets', rationale: 'Your answer.', evidence: [],
+    qualification: source ? { source, verdict: 'partially_have', statement, matchKind } : undefined,
+    suggestion: source ? undefined : { statement, verdict: 'partially_have' } };
+  const evaluation = { id: '27', reportRunId: '27', posting: title, lifecycle: 'accepted', createdAt: 'now', snapshots: [], documents: [], runs: [],
+    acceptedReport: { score: 50, recommendation: 'Partial match', criteria: [criterion], strengths: [], gaps: [], uncertainty: [title], conflicts: [], actions: [], sources: [] } };
+  const original = JSON.stringify(evaluation);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications') return [
+      { normalizedStatement: savedStatement, verdict: 'partially_have', updatedAt: '2026-09-21 12:30:00+00' },
+      { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-22 09:15:00+00' },
+    ];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('27');
+  fireEvent.click(await screen.findByText(/Requirements & why they match/));
+  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  fireEvent.click(row.querySelector('summary')!);
+  const controls = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const confirm = controls.getByRole('button', { name: "I don't have this" });
+  await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(confirm);
+  fireEvent.click(within(row).getByRole('button', { name: badge }));
+  const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText(savedStatement);
+  expect(panel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('true');
+  expect((panel.getByRole('searchbox', { name: 'Find a qualification' }) as HTMLInputElement).value).toBe(savedStatement);
+  expect(panel.getByText('Partially have')).toBeTruthy();
+  expect(panel.getByText('2026-09-21')).toBeTruthy();
+  expect(panel.queryByText('german b2')).toBeNull();
+  fireEvent.change(panel.getByRole('searchbox'), { target: { value: '' } });
+  expect(panel.getByText('german b2')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: `Uncertainty: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
+  expect(JSON.stringify(evaluation)).toBe(original);
+  expect(invoke).not.toHaveBeenCalledWith('delete_remembered_qualification', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  const settingsPanel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  expect(settingsPanel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('false');
+});
+
 test('shows the original saved correction behind a semantic match and allows a pending override', async () => {
   const title = 'Strong English communication skills';
   const statement = 'professional working proficiency in english';
@@ -582,6 +662,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
   let finish!: (value: typeof evaluation) => void;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return new Promise<typeof evaluation>(resolve => { finish = resolve; });
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
     throw new Error('Unexpected command');
@@ -616,6 +697,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
   vi.mocked(invoke).mockClear();
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
     if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
     throw new Error('Unexpected command');
   });
@@ -745,11 +827,226 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   for (const lifecycle of ['accepted', 'incomplete', 'cancelled', 'failed', 'submitted']) {
     expect(screen.getByText(lifecycle, { exact: true })).toBeTruthy();
   }
-  fireEvent.click(screen.getByRole('button', { name: /accepted posting/i }));
+  fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
+});
+
+test('history searches stored posting text, refreshes the active query, resets, and confirms clearing even with no matches', async () => {
+  window.location.hash = '#/history';
+  let entries = [{ id: '1', title: 'Older engineer role', lifecycle: 'failed', createdAt: '2026-09-09T12:00:00Z', score: null, recommendation: null }];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') {
+      const search = (args as { search?: string } | undefined)?.search;
+      return !search || search === 'RUST' ? entries : [];
+    }
+    if (command === 'clear_evaluations') { entries = []; return; }
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByText('Older engineer role');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  const search = screen.getByRole('searchbox', { name: 'Search past job postings' });
+  fireEvent.change(search, { target: { value: '  RUST  ' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('list_evaluations', { search: 'RUST' }));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByText('Older engineer role')).toBeTruthy();
+  const searches = vi.mocked(invoke).mock.calls.filter(([command, args]) => command === 'list_evaluations' && args).length;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await waitFor(() => expect(vi.mocked(invoke).mock.calls.filter(([command, args]) => command === 'list_evaluations' && args)).toHaveLength(searches + 1));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  expect((search as HTMLInputElement).value).toBe('');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Search' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.change(search, { target: { value: 'unmatched' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+  await screen.findByText('No saved job postings match your search.');
+  fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+  expect(screen.getByRole('alert').textContent).toContain('even those hidden by this search');
+  expect(invoke).not.toHaveBeenCalledWith('clear_evaluations');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith('clear_evaluations');
+  fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('clear_evaluations'));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Reset' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+  view.unmount();
+  render(<App />);
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+});
+
+test.each(['meets', 'partially_meets'])('shows original Have sources for a %s compound resolution and opens each saved entry', async status => {
+  const title = 'Experience with Python and AWS';
+  const support = [{ statement: 'aws experience', verdict: 'have' }, { statement: 'python experience', verdict: 'have' }];
+  const evaluation = { id: '27', posting: title, lifecycle: 'accepted', createdAt: 'now', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: status === 'meets' ? 100 : 50, recommendation: 'Match', criteria: [{ title, weight: 100, status,
+      rationale: 'Verified components.', evidence: [], qualification: { source: 'remembered', verdict: status === 'meets' ? 'have' : 'partially_have',
+        statement: support[0].statement, matchKind: 'semantic', supportingQualifications: support } }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] } };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications') return support.map(q => ({ normalizedStatement: q.statement, verdict: q.verdict, updatedAt: '2026-10-02' }));
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('27');
+  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  expect(within(row).getByText(/original saved verdicts have not changed/)).toBeTruthy();
+  expect(within(row).getAllByText(/— Have/)).toHaveLength(2);
+  expect(within(row).queryByText(/— Partially have/)).toBeNull();
+  fireEvent.click(within(row).getByRole('button', { name: /python experience/ }));
+  const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText('python experience');
+  expect((panel.getByRole('searchbox') as HTMLInputElement).value).toBe('python experience');
+});
+
+test.each(['single', 'all', 'already deleted'])('deleting %s history reconciles the selected report and surviving entries', async kind => {
+  const selected = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] } };
+  let entries = [
+    { id: '1', title: selected.posting, lifecycle: 'accepted', createdAt: selected.createdAt, score: 92, recommendation: 'Strong match' },
+    { id: '2', title: 'Other posting', lifecycle: 'failed', createdAt: selected.createdAt, score: null, recommendation: null },
+  ];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return selected;
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation') {
+      entries = entries.filter(item => item.id !== (args as { evaluationId: string }).evaluationId);
+      if (kind === 'already deleted') throw { code: 'not_found' };
+      return;
+    }
+    if (command === 'clear_evaluations') { entries = []; return; }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  await openEvaluationInMain('1');
+  await screen.findByLabelText('Accepted report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('Rust engineer');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Clear all' }) as HTMLButtonElement).disabled).toBe(false));
+  if (kind !== 'all') {
+    fireEvent.click(screen.getByRole('button', { name: 'Delete posting: Rust engineer' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('delete_evaluation', { evaluationId: '1' }));
+    await waitFor(() => expect(screen.queryByText('Rust engineer')).toBeNull());
+    expect(screen.getByText('Other posting')).toBeTruthy();
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+    await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.queryByLabelText('Accepted report')).toBeNull();
+  expect(screen.getByText(/The selected Evaluation was deleted/)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test.each(['single', 'all'])('pending %s deletion blocks conflicting work across navigation and refreshes remounted history', async kind => {
+  let finish!: () => void;
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const loaded = (id: string) => ({ id, posting: id === '1' ? 'First posting' : 'Second posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', snapshots: [], runs: [], documents: [], acceptedReport: report });
+  let entries = ['1', '2'].map(id => ({ ...loaded(id), title: loaded(id).posting, score: 92, recommendation: 'Strong match' }));
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return loaded((args as { evaluation_id: string }).evaluation_id);
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation' || command === 'clear_evaluations') {
+      await new Promise<void>(resolve => { finish = resolve; });
+      entries = kind === 'all' ? [] : entries.filter(item => item.id !== '1'); return;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local History' });
+  await openEvaluationInMain('1');
+  await screen.findByLabelText('Accepted report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('First posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Delete posting: First posting' }) as HTMLButtonElement).disabled).toBe(false));
+  if (kind === 'single') fireEvent.click(screen.getByRole('button', { name: 'Delete posting: First posting' }));
+  else {
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  const second = await screen.findByRole('button', { name: /^Second posting/ });
+  expect((second as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Delete posting: First posting' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  await openEvaluationInMain('2');
+  expect(invoke).not.toHaveBeenCalledWith('load_evaluation', { evaluation_id: '2' });
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText('First posting');
+  await act(async () => finish());
+  await waitFor(() => expect(screen.queryByText('First posting')).toBeNull());
+  if (kind === 'all') {
+    await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+    expect(screen.queryByLabelText('Accepted report')).toBeNull();
+    expect(screen.getByText(/The selected Evaluation was deleted/)).toBeTruthy();
+    return;
+  }
+  const remaining = screen.getByRole('button', { name: /^Second posting/ });
+  await waitFor(() => expect((remaining as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(remaining);
+  await screen.findByLabelText('Accepted report');
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Second posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  expect(screen.queryByText(/The selected Evaluation was deleted/)).toBeNull();
+});
+
+test.each(['single', 'all'])('failed %s history deletion keeps entries and allows retry without exposing backend errors', async kind => {
+  window.location.hash = '#/history';
+  let fail = true;
+  let finish!: () => void;
+  let entries = [{ id: '1', title: 'Stored posting', lifecycle: 'failed', createdAt: '2026-09-09T12:00:00Z', score: null, recommendation: null }];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'list_evaluations') return entries;
+    if (command === 'delete_evaluation' || command === 'clear_evaluations') {
+      await new Promise<void>(resolve => { finish = resolve; });
+      if (fail) throw new Error('SECRET');
+      entries = []; return;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText('Stored posting');
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Clear all' }) as HTMLButtonElement).disabled).toBe(false));
+  const remove = () => {
+    if (kind === 'single') fireEvent.click(screen.getByRole('button', { name: 'Delete posting: Stored posting' }));
+    else {
+      fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm clear all' }));
+    }
+  };
+  remove();
+  for (const name of ['Refresh', 'Reset', 'Clear all', 'Delete posting: Stored posting']) {
+    expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await act(async () => finish());
+  await screen.findByText('History could not be deleted. Check PostgreSQL and try again.');
+  expect(screen.getByText('Stored posting')).toBeTruthy();
+  expect(document.body.textContent).not.toContain('SECRET');
+  fail = false;
+  remove();
+  await act(async () => finish());
+  await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
 });
 
 test('main window loads the Evaluation requested from the history window', async () => {
@@ -824,8 +1121,11 @@ test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back 
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: result.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: page }));
-  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /Older posting/ });
+  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /^Older posting/ });
   expect((blocked as HTMLButtonElement).disabled).toBe(true);
+  if (page === 'Local History') {
+    for (const name of ['Clear all', 'Delete posting: Older posting']) expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
   expect(screen.getByText(/An operation is still running/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: 'Cancel active Run' }));
@@ -890,6 +1190,53 @@ test('saving in-app settings updates the Evaluation source boundary without an e
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('start_evaluation', expect.objectContaining({ paths: [newPath] })));
 });
 
+test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without blocking Evaluation acceptance', async opencode => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  const documents = [
+    { id: '42', kind: 'cv', generatedContent: '# Generated CV', content: '# Generated CV', updatedAt: 'now' },
+    { id: '43', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' },
+  ];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') return documents;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: opencode === 'ready' ? 'History on • OpenCode connected' : 'History on • Connect OpenCode' });
+  expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  expect(invoke).toHaveBeenCalledWith('start_evaluation', {
+    posting: evaluation.posting, paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
+  });
+  expect(screen.queryByLabelText('CV')).toBeNull();
+  expect(screen.queryByLabelText('cover letter')).toBeNull();
+  for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
+    const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    expect(button.disabled).toBe(opencode === 'missing');
+    expect(button.title).toBe(opencode === 'missing' ? 'Connect OpenCode to generate documents' : '');
+    if (opencode === 'missing') fireEvent.click(button);
+  }
+  if (opencode === 'missing') {
+    expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
+    expect(screen.queryByLabelText('CV')).toBeNull();
+    expect(screen.queryByLabelText('cover letter')).toBeNull();
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
+    await screen.findByDisplayValue('# Generated CV');
+    expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
+  }
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
+  expect(screen.getByText(/Run 41 completed - fake-jev/)).toBeTruthy();
+});
+
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
@@ -900,10 +1247,14 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
   let rejectFirstGeneration: (error: Error) => void = () => {};
   const clipboard = vi.fn().mockResolvedValue(undefined);
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {
+    expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Local edit');
+    expect(document.querySelector('.cv-print-sheet')?.textContent).not.toContain('Accepted evidence.');
+  });
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks;
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'list_evaluations') return [first, second];
     if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
       ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
@@ -922,10 +1273,20 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   await screen.findByRole('heading', { name: 'Evaluate one posting' });
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
+  expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
   fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
-  expect(screen.getByText('Editing unsaved changes.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
+  expect(screen.getByText(/Choose Microsoft Print to PDF in the print dialog/)).toBeTruthy();
+  print.mockImplementationOnce(() => { throw new Error('printer unavailable'); });
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(screen.getByText(/The print dialog could not open/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '   ' } });
+  expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   for (const page of ['Settings', 'Local History']) {
     fireEvent.click(screen.getByRole('button', { name: page }));
     fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
@@ -954,4 +1315,288 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
+  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  print.mockRestore();
+});
+
+test.each([
+  [false, false, 'Local session only — history off • Connect Postgres / OpenCode'],
+  [false, true, 'Local session only — history off • Connect Postgres'],
+  [true, false, 'History on • Connect OpenCode'],
+  [true, true, 'History on • OpenCode connected'],
+])('shows add-on status across Evaluation, history and setup (%s / %s)', async (postgres, opencode, label) => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check,
+      status: check.id === 'opencode' ? opencode ? 'ready' : 'missing'
+        : ['postgres', 'migrations'].includes(check.id) ? postgres ? 'ready' : 'missing' : check.status,
+    }));
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: label });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.getByDisplayValue('Rust required')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  expect(screen.getByText(/Connecting Postgres starts history with future Evaluations/)).toBeTruthy();
+});
+
+test('keeps history off until migrations are ready and refreshes add-on status after setup checks', async () => {
+  let migrations: Diagnostic['status'] = 'invalid';
+  let opencode: Diagnostic['status'] = 'ready';
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check,
+      status: check.id === 'migrations' ? migrations : check.id === 'opencode' ? opencode : 'ready',
+    }));
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' }));
+  await screen.findByRole('button', { name: 'Check saved settings' });
+  migrations = 'ready';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  opencode = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  migrations = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
+});
+
+test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(postgres =>
+  [false, true].map(opencode => ({ status, postgres, opencode })),
+)))('blocks Evaluation with a Jev setup prompt ($status, Postgres $postgres, OpenCode $opencode)', async ({ status, postgres, opencode }) => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? status
+      : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
+      : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await screen.findByRole('button', { name: 'Set up or check Jev' });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Set up or check Jev' }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+});
+
+test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ postgres, opencode }))))(
+  'fails closed when Jev goes down after readiness (Postgres $postgres, OpenCode $opencode)', async ({ postgres, opencode }) => {
+  let failed = false;
+  const id = postgres ? '43' : 'session-43';
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? (failed ? 'unavailable' : 'ready')
+      : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
+      : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
+    if (command === 'start_evaluation') {
+      failed = true;
+      return { id, posting: 'Rust required', lifecycle: 'failed', acceptedReport: null, reportRunId: null,
+        snapshots: [], documents: [], runs: [{ id, lifecycle: 'failed', model: 'unresolved', effort: 'structured-decision' }] };
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText(/Run failed. No report was accepted; check Jev in Settings/);
+  await screen.findByRole('button', { name: 'Set up or check Jev' });
+  expect(screen.getByRole('heading', { name: `Run ${id}` })).toBeTruthy();
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByText(/possible points/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
+  for (const name of ['Start Evaluation', 'Retry latest Run']) {
+    expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+});
+
+test.each([
+  ['have', 'I have this', 100, 'meets'],
+  ['partially_have', 'I partially have this', 50, 'partially_meets'],
+  ['have_not', "I don't have this", 0, 'misses'],
+] as const)('recalculates a session %s in a new Run and drops it on remount', async (verdict, label, score, status) => {
+  const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [] }],
+    strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  const run = { id: 'session-run-1', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: 'session-eval-1', posting: 'German B2', lifecycle: 'accepted', acceptedReport: report, reportRunId: run.id,
+    snapshots: [], runs: [run], documents: [] };
+  const sealed = JSON.stringify(evaluation);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'list_evaluations') return [];
+    if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: 'session-run-2',
+      acceptedReport: { ...report, score, criteria: [{ ...report.criteria[0], status,
+        qualification: { verdict, source: 'confirmed_by_you' } }], uncertainty: verdict === 'partially_have' ? ['German B2'] : [] },
+      runs: [run, { ...run, id: 'session-run-2', priorRunId: run.id, model: 'jobfinder.local', effort: 'user-confirmation',
+        diagnostics: [{ position: 0, kind: 'confirmations', content: [], recordedAt: 'now' }] }] };
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'German B2' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  fireEvent.click(await screen.findByRole('button', { name: label }));
+  expect(screen.getByText(`Pending: ${label}`)).toBeTruthy();
+  expect(screen.getByText('0 / 100 possible points')).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
+    confirmations: [{ criterionIndex: 0, verdict }] });
+  expect(screen.getByText(`${score} / 100 possible points`)).toBeTruthy();
+  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-2 completed - jobfinder.local/)).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Run session-run-1' })).toBeTruthy();
+  expect(screen.getByText('recalculates Run session-run-1')).toBeTruthy();
+  expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(screen.getByText('confirmed by you', { exact: true })).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
+  expect(JSON.stringify(evaluation)).toBe(sealed);
+  view.unmount();
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
+  expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
+});
+
+test.each(['Settings', 'Local History'])('keeps session confirmations in a new Run and discards the displayed report when Postgres connects through %s', async page => {
+  const report = { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'No evidence.', evidence: [] }],
+    strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  const run = { id: 'session-run-1', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' };
+  const evaluation = { id: 'session-eval-1', posting: 'German B2', lifecycle: 'accepted', acceptedReport: report, reportRunId: run.id,
+    snapshots: [], runs: [run], documents: [] };
+  let connected = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => connected && ['postgres', 'migrations'].includes(check.id) ? { ...check, status: 'ready' } : check);
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications' || command === 'list_evaluations') return [];
+    if (command === 'recalculate_evaluation') return { ...evaluation, reportRunId: 'session-run-2', acceptedReport: { ...report, score: 50 },
+      runs: [run, { ...run, id: 'session-run-2', priorRunId: run.id, effort: 'user-confirmation' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain(evaluation.id);
+  fireEvent.click(await screen.findByRole('button', { name: 'I partially have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
+    confirmations: [{ criterionIndex: 0, verdict: 'partially_have' }] });
+  expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
+  expect((screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: page }));
+  if (page === 'Settings') {
+    await screen.findByText(checks[4].message);
+    expect(screen.getByText(/Connecting Postgres starts history with future Evaluations; session work is not migrated/)).toBeTruthy();
+  }
+  else {
+    await screen.findByText(/No Evaluations saved yet/);
+    expect(screen.getByText(/Connect Postgres for future Evaluations; session work is not migrated/)).toBeTruthy();
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+  }
+  connected = true;
+  fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check saved settings' : 'Refresh' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await screen.findByText(/No Evaluations saved yet/);
+});
+
+test('a delayed ready diagnostic cannot discard a newer fallback Evaluation', async () => {
+  let checksCount = 0;
+  let evaluationsCount = 0;
+  let finishOldCheck!: (value: Diagnostic[]) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      if (++checksCount === 2) return new Promise<Diagnostic[]>(resolve => { finishOldCheck = resolve; });
+      return checks;
+    }
+    if (command === 'start_evaluation') return {
+      id: `session-${++evaluationsCount}`, posting: 'Rust', lifecycle: 'accepted', snapshots: [], documents: [],
+      runs: [{ id: `session-run-${evaluationsCount}`, lifecycle: 'completed' }],
+      acceptedReport: { score: 100, recommendation: `Session report ${evaluationsCount}`, criteria: [],
+        strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] },
+    };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Session report 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Session report 2');
+  await act(async () => { finishOldCheck(checks.map(check => ({ ...check, status: 'ready' }))); });
+  expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
+  expect(screen.getByText('Session report 2')).toBeTruthy();
+});
+
+test('retrying an expired session during a pending History check clears the report and refreshes the pill', async () => {
+  let checksCount = 0;
+  let finishHistoryCheck!: (value: Diagnostic[]) => void;
+  const readyChecks = checks.map(check => ({ ...check, status: 'ready' as const }));
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      if (++checksCount === 1) return checks;
+      if (checksCount === 2) return new Promise<Diagnostic[]>(resolve => { finishHistoryCheck = resolve; });
+      return readyChecks;
+    }
+    if (command === 'list_evaluations') return [];
+    if (command === 'retry_evaluation') throw { code: 'not_found', message: 'SECRET' };
+    if (command === 'load_evaluation') return {
+      id: 'session-old', posting: 'Rust', lifecycle: 'accepted', snapshots: [], documents: [],
+      runs: [{ id: 'session-run', lifecycle: 'completed' }],
+      acceptedReport: { score: 100, recommendation: 'Old session report', criteria: [],
+        strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] },
+    };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  await openEvaluationInMain('session-old');
+  await screen.findByText('Old session report');
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  await waitFor(() => expect(checksCount).toBe(2));
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await screen.findByText(/This Evaluation is no longer available/);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await act(async () => { finishHistoryCheck(readyChecks); });
+  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(document.body.textContent).not.toContain('SECRET');
 });
