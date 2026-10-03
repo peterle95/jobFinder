@@ -294,7 +294,7 @@ async fn execute_evaluation(
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: cv-relevance.v2 English/German local filter first (up to 2048 segments, exclude duties, context and duplicates); classify up to 64 posting segments; match and score only must_have/nice_to_have classifications with weights 3/1; semantic-matching.v1: compare top-6 of up to 100 frozen text chunks and top-6 saved corrections by meaning; host evidence, confidence >= 0.70 (partial >= 0.50, semantic correction >= 0.85); confirmations/exact corrections take precedence. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
+    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 32, independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
@@ -1116,7 +1116,7 @@ mod tests {
             if evaluation["acceptedReport"]["score"] != 100 {
                 return Err("expected aggregated score 100".into());
             }
-            if evaluation["runs"][0]["promptVersion"] != "evaluation.jev.v2"
+            if evaluation["runs"][0]["promptVersion"] != evaluation::PROMPT_VERSION
                 || evaluation["runs"][0]["contractVersion"] != "jobfinder.jev.v1"
                 || evaluation["runs"][0]["effort"] != "structured-decision"
             {
@@ -1338,7 +1338,7 @@ mod tests {
             })).map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if upgraded["runs"][0]["promptVersion"] != "evaluation.jev.v1"
-                || upgraded["runs"][1]["promptVersion"] != "evaluation.jev.v2"
+                || upgraded["runs"][1]["promptVersion"] != evaluation::PROMPT_VERSION
                 || upgraded["runs"][1]["priorRunId"] != prior["id"]
                 || upgraded["acceptedReport"]["criteria"].as_array().map_or(0, Vec::len) != 1
                 || upgraded["acceptedReport"]["criteria"][0]["title"] != "Rust systems"

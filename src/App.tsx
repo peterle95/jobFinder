@@ -39,7 +39,7 @@ const confirmationLabels = { have: 'I have this', partially_have: 'I partially h
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
 type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   suggestion?: { statement: string; verdict: Verdict };
-  qualification?: { verdict: Verdict; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic' } };
+  qualification?: { verdict: Verdict; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic'; supportingQualifications?: { statement: string; verdict: Verdict }[] } };
 type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
@@ -76,6 +76,9 @@ function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSe
 
 function criterionExplanation(criterion: Criterion) {
   if (criterion.qualification) {
+    if (criterion.qualification.supportingQualifications?.length) {
+      return `Your verified saved statements establish ${criterion.status === 'meets' ? 'the whole requirement together' : 'part of this requirement'}. Their original saved verdicts have not changed.`;
+    }
     if (criterion.qualification.matchKind === 'semantic') {
       return `Your saved “${verdictLabels[criterion.qualification.verdict]}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
     }
@@ -240,12 +243,12 @@ function HistoryApp({ onBack, onSelect, onDeleted, onDeleteBusy, historyRevision
   </main></div>;
 }
 
-function RememberedQualificationsPanel() {
+function RememberedQualificationsPanel({ initialSearch = '' }: { initialSearch?: string }) {
   const [qualifications, setQualifications] = useState<RememberedQualification[] | null>(null);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading Remembered Qualifications...');
-  const [expanded, setExpanded] = useState(false);
-  const [search, setSearch] = useState('');
+  const [expanded, setExpanded] = useState(!!initialSearch);
+  const [search, setSearch] = useState(initialSearch);
   const visible = qualifications?.filter(item => item.normalizedStatement.toLowerCase().includes(search.trim().toLowerCase()));
 
   async function refresh() {
@@ -281,7 +284,7 @@ function RememberedQualificationsPanel() {
     {notice && <p role="status">{notice}</p>}
     <div id="saved-qualifications" hidden={!expanded}>{expanded && <>
     <p className="helper">These verdicts apply to future Evaluations. To change a verdict, confirm it again from an Evaluation.</p>
-    {!!qualifications?.length && <label>Find a qualification<input type="search" value={search} placeholder="Search your saved answers" onChange={event => setSearch(event.target.value)} /></label>}
+    {!!qualifications?.length && <label>Find a qualification<input type="search" autoFocus={!!initialSearch} value={search} placeholder="Search your saved answers" onChange={event => setSearch(event.target.value)} /></label>}
     {qualifications && (qualifications.length ? <ul className="criteria qualification-list">{visible?.map(item => <li className="criterion" key={item.normalizedStatement}>
       <p className="source-path">{item.normalizedStatement}</p>
       <div className="actions"><span className={`status ${item.verdict === 'have' ? 'ready' : 'missing'}`}>{verdictLabels[item.verdict]}</span><time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
@@ -292,7 +295,7 @@ function RememberedQualificationsPanel() {
   </section>;
 }
 
-function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; checkDiagnostics: () => Promise<Diagnostic[]> }) {
+function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics, qualificationSearch }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch?: string }) {
   const [config, setConfig] = useState(defaults);
   const [jevKey, setJevKey] = useState('');
   const [adminUser, setAdminUser] = useState('postgres');
@@ -416,7 +419,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics }: 
         <div className="settings-main">
         <p className="helper">{sessionNote} Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
         {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
-        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} />}
+        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} initialSearch={qualificationSearch} />}
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
           <form onSubmit={save}>
@@ -545,6 +548,7 @@ function RunTechnicalDetails({ run }: { run: Run }) {
 function EvaluationApp() {
   const [page, setPage] = useState<'evaluation' | 'history' | 'settings'>(() =>
     window.location.hash.startsWith('#/settings') ? 'settings' : window.location.hash.startsWith('#/history') ? 'history' : 'evaluation');
+  const [qualificationSearch, setQualificationSearch] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [busy, setBusy] = useState(true);
@@ -621,6 +625,11 @@ function EvaluationApp() {
     setRunEvents([]);
     setEvalNotice('Settings updated. Enter a job posting, then start the Evaluation against the saved sources.');
     void loadSavedConfig();
+  }
+
+  function openQualifications(statement: string) {
+    setQualificationSearch(statement.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim());
+    setPage('settings');
   }
 
   useEffect(() => {
@@ -831,7 +840,7 @@ function EvaluationApp() {
   const cv = evaluation?.documents.find(document => document.kind === 'cv');
 
   const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
-  if (page === 'settings') return <SettingsApp onBack={() => { setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} checkDiagnostics={refreshDiagnostics} />;
+  if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
   const selectedVersion = selectionVersion.current;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics} historyRevision={historyRevision}
     onDeleteBusy={value => { historyDeletion.current = value; setHistoryDeleteBusy(value); }}
@@ -888,12 +897,14 @@ function EvaluationApp() {
           <ul className="criteria" ref={criteriaListRef} key={`${evaluation.id}-${evaluation.reportRunId}`}>{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion"><details>
             <summary><div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div></summary>
             {criterion.qualification ? <>
-              <span className="badge">{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</span>
-              {criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
+              <button type="button" className="badge" title="View this stored qualification" onClick={() => openQualifications(criterion.qualification!.statement ?? criterion.title)}>{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</button>
+              {criterion.qualification.supportingQualifications?.length ? <div className="helper">Saved supporting statements:
+                <ul>{criterion.qualification.supportingQualifications.map(item => <li key={item.statement}><button type="button" className="quiet-button" title="View this stored qualification" onClick={() => openQualifications(item.statement)}><q>{item.statement}</q></button> — {verdictLabels[item.verdict]}</li>)}</ul>
+              </div> : criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
               {criterion.qualification.matchKind === 'semantic' && confirmationControls(criterion.title, 'Review saved match')}
             </> : criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
             {criterion.suggestion && <div>
-              <span className="badge">suggested from memory — confirm</span>
+              <button type="button" className="badge" title="View this stored qualification" onClick={() => openQualifications(criterion.suggestion!.statement)}>suggested from memory — confirm</button>
               <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {verdictLabels[criterion.suggestion.verdict]}</p>
               {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
             </div>}

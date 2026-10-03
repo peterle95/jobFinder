@@ -569,6 +569,59 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
 });
 
+test.each([
+  ['confirmed by you', 'confirmed_by_you', 'Ability to build APIs.', undefined, 'ability to build apis'],
+  ['Saved correction', 'remembered', undefined, undefined, 'ability to build apis'],
+  ['Saved correction', 'remembered', 'Ability to build APIs.', 'exact', 'ability to build apis'],
+  ['Saved correction', 'remembered', 'experience designing rest apis', 'semantic', 'experience designing rest apis'],
+  ['suggested from memory — confirm', undefined, 'experience designing rest apis', undefined, 'experience designing rest apis'],
+] as const)('opens stored qualifications from %s (%s, %s, %s)', async (badge, source, statement, matchKind, savedStatement) => {
+  const title = 'Ability to build APIs.';
+  const criterion = { title, weight: 100, status: 'partially_meets', rationale: 'Your answer.', evidence: [],
+    qualification: source ? { source, verdict: 'partially_have', statement, matchKind } : undefined,
+    suggestion: source ? undefined : { statement, verdict: 'partially_have' } };
+  const evaluation = { id: '27', reportRunId: '27', posting: title, lifecycle: 'accepted', createdAt: 'now', snapshots: [], documents: [], runs: [],
+    acceptedReport: { score: 50, recommendation: 'Partial match', criteria: [criterion], strengths: [], gaps: [], uncertainty: [title], conflicts: [], actions: [], sources: [] } };
+  const original = JSON.stringify(evaluation);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications') return [
+      { normalizedStatement: savedStatement, verdict: 'partially_have', updatedAt: '2026-09-21 12:30:00+00' },
+      { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-22 09:15:00+00' },
+    ];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('27');
+  fireEvent.click(await screen.findByText(/Requirements & why they match/));
+  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  fireEvent.click(row.querySelector('summary')!);
+  const controls = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const confirm = controls.getByRole('button', { name: "I don't have this" });
+  await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(confirm);
+  fireEvent.click(within(row).getByRole('button', { name: badge }));
+  const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText(savedStatement);
+  expect(panel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('true');
+  expect((panel.getByRole('searchbox', { name: 'Find a qualification' }) as HTMLInputElement).value).toBe(savedStatement);
+  expect(panel.getByText('Partially have')).toBeTruthy();
+  expect(panel.getByText('2026-09-21')).toBeTruthy();
+  expect(panel.queryByText('german b2')).toBeNull();
+  fireEvent.change(panel.getByRole('searchbox'), { target: { value: '' } });
+  expect(panel.getByText('german b2')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: `Uncertainty: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
+  expect(JSON.stringify(evaluation)).toBe(original);
+  expect(invoke).not.toHaveBeenCalledWith('delete_remembered_qualification', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  const settingsPanel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  expect(settingsPanel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('false');
+});
+
 test('shows the original saved correction behind a semantic match and allows a pending override', async () => {
   const title = 'Strong English communication skills';
   const statement = 'professional working proficiency in english';
@@ -828,6 +881,31 @@ test('history searches stored posting text, refreshes the active query, resets, 
   view.unmount();
   render(<App />);
   await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
+});
+
+test.each(['meets', 'partially_meets'])('shows original Have sources for a %s compound resolution and opens each saved entry', async status => {
+  const title = 'Experience with Python and AWS';
+  const support = [{ statement: 'aws experience', verdict: 'have' }, { statement: 'python experience', verdict: 'have' }];
+  const evaluation = { id: '27', posting: title, lifecycle: 'accepted', createdAt: 'now', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: status === 'meets' ? 100 : 50, recommendation: 'Match', criteria: [{ title, weight: 100, status,
+      rationale: 'Verified components.', evidence: [], qualification: { source: 'remembered', verdict: status === 'meets' ? 'have' : 'partially_have',
+        statement: support[0].statement, matchKind: 'semantic', supportingQualifications: support } }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] } };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'list_remembered_qualifications') return support.map(q => ({ normalizedStatement: q.statement, verdict: q.verdict, updatedAt: '2026-10-02' }));
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('27');
+  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  expect(within(row).getByText(/original saved verdicts have not changed/)).toBeTruthy();
+  expect(within(row).getAllByText(/— Have/)).toHaveLength(2);
+  expect(within(row).queryByText(/— Partially have/)).toBeNull();
+  fireEvent.click(within(row).getByRole('button', { name: /python experience/ }));
+  const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
+  await panel.findByText('python experience');
+  expect((panel.getByRole('searchbox') as HTMLInputElement).value).toBe('python experience');
 });
 
 test.each(['single', 'all', 'already deleted'])('deleting %s history reconciles the selected report and surviving entries', async kind => {

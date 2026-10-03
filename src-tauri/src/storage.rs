@@ -795,6 +795,15 @@ pub async fn load_evaluation(
     load_evaluation_on(&mut connection, evaluation_id).await
 }
 
+/// Read a sealed report for diagnostics without substituting later Confirmations.
+#[allow(dead_code)] // Used by the opt-in recall example, not the desktop IPC.
+pub async fn load_run_report(pool: &PgPool, evaluation_id: &str, run_id: &str) -> Result<Option<serde_json::Value>, StorageError> {
+    let row = sqlx::query("SELECT COALESCE(c.report, CASE WHEN r.id = COALESCE(e.accepted_run_id, (SELECT id FROM runs WHERE evaluation_id = e.id AND purpose = 'evaluation' AND lifecycle = 'completed' ORDER BY created_at, id LIMIT 1)) THEN e.accepted_report END) FROM runs r JOIN evaluations e ON e.id = r.evaluation_id LEFT JOIN recalculated_reports c ON c.run_id = r.id WHERE r.evaluation_id = $1 AND r.id = $2")
+        .bind(id(evaluation_id)?).bind(id(run_id)?).fetch_optional(pool).await.map_err(operation_error)?
+        .ok_or_else(|| error("not_found", "The requested Run does not belong to this Evaluation."))?;
+    Ok(row.get(0))
+}
+
 async fn load_evaluation_on(
     connection: &mut sqlx::PgConnection,
     evaluation_id: &str,
