@@ -35,7 +35,9 @@ Evaluation requires a Jev API key entered in setup and selected career materials
 
 After an accepted, Postgres-backed Evaluation, select **Generate CV** (requires OpenCode). The editable Markdown sits beside a formatted preview, following option A selected in [#34](https://github.com/peterle95/jobFinder/issues/34). Edits update the preview immediately; **Save CV** keeps them in jobFinder and **Copy CV** copies the Markdown.
 
-Select **Print / Save as PDF** beside Save/Copy, choose **Microsoft Print to PDF** on Windows, and choose a destination. Use A4 paper and turn off print headers and footers. Export includes the current draft, even unsaved edits, and prints only the CV in black on white. The native dialog controls final pagination; no PDF is saved until you confirm it. Rendering and PDF export are local. Cover letters remain editable/copyable Markdown.
+Select **Print / Save as PDF** beside Save/Copy, choose **Microsoft Print to PDF** on Windows, and choose a destination. Use A4 paper. The print stylesheet suppresses the browser's date/time, app title, URL, and page-number headers and footers in current Chromium/WebView2, preserving the 18 mm page margins. Export includes the current draft, even unsaved edits, and prints only the CV in black on white. The native dialog controls final pagination; no PDF is saved until you confirm it. Rendering and PDF export are local. Cover letters remain editable/copyable Markdown.
+
+PDF regression check (requires Chrome and Python with `pypdf`): `python scripts/check-cv-pdf.py --browser "C:\Program Files\Google\Chrome\Application\chrome.exe"`. This prints a multi-page fixture using the production CV stylesheet with browser headers enabled and verifies that only CV text appears on A4 pages.
 
 ## Jev Evaluation and privacy
 
