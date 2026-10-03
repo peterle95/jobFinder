@@ -224,11 +224,35 @@ fn pieces(text: &str, max: usize) -> Vec<&str> {
 fn split_sentences(line: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
+    let single_letter = |text: &str| {
+        let mut chars = text.chars();
+        chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+    };
     for (i, c) in line.char_indices() {
         if matches!(c, '.' | '!' | '?') && line[i + 1..].starts_with(char::is_whitespace) {
-            let word = line[..i].split_whitespace().last().unwrap_or("").to_lowercase();
-            if c == '.' && matches!(word.as_str(), "z" | "b" | "bzw" | "ca" | "mind" | "ggf" | "inkl" | "u" | "a" | "d" | "h" | "e.g" | "i.e") {
-                continue;
+            if c == '.' {
+                // Ignore attached punctuation, e.g. the opening parenthesis in "(z. B. Vaadin)".
+                let word = line[..i].rsplit(|c: char| !c.is_alphabetic() && c != '.')
+                    .next().unwrap_or("").trim_start_matches('.').to_lowercase();
+                // ponytail: common English/German abbreviations plus dotted initials;
+                // extend these lexical rules if more posting languages need support.
+                let abbreviation = matches!(word.as_str(),
+                    "bzw" | "ca" | "mind" | "max" | "min" | "ggf" | "inkl"
+                    | "insb" | "bspw" | "evtl" | "vgl" | "sog"
+                    | "nr" | "dr" | "prof" | "mr" | "mrs" | "ms" | "vs" | "approx"
+                    | "b.sc" | "m.sc" | "ph.d" | "dipl" | "ing")
+                    || word.contains('.') && word.split('.').all(single_letter)
+                    || single_letter(&word) && (
+                        line[..i].split_whitespace().rev().nth(1).unwrap_or("")
+                            .trim_start_matches(|c: char| !c.is_alphabetic())
+                            .strip_suffix('.').is_some_and(single_letter)
+                        || line[i + 1..].trim_start().split_once('.')
+                            .is_some_and(|(prefix, _)| single_letter(prefix))
+                    );
+                // List-ending abbreviations can also finish a sentence.
+                let list_continues = matches!(word.as_str(), "etc" | "usw")
+                    && line[i + 1..].trim_start().starts_with(char::is_lowercase);
+                if abbreviation || list_continues { continue; }
             }
             result.push(&line[start..i + 1]);
             start = i + 1;
@@ -1421,6 +1445,44 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].text, first);
         assert_eq!(result[1].text, "SQL is also required!");
+    }
+
+    #[test]
+    fn sentence_boundaries_keep_abbreviations_inside_requirements() {
+        let original = "Know-how: Sehr gute Kenntnisse im Java-Ökosystem sowie in gängigen Frontend-Technologien (HTML5, CSS3, JavaScript/TypeScript); Erfahrung mit Java-basierten UI-Frameworks (z. B. Vaadin) oder der stabilen API-Anbindung von Single Page Applications; Sicherer Umgang mit AI-Coding-Assistenten zur Beschleunigung der Frontend-Entwicklung und Test-Generierung";
+        for requirement in [
+            "Erfahrung (z. B. Vaadin)", original, "Erfahrung (mind. 3 Jahre)",
+            "Erfahrung z. B. Vaadin", "Erfahrung mit Frameworks (z.B. Vaadin)",
+            "Erfahrung mit Frameworks, z.B. Vaadin", "Erfahrung mit Frameworks (z.\u{a0}B. Vaadin)",
+            "Erfahrung mit Frameworks (z.B Vaadin)", "Erfahrung u. a. mit Java",
+            "Erfahrung u.a. mit Java", "Erfahrung bzw. Kenntnisse in Java",
+            "Kenntnisse i. d. R. in SQL", "Kenntnisse z. T. in SQL",
+            "Erfahrung (ca. 3 Jahre)", "Erfahrung (max. 5 Jahre)",
+            "Erfahrung mit Frameworks (bspw. Vaadin)", "Kenntnisse inkl. SQL",
+            "Kenntnisse insb. in SQL", "Kenntnisse ggf. in SQL", "Kenntnisse d.h. Praxis in SQL",
+            "Experience with frameworks (e.g. React)", "Experience, i.e. work with React",
+            "Experience with frameworks (e. g. React)",
+            "A B.Sc. degree required", "A Ph.D. in computer science required",
+            "Kenntnisse in Java usw. sind erforderlich",
+            "Experience with Java etc. is required", "Erfahrung mit Node.js und .NET 8.0",
+            "Erfahrung mit Frameworks (z.B. Vaadin); mind. 3 Jahre",
+        ] {
+            let next = "Gute Deutschkenntnisse erforderlich.";
+            let posting = format!("Requirements:\n- {requirement}. {next}");
+            let (selected, report) = filter::prepare(&posting);
+            let first = format!("{requirement}.");
+            assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [first.as_str(), next], "{requirement}");
+            assert_eq!(report.items.len(), 2, "{requirement}");
+            assert!(selected.iter().all(|r| r.heading == "Requirements" && posting.contains(&r.text)));
+        }
+        for (posting, expected) in [
+            ("Erfahrung mit Java usw. Gute Deutschkenntnisse erforderlich.", vec!["Erfahrung mit Java usw.", "Gute Deutschkenntnisse erforderlich."]),
+            ("Experience with Java etc. SQL required! Can you use Rust?", vec!["Experience with Java etc.", "SQL required!", "Can you use Rust?"]),
+            ("Experience with C. SQL required.", vec!["Experience with C.", "SQL required."]),
+            ("Erfahrung (z. B. Vaadin)\nMind. 3 Jahre Praxis", vec!["Erfahrung (z. B. Vaadin)", "Mind. 3 Jahre Praxis"]),
+        ] {
+            assert_eq!(requirements(posting).iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
