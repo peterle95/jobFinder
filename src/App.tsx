@@ -62,6 +62,7 @@ const defaults: Config = {
 };
 
 const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
+const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
 
@@ -295,20 +296,19 @@ function RememberedQualificationsPanel({ initialSearch = '' }: { initialSearch?:
   </section>;
 }
 
-function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics, qualificationSearch }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch?: string }) {
+function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDiagnostics, qualificationSearch }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; diagnostics: Diagnostic[]; checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch?: string }) {
   const [config, setConfig] = useState(defaults);
   const [jevKey, setJevKey] = useState('');
   const [adminUser, setAdminUser] = useState('postgres');
   const [adminPassword, setAdminPassword] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [snapshots, setSnapshots] = useState<SourceSnapshot[]>([]);
-  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
   const desktop = isTauri();
 
   async function refresh() {
-    setDiagnostics(await checkDiagnostics());
+    await checkDiagnostics();
   }
 
   async function notifyHistoryChanged() {
@@ -329,7 +329,6 @@ function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics, qu
         const loaded = await invoke<Loaded>('load_config');
         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
         else if (loaded.defaults) setConfig(loaded.defaults);
-        setDiagnostics([loaded.diagnostic]);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
         await refresh();
       } catch {
@@ -364,7 +363,6 @@ function SettingsApp({ onBack, onChanged, workBusy, status, checkDiagnostics, qu
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
         } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
       }
-      else setDiagnostics(previous => [result, ...previous.filter(item => item.id !== 'configuration')]);
     } catch {
       setNotice('Settings could not be saved. Restart jobFinder and check app configuration folder permissions.');
     } finally { setBusy(false); }
@@ -559,6 +557,7 @@ function EvaluationApp() {
   const [recalculateBusy, setRecalculateBusy] = useState(false);
   const selectionVersion = useRef(0);
   const diagnosticsVersion = useRef(0);
+  const pendingDiagnostics = useRef<{ version: number; request: Promise<Diagnostic[]> } | null>(null);
   const criteriaListRef = useRef<HTMLUListElement>(null);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
@@ -570,10 +569,14 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
+  const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy;
   const desktop = isTauri();
 
   function updateDiagnostics(checks: Diagnostic[]) {
     setDiagnostics(checks);
+    if (checks.some(item => item.id === 'opencode' && item.status === 'ready')) {
+      setDocumentNotice(previous => previous === opencodeUnavailableNotice ? '' : previous);
+    }
     if (storageReady(checks)) {
       setEvaluation(previous => isSessionEvaluation(previous) ? null : previous);
     }
@@ -582,14 +585,19 @@ function EvaluationApp() {
   async function refreshDiagnostics() {
     const version = selectionVersion.current;
     const check = ++diagnosticsVersion.current;
+    const request = pendingDiagnostics.current?.version === version
+      ? pendingDiagnostics.current.request : invoke<Diagnostic[]>('run_diagnostics');
+    pendingDiagnostics.current = { version, request };
     try {
-      const checks = await invoke<Diagnostic[]>('run_diagnostics');
+      const checks = await request;
       // An older check must not invalidate an Evaluation started while it was pending.
       if (version === selectionVersion.current && check === diagnosticsVersion.current) updateDiagnostics(checks);
       return checks;
     } catch (error) {
       if (version === selectionVersion.current && check === diagnosticsVersion.current) setDiagnostics(['postgres', 'opencode', 'jev'].map(id => ({ id, status: 'unavailable', message: 'Checks could not complete. Open Settings and retry.' })));
       throw error;
+    } finally {
+      if (pendingDiagnostics.current?.request === request) pendingDiagnostics.current = null;
     }
   }
 
@@ -650,6 +658,19 @@ function EvaluationApp() {
     }
     void load();
   }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop || busy || workBusy || page !== 'evaluation') return;
+    const check = () => {
+      if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
+    };
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [desktop, busy, workBusy, page]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -791,7 +812,8 @@ function EvaluationApp() {
     } catch (error) {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setReplaceKinds([]);
-        setDocumentNotice('Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.');
+        setDocumentNotice(opencodeUnavailableNotice);
+        void refreshDiagnostics().catch(() => {});
       } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
         setReplaceKinds([]);
         setDocumentNotice('Document generation cancelled. Existing content remains unchanged.');
@@ -842,7 +864,6 @@ function EvaluationApp() {
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
    const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
      : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
-   const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy;
    const canStart = !busy && !workBusy && desktop && jevReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
@@ -850,7 +871,7 @@ function EvaluationApp() {
   const cv = evaluation?.documents.find(document => document.kind === 'cv');
 
   const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
-  if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
+  if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
   const selectedVersion = selectionVersion.current;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics} historyRevision={historyRevision}
     onDeleteBusy={value => { historyDeletion.current = value; setHistoryDeleteBusy(value); }}

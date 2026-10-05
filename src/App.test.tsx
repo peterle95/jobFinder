@@ -1411,6 +1411,80 @@ test('keeps history off until migrations are ready and refreshes add-on status a
   expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
 });
 
+test('shares one startup readiness check between Settings and the document controls', async () => {
+  window.location.hash = '#/settings';
+  let finishCheck!: (value: Diagnostic[]) => void;
+  const pending = new Promise<Diagnostic[]>(resolve => { finishCheck = resolve; });
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return pending;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText('Saved settings loaded. Checks use saved settings only.');
+  await act(async () => {});
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'run_diagnostics')).toHaveLength(1);
+  await act(async () => finishCheck(checks.map(check => ({ ...check, status: 'ready', message: `${check.id} is ready.` }))));
+  await screen.findByText('opencode is ready.');
+  expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
+});
+
+test.each(['focus', 'visibility', 'settings'])('recovers document generation after a transient OpenCode outage through %s without restarting', async recovery => {
+  let opencode: Diagnostic['status'] = 'ready';
+  const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const savedCv = { id: '11', kind: 'cv', content: '# Saved CV', generatedContent: '# Saved CV', updatedAt: 'now' };
+  const evaluation = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '2', createdAt: 'now',
+    snapshots: [], runs: [{ id: '2', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' }], documents: [savedCv] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'generate_documents') {
+      if (opencode !== 'ready') throw { code: 'opencode_unavailable', message: 'SECRET provider details' };
+      return [{ ...savedCv, id: '12', kind: 'cover_letter', content: '# Recovered letter' }];
+    }
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Saved CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved CV edit' } });
+  opencode = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByText(/Install it and retry/)).toBeNull();
+  expect(document.body.textContent).not.toContain('SECRET');
+
+  opencode = 'ready';
+  if (recovery === 'focus') fireEvent.focus(window);
+  else if (recovery === 'visibility') {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    fireEvent(document, new Event('visibilitychange'));
+    visibility.mockRestore();
+  }
+  else fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  if (recovery === 'settings') fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
+  expect(screen.getByDisplayValue('# Unsaved CV edit')).toBeTruthy();
+  expect(screen.getByRole('article', { name: 'Accepted report' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByDisplayValue('# Recovered letter');
+  view.unmount();
+  vi.mocked(listen).mockClear();
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Saved CV');
+  expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
+});
+
 test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(postgres =>
   [false, true].map(opencode => ({ status, postgres, opencode })),
 )))('blocks Evaluation with a Jev setup prompt ($status, Postgres $postgres, OpenCode $opencode)', async ({ status, postgres, opencode }) => {

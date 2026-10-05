@@ -15,7 +15,8 @@ use tokio::{
 
 pub const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub const DOCUMENTS_PROMPT_VERSION: &str = "documents.v2";
-const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024 * 1024;
@@ -577,7 +578,7 @@ async fn executable() -> Option<PathBuf> {
         let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
         if !system.is_absolute() { return None; }
         let invocation = Invocation { executable: system.join("where.exe"), current_directory: system, arguments: vec!["opencode.exe".into()] };
-        if let ProcessResult::Finished { exit_code: Some(0), timed_out: false, io_failed: false, diagnostics_overflowed: false, diagnostics, .. } = execute(invocation, None, Some(VERSION_TIMEOUT), None, |_| {}).await {
+        if let ProcessResult::Finished { exit_code: Some(0), timed_out: false, io_failed: false, diagnostics_overflowed: false, diagnostics, .. } = execute(invocation, None, Some(DISCOVERY_TIMEOUT), None, |_| {}).await {
             let bytes: Vec<u8> = diagnostics.iter().filter(|chunk| chunk.stream == "stdout").flat_map(|chunk| chunk.content.iter().copied()).collect();
             return String::from_utf8(bytes).ok()?.lines().map(|line| PathBuf::from(line.trim())).find(|path| native_executable(path));
         }
@@ -659,6 +660,11 @@ pub async fn diagnostic() -> Diagnostic {
             id: "opencode",
             status: "invalid",
             message: "OpenCode --version exited unsuccessfully. Repair or reinstall OpenCode and retry. Output is withheld.",
+        },
+        Err(("timed_out", _)) => Diagnostic {
+            id: "opencode",
+            status: "unavailable",
+            message: "OpenCode was found but its version check exceeded 15 seconds. It may be busy starting up; retry Check saved settings. A timeout does not mean OpenCode needs reinstalling.",
         },
         Err(_) => Diagnostic {
             id: "opencode",
@@ -1209,6 +1215,24 @@ mod tests {
                 OsString::from("json")
             ]
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed native OpenCode, no provider calls"]
+    async fn installed_opencode_readiness_survives_repeated_checks() {
+        let executable = executable().await.expect("OpenCode must be installed");
+        for attempt in 1..=5 {
+            let started = std::time::Instant::now();
+            let results = tokio::join!(compatibility(&executable, None), compatibility(&executable, None));
+            for result in [results.0, results.1] {
+                let outcome = match &result {
+                    Ok(_) => "ready",
+                    Err((outcome, _)) => outcome,
+                };
+                println!("OpenCode check {attempt}: {outcome}, {} ms", started.elapsed().as_millis());
+                assert!(result.is_ok(), "Installed OpenCode became unavailable: {outcome}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -538,8 +538,9 @@ async fn generate_documents(
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    if opencode::diagnostic().await.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: "Connect OpenCode to generate documents" });
+    let opencode = opencode::diagnostic().await;
+    if opencode.status != "ready" {
+        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
     }
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
@@ -621,7 +622,7 @@ async fn generate_documents(
         if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
             return Err(storage::StorageError {
                 code: "opencode_unavailable",
-                message: "Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.",
+                message: "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
             });
         }
         let documents = output.documents.ok_or(storage::StorageError {
