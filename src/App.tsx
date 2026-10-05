@@ -72,7 +72,7 @@ function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSe
   const postgres = storageReady(diagnostics);
   const opencode = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const missing = [!postgres && 'Postgres', !opencode && 'OpenCode'].filter(Boolean).join(' / ');
-  return <button type="button" className="addon-status" onClick={onSetup}>
+  return <button type="button" className="addon-status btn" onClick={onSetup}>
     {diagnostics.length === 0 ? 'Checking Postgres / OpenCode…' : `${postgres ? 'History on' : 'Local session only — history off'} • ${missing ? `Connect ${missing}` : 'OpenCode connected'}`}
   </button>;
 }
@@ -873,7 +873,6 @@ function EvaluationApp() {
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           <h2 id="evaluation-title">Evaluation workspace</h2>
-          {status}
           {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => setPage('settings')}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
           {!postgresReady && <p className="helper">{sessionNote}</p>}
           {!busy && !jevReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
@@ -882,11 +881,11 @@ function EvaluationApp() {
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
-            {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
+            {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !jevReady || workBusy}>Retry latest Run</button> : null}
           </div>
-            {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
-            {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
+            {evalBusy && evaluation?.acceptedReport && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
+            {evalBusy && evaluation?.acceptedReport && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
            {evaluation && <div className="evaluation-context" key={`${evaluation.id}-${evaluation.runs.length}`}><details className="source-context" aria-label="Evaluation source snapshots"><summary>Sources used ({evaluation.snapshots.length})</summary>
               <p className="helper">{sessionOnly ? 'Read-only copies held in memory for this session only.' : 'Read-only copies saved with this Evaluation.'}</p>
              {evaluation.snapshots.length ? <ul className="snapshot-list">{evaluation.snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul> : <p className="helper">This Evaluation contains no frozen source snapshots.</p>}
@@ -937,8 +936,8 @@ function EvaluationApp() {
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
   };
   const report = evaluation?.acceptedReport;
-  const tools = <details className="workspace-tools" open={evalBusy || undefined}><summary>Evaluation workspace · sources, activity &amp; documents</summary>{workspace}</details>;
-  return <DesignShell screen={report ? reportScreen : 'start'} onNavigate={navigate} onSettings={() => setPage('settings')} onHistory={() => setPage('history')}>
+  const tools = <section className="workspace-tools" aria-label="Evaluation workspace">{workspace}</section>;
+  return <DesignShell screen={report ? reportScreen : 'start'} onNavigate={navigate} onSettings={() => setPage('settings')} onHistory={() => setPage('history')} status={status}>
     {report && evaluation ? <ReportView screen={reportScreen} report={report} run={reportRun} lifecycle={evaluation.lifecycle} selectedCriterion={selectedCriterion}
       onNavigate={navigate} onCriterion={index => { setSelectedCriterion(index); navigate('evidence'); }} onQualification={openQualifications}
       reviewed={report.uncertainty.filter(title => confirmations[report.criteria.findIndex(criterion => criterion.title === title)]).length}
@@ -952,7 +951,12 @@ function EvaluationApp() {
       </>}>
       <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
       <p className="notice" role="status">{evalNotice}</p>{tools}
-    </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}>
+    </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
+      onCancel={() => void cancelEvaluation()} canCancel={desktop}
+      runInfo={evalBusy ? <>
+        <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>
+        {runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
+      </> : undefined}>
       <p className="notice" role="status">{evalNotice}</p>
       {desktop && !busy && (!savedConfig || !jevReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
       {tools}

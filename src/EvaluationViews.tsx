@@ -6,8 +6,8 @@ export type DesignScreen = 'index' | 'start' | 'review' | 'breakdown' | 'evidenc
 const resultLabels: Record<string, string> = { meets: 'Meets', partially_meets: 'Partially meets', unknown: 'Unknown', misses: 'Misses', conflicts: 'Conflicts' };
 const verdictLabels = { have: 'Have', partially_have: 'Partially have', have_not: 'Have not' };
 
-export function DesignShell({ screen, onNavigate, onSettings, onHistory, sample = false, children }: {
-  screen: DesignScreen; onNavigate: (screen: DesignScreen) => void; onSettings?: () => void; onHistory?: () => void; sample?: boolean; children: ReactNode;
+export function DesignShell({ screen, onNavigate, onSettings, onHistory, sample = false, status, children }: {
+  screen: DesignScreen; onNavigate: (screen: DesignScreen) => void; onSettings?: () => void; onHistory?: () => void; sample?: boolean; status?: ReactNode; children: ReactNode;
 }) {
   const targets = { start: 'start', review: 'start', breakdown: 'review', evidence: 'breakdown', index: 'start' } as const;
   const labels = { start: '', review: 'New evaluation', breakdown: '← Evaluation overview', evidence: '← All requirements', index: '' };
@@ -15,8 +15,8 @@ export function DesignShell({ screen, onNavigate, onSettings, onHistory, sample 
   return <div className={`design-shell design-${screen}`}>
     <div className="wrap">
       {screen !== 'index' && <header className="glass"><a className="brand" href={link('start')} onClick={event => { event.preventDefault(); onNavigate('start'); }}><span className="mark">JF</span>jobFinder</a>
-        {screen === 'start' ? <nav aria-label="Workspace"><button className="btn" onClick={onSettings}>Settings</button><button className="btn" aria-label="Local History" onClick={onHistory}>Local history</button><span className="workspace">Local workspace</span></nav>
-          : <a className={screen === 'review' ? 'link' : 'btn'} href={link(targets[screen])} onClick={event => { event.preventDefault(); onNavigate(targets[screen]); }}>{labels[screen]}</a>}
+        {screen === 'start' ? <nav aria-label="Workspace">{status}<button className="btn" onClick={onSettings}>Settings</button><button className="btn" aria-label="Local History" onClick={onHistory}>Local history</button><span className="workspace">Local workspace</span></nav>
+          : <nav aria-label="Workspace">{status}<a className={screen === 'review' ? 'link' : 'btn'} href={link(targets[screen])} onClick={event => { event.preventDefault(); onNavigate(targets[screen]); }}>{labels[screen]}</a></nav>}
       </header>}
       {children}
       {screen !== 'index' && <footer className="foot"><span>{screen === 'start' ? 'jobFinder' : sample && screen === 'evidence' ? 'jobFinder · Saved statements reproduced from your reference' : 'jobFinder · Read-only sources'}</span>
@@ -26,14 +26,15 @@ export function DesignShell({ screen, onNavigate, onSettings, onHistory, sample 
   </div>;
 }
 
-export function StartView({ posting, onPosting, onSubmit, canStart, running = false, children }: {
-  posting: string; onPosting: (posting: string) => void; onSubmit: () => void; canStart: boolean; running?: boolean; children?: ReactNode;
+export function StartView({ posting, onPosting, onSubmit, canStart, running = false, onCancel, canCancel = false, runInfo, children }: {
+  posting: string; onPosting: (posting: string) => void; onSubmit: () => void; canStart: boolean; running?: boolean; onCancel?: () => void; canCancel?: boolean; runInfo?: ReactNode; children?: ReactNode;
 }) {
   return <main id="main" tabIndex={-1}><div className="intro"><h1>A clearer view of your fit.</h1><p>Compare a job posting with your saved career materials. Understand the match, then review the evidence.</p></div>
     <div className="layout"><form className="posting glass" aria-busy={running} onSubmit={event => { event.preventDefault(); if (canStart) onSubmit(); }}>
       <label htmlFor="posting">Evaluate one posting <span>Job description</span></label>
       <textarea id="posting" aria-label="Job posting" placeholder="Paste the job posting text here…" required value={posting} onChange={event => onPosting(event.target.value)} autoComplete="off" spellCheck={false} />
-      <div className="form-bottom"><button className="btn primary" disabled={!canStart} aria-label={running ? 'Evaluating...' : 'Start Evaluation'}>{running ? 'Evaluating…' : 'Start evaluation'} <span aria-hidden="true">↗</span></button><p className="hint" /></div>
+      <div className="form-bottom"><div className="actions"><button className="btn primary" disabled={!canStart} aria-label={running ? 'Evaluating...' : 'Start Evaluation'}>{running ? 'Evaluating…' : 'Start evaluation'} <span aria-hidden="true">↗</span></button>{running && onCancel && <button className="btn" type="button" onClick={onCancel} disabled={!canCancel}>Cancel active Run</button>}</div><p className="hint" /></div>
+      {runInfo && <div className="legacy-content">{runInfo}</div>}
     </form><aside className="side glass"><h2>From posting to perspective</h2>
       <div className="step"><span className="num">01</span><div><strong>Add the opportunity</strong><p>Paste the full posting, including its requirements.</p></div></div>
       <div className="step"><span className="num">02</span><div><strong>Compare your experience</strong><p>Evaluate against your saved sources and corrections.</p></div></div>
