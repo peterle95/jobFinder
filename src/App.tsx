@@ -2,9 +2,11 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, typ
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import CvPreview from './CvPreview';
+import { DesignShell, StartView, ReportView, criterionExplanation, type DesignScreen } from './EvaluationViews';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
+const DesignPreview = import.meta.env.DEV ? lazy(() => import('./DesignPreview')) : null;
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
@@ -37,16 +39,16 @@ type Verdict = 'have' | 'partially_have' | 'have_not';
 const verdictLabels = { have: 'Have', partially_have: 'Partially have', have_not: 'Have not' };
 const confirmationLabels = { have: 'I have this', partially_have: 'I partially have this', have_not: "I don't have this" };
 type RememberedQualification = { normalizedStatement: string; verdict: Verdict; updatedAt: string };
-type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
+export type Criterion = { title: string; weight: number; status: string; rationale: string; evidence: Evidence[];
   suggestion?: { statement: string; verdict: Verdict };
   qualification?: { verdict: Verdict; source: 'remembered' | 'confirmed_by_you'; statement?: string; matchKind?: 'exact' | 'semantic'; supportingQualifications?: { statement: string; verdict: Verdict }[] } };
-type Report = {
+export type Report = {
   score: number; recommendation: string; criteria: Criterion[];
   strengths: string[]; gaps: string[]; uncertainty: string[]; conflicts: string[]; actions: string[];
   sources: { title: string; url: string }[];
 };
 type RunDiagnostic = { position: number; kind: string; content: number[]; recordedAt: string };
-type Run = {
+export type Run = {
   id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
   model: string; effort: string; diagnostics?: RunDiagnostic[];
 };
@@ -73,28 +75,6 @@ function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSe
   return <button type="button" className="addon-status" onClick={onSetup}>
     {diagnostics.length === 0 ? 'Checking Postgres / OpenCode…' : `${postgres ? 'History on' : 'Local session only — history off'} • ${missing ? `Connect ${missing}` : 'OpenCode connected'}`}
   </button>;
-}
-
-function criterionExplanation(criterion: Criterion) {
-  if (criterion.qualification) {
-    if (criterion.qualification.supportingQualifications?.length) {
-      return `Your verified saved statements establish ${criterion.status === 'meets' ? 'the whole requirement together' : 'part of this requirement'}. Their original saved verdicts have not changed.`;
-    }
-    if (criterion.qualification.matchKind === 'semantic') {
-      return `Your saved “${verdictLabels[criterion.qualification.verdict]}” correction was matched to this requirement by equivalent meaning, even though the wording differs.`;
-    }
-    const origin = criterion.qualification.source === 'remembered' ? 'Your saved answer says' : 'You confirmed';
-    return `${origin} you ${criterion.qualification.verdict === 'have_not' ? 'do not have' : verdictLabels[criterion.qualification.verdict].toLowerCase()} this qualification. This result is based on your answer.`;
-  }
-  // Translate the engine's stock wording for saved reports as well as new ones.
-  if (!criterion.rationale.startsWith('Selected career material')) return criterion.rationale;
-  return ({
-    meets: 'The evaluator judged the cited material to show that you meet the whole requirement.',
-    partially_meets: 'The evaluator found related experience, but judged it insufficient to confirm the whole requirement. Check the passage for the skills, scope, or level of experience requested.',
-    misses: 'The evaluator found an explicit statement in the cited material that you do not meet this requirement. Missing information alone does not count as a failure.',
-    conflicts: 'The evaluator found contradictory evidence about this requirement, so it could not give a consistent result.',
-    unknown: 'The evaluator could not find enough clear evidence to decide. This does not mean you lack the qualification.',
-  } as Record<string, string>)[criterion.status] ?? criterion.rationale;
 }
 
 function EvidencePassage({ item, requirement }: { item: Evidence; requirement: string }) {
@@ -544,6 +524,8 @@ function RunTechnicalDetails({ run }: { run: Run }) {
 }
 
 function EvaluationApp() {
+  const [reportScreen, setReportScreen] = useState<'review' | 'breakdown' | 'evidence'>('review');
+  const [selectedCriterion, setSelectedCriterion] = useState(0);
   const [page, setPage] = useState<'evaluation' | 'history' | 'settings'>(() =>
     window.location.hash.startsWith('#/settings') ? 'settings' : window.location.hash.startsWith('#/history') ? 'history' : 'evaluation');
   const [qualificationSearch, setQualificationSearch] = useState('');
@@ -558,7 +540,6 @@ function EvaluationApp() {
   const selectionVersion = useRef(0);
   const diagnosticsVersion = useRef(0);
   const pendingDiagnostics = useRef<{ version: number; request: Promise<Diagnostic[]> } | null>(null);
-  const criteriaListRef = useRef<HTMLUListElement>(null);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
   const [documentBusy, setDocumentBusy] = useState(false);
@@ -698,6 +679,8 @@ function EvaluationApp() {
       const onEvent = new Channel<RunEvent>((event) => setRunEvents(previous => [...previous, event]));
       const result = await invoke<Evaluation>(command, { ...arguments_, timeout_ms: null, on_event: onEvent });
       setEvaluation(result);
+      setReportScreen('review');
+      setSelectedCriterion(0);
       void refreshDiagnostics().catch(() => {});
       await notifyHistoryChanged();
       const latestRun = result.runs.at(-1);
@@ -742,6 +725,8 @@ function EvaluationApp() {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
       if (version !== selectionVersion.current) return;
       setEvaluation(selected);
+      setReportScreen('review');
+      setSelectedCriterion(0);
       setPosting(selected.posting);
       setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
     } catch {
@@ -778,11 +763,11 @@ function EvaluationApp() {
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || workBusy;
-    return <div className="actions" role="group" aria-label={`${heading}: ${item}`}>
+    return <div className="choices" role="group" aria-label={`${heading}: ${item}`}>
       {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {confirmationLabels[suggestion.verdict]}</button> : <>
         <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
         <button type="button" aria-pressed={pending === 'partially_have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'partially_have' }))}>I partially have this</button>
-        <button type="button" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don't have this</button>
+        <button type="button" aria-label="I don't have this" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don’t have this</button>
       </>}
       {pending && <><span className="helper">Pending: {confirmationLabels[pending]}</span>
         <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
@@ -884,22 +869,22 @@ function EvaluationApp() {
     }}
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
 
-  return <div className="shell">
-    <header><a className="brand" href="#main"><span aria-hidden="true">JF</span> jobFinder</a><span className="header-actions">{status}<button type="button" onClick={() => setPage('settings')}>Settings</button>{savedConfig && <button type="button" onClick={() => setPage('history')}>Local History</button>}<span className="badge">Local workspace - Evaluation</span></span></header>
-    <main id="main" tabIndex={-1}>
+  const workspace = <div className="legacy-content">
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
-          <h2 id="evaluation-title">Evaluate one posting</h2>
+          <h2 id="evaluation-title">Evaluation workspace</h2>
+          {status}
+          {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => setPage('settings')}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
           {!postgresReady && <p className="helper">{sessionNote}</p>}
           {!busy && !jevReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-          <textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
+          {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
-          <div className="actions"><button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button>
+          <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
+          <div className="actions">
             {evalBusy && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !jevReady || workBusy}>Retry latest Run</button> : null}
           </div>
-            <p className="notice" role="status">{evalNotice}</p>
             {evalBusy && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
            {evaluation && <div className="evaluation-context" key={`${evaluation.id}-${evaluation.runs.length}`}><details className="source-context" aria-label="Evaluation source snapshots"><summary>Sources used ({evaluation.snapshots.length})</summary>
@@ -912,46 +897,7 @@ function EvaluationApp() {
              {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
              <RunTechnicalDetails run={run} />
           </li>)}</ul></details> : null}</div>}
-        {evaluation?.acceptedReport && <article className="report" aria-label="Accepted report">
-          <div className="score-block"><div className="score">{evaluation.acceptedReport.score}<small>/100</small></div>
-            <div><p className="eyebrow">Recommendation</p><h3>{evaluation.acceptedReport.recommendation}</h3>
-               <small>Evaluation {evaluation.lifecycle} - Run {reportRun?.id} {reportRun?.lifecycle} - {reportRun?.model} - {reportRun?.effort}</small></div></div>
-          <details key={`${evaluation.id}-${evaluation.reportRunId}-requirements`}><summary>Requirements & why they match ({evaluation.acceptedReport.criteria.length})</summary>
-          <div className="section-heading"><div>
-          <p className="criteria-guide">Each percentage is a requirement’s share of the overall score, not the evaluator’s confidence. Meets earns full points; partially meets earns half; other results earn no points.</p></div>
-          <div className="actions"><button type="button" className="quiet-button" onClick={() => criteriaListRef.current?.querySelectorAll('details').forEach(d => { d.open = true; })}>Expand all requirements</button>
-          <button type="button" className="quiet-button" onClick={() => criteriaListRef.current?.querySelectorAll('details').forEach(d => { d.open = false; })}>Collapse all requirements</button></div></div>
-          <details className="assessment-guide"><summary>How are these results decided?</summary>
-            <p>The evaluator compares each requirement by meaning with passages from your CV / career materials and your saved corrections. Equivalent wording can support “Meets”; related but incomplete evidence can support “Partially meets”. An explicit shortfall is “Misses”, contradictory evidence is “Conflicts”, and insufficient evidence is “Unknown”. Your confirmations and exact saved answers take priority; high-confidence equivalent saved corrections are also applied.</p>
-            <p>The excerpts below help you review the decision. Previews are selected by matching words, not a separate assessment. The evaluator records a verdict for the full cited passage; it does not identify exactly which part of a requirement is missing.</p>
-          </details>
-          <ul className="criteria" ref={criteriaListRef} key={`${evaluation.id}-${evaluation.reportRunId}`}>{evaluation.acceptedReport.criteria.map((criterion, index) => <li key={index} className="criterion"><details>
-            <summary><div className="diagnostic-heading"><div className="criterion-title"><h3>{criterion.title}</h3><span className="criterion-weight"><strong>{criterion.weight}%</strong> of overall score</span></div><span className={`status ${criterion.status === 'meets' ? 'ready' : ['unknown', 'partially_meets'].includes(criterion.status) ? 'missing' : 'invalid'}`}>{criterion.status.replace('_', ' ')}</span></div></summary>
-            {criterion.qualification ? <>
-              <button type="button" className="badge" title="View this stored qualification" onClick={() => openQualifications(criterion.qualification!.statement ?? criterion.title)}>{criterion.qualification.source === 'remembered' ? 'Saved correction' : 'confirmed by you'}</button>
-              {criterion.qualification.supportingQualifications?.length ? <div className="helper">Saved supporting statements:
-                <ul>{criterion.qualification.supportingQualifications.map(item => <li key={item.statement}><button type="button" className="quiet-button" title="View this stored qualification" onClick={() => openQualifications(item.statement)}><q>{item.statement}</q></button> — {verdictLabels[item.verdict]}</li>)}</ul>
-              </div> : criterion.qualification.statement && <p className="helper">{criterion.qualification.source === 'remembered' ? 'Saved statement' : 'Confirmed statement'}: <q>{criterion.qualification.statement}</q> — {verdictLabels[criterion.qualification.verdict]}{criterion.qualification.matchKind && ` · ${criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}`}</p>}
-              {criterion.qualification.matchKind === 'semantic' && confirmationControls(criterion.title, 'Review saved match')}
-            </> : criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
-            {criterion.suggestion && <div>
-              <button type="button" className="badge" title="View this stored qualification" onClick={() => openQualifications(criterion.suggestion!.statement)}>suggested from memory — confirm</button>
-              <p className="helper">Remembered statement: <span>{criterion.suggestion.statement}</span> — {verdictLabels[criterion.suggestion.verdict]}</p>
-              {confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}
-            </div>}
-            <p className="criterion-explanation"><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
-            <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? 0.5 : 0)} / {criterion.weight} possible points</strong>.</p>
-            {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, position) => <EvidencePassage key={position} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
-          </details></li>)}</ul>
-          </details>
-          {[['Strengths', evaluation.acceptedReport.strengths], ['Gaps', evaluation.acceptedReport.gaps], ['Uncertainty', evaluation.acceptedReport.uncertainty], ['Conflicts', evaluation.acceptedReport.conflicts]].map(([heading, items]) => (
-            (items as string[]).length > 0 && <div key={heading as string}><h3>{heading}</h3>
-              <ul className="source-list">{(items as string[]).map(item => <li key={item}>{item}
-                {heading === 'Uncertainty' && confirmationControls(item, heading)}
-              </li>)}</ul></div>
-          ))}
-          <div className="actions"><button type="button" className="primary" disabled={!desktop || busy || workBusy || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button>
-            <span className="helper">Have earns full points; Partially have earns half; Have not earns none. {sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</span></div>
+         {evaluation?.acceptedReport && <section>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
             {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
@@ -976,14 +922,45 @@ function EvaluationApp() {
                 </section>;
              })}
             </section>}
-          </article>}
+          </section>}
           {pdfPrototype && PrototypeGeneratedCv && <Suspense fallback={<p>Loading PDF prototype...</p>}><PrototypeGeneratedCv key={evaluation?.id ?? 'sample'} sourceMarkdown={cv ? documentDrafts[cv.id] ?? cv.content : undefined} /></Suspense>}
       </section>
-    </main>
-    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
   </div>;
+
+  const navigate = (screen: DesignScreen) => {
+    if (screen === 'start') {
+      if (workBusy) return;
+      selectionVersion.current++;
+      setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); setRunEvents([]); setPosting('');
+      setEvalNotice('Enter a job posting, then start the Evaluation against the saved sources.');
+    } else if (screen !== 'index') setReportScreen(screen);
+    requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
+  };
+  const report = evaluation?.acceptedReport;
+  const tools = <details className="workspace-tools" open={evalBusy || undefined}><summary>Evaluation workspace · sources, activity &amp; documents</summary>{workspace}</details>;
+  return <DesignShell screen={report ? reportScreen : 'start'} onNavigate={navigate} onSettings={() => setPage('settings')} onHistory={() => setPage('history')}>
+    {report && evaluation ? <ReportView screen={reportScreen} report={report} run={reportRun} lifecycle={evaluation.lifecycle} selectedCriterion={selectedCriterion}
+      onNavigate={navigate} onCriterion={index => { setSelectedCriterion(index); navigate('evidence'); }} onQualification={openQualifications}
+      reviewed={report.uncertainty.filter(title => confirmations[report.criteria.findIndex(criterion => criterion.title === title)]).length}
+      renderControls={confirmationControls} renderEvidence={criterion => <>
+        {!criterion.qualification && criterion.evidence.some(item => item.kind === 'local') && <span className="badge">CV / career materials</span>}
+        {criterion.qualification?.matchKind && <p className="helper">{criterion.qualification.matchKind === 'semantic' ? 'Equivalent meaning' : 'Exact match'}</p>}
+        {criterion.suggestion && <div><button type="button" className="btn" onClick={() => openQualifications(criterion.suggestion!.statement)}>suggested from memory — confirm</button><p className="helper">Remembered statement: {criterion.suggestion.statement} — {verdictLabels[criterion.suggestion.verdict]}</p>{confirmationControls(criterion.title, 'Suggested from memory', criterion.suggestion)}</div>}
+        <p><strong>Why this result: </strong>{criterionExplanation(criterion)}</p>
+        <p className="helper">Score contribution: <strong>{criterion.weight * (criterion.status === 'meets' ? 1 : criterion.status === 'partially_meets' ? .5 : 0)} / {criterion.weight} possible points</strong>.</p>
+        {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, index) => <EvidencePassage key={index} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
+      </>}>
+      <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
+      <p className="notice" role="status">{evalNotice}</p>{tools}
+    </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}>
+      <p className="notice" role="status">{evalNotice}</p>
+      {desktop && !busy && (!savedConfig || !jevReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
+      {tools}
+    </StartView>}
+  </DesignShell>;
 }
 
 export default function App() {
+  if (DesignPreview && new URLSearchParams(window.location.search).has('design')) return <Suspense fallback={<p>Loading design preview…</p>}><DesignPreview /></Suspense>;
   return <EvaluationApp />;
 }

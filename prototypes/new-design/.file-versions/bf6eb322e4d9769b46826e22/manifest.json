@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 2,
+  "fileName": "requirements-review.html",
+  "currentVersionId": "3b5f6ff8-5a35-4deb-94fc-4a0ee2805908",
+  "entries": [
+    {
+      "id": "3b5f6ff8-5a35-4deb-94fc-4a0ee2805908",
+      "fileName": "requirements-review.html",
+      "version": 1,
+      "label": "Version 1",
+      "createdAt": 1791184262527,
+      "source": "ai",
+      "prompt": "Continue from the stopped or incomplete turn. Read the conversation, current project files, and any visible errors, then take the next concrete step. If a primary artifact already exists, update it in place; otherwise create the missing primary artifact and summarize what changed.",
+      "size": 10539,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0001-3b5f6ff8-5a35-4deb-94fc-4a0ee2805908.html",
+      "contentDigest": "ae887f2508b31dbbb925125aaf8d54e15847fdf61287ec6bddda1a7c4b80f878",
+      "promptSource": "message"
+    }
+  ]
+}

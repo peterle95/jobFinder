@@ -25,6 +25,19 @@ npm run tauri -- build --debug --no-bundle
 
 `npm run dev` opens only a browser preview at `http://127.0.0.1:1420`; saving and diagnostics are disabled there, not simulated.
 
+### Glass redesign
+
+The Evaluation desk implements the start, review, requirement breakdown, and evidence screens from `prototypes/new-design/`. Open **Requirements & why they match** from a report, filter results, then expand a requirement and select **Review evidence**. Confirmations stay pending until **Recalculate**. **Evaluation workspace · sources, activity & documents** contains retries, source snapshots, diagnostics, and document controls.
+
+With `npm run dev` running, open `http://127.0.0.1:1420/?design=index` for the five-screen comparison gallery. It uses the production view components with the supplied sample data; its answers are stored separately in browser storage and never run the evaluator. This gallery is development-only.
+
+```powershell
+npx playwright install chromium  # once, for visual checks
+npm run design:check
+```
+
+The check starts Vite if needed, compares every pixel at 1440, 780, and 390 px widths, and exercises posting validation, navigation, verdict filters, disclosures, and shared review answers. Screenshots, diffs, layout measurements, and results are written to `test-results/new-design/`. The evidence reference's fixed 867 px panel is constrained to the available width for mobile/tablet comparisons; desktop references are unchanged. The implementation also handles blocked storage and the reference's missing answer-status element.
+
 ## Install and update on Windows
 
 Download the signed `jobFinder_<version>_x64-setup.exe` from the GitHub release and run it as the Windows user who will use jobFinder. The thin, per-user NSIS installer installs the production frontend and Rust runtime. If WebView2 is missing, it downloads the bootstrapper and runs its visible installer. No Node.js, Rust, Visual Studio, or development checkout is needed to install jobFinder. PostgreSQL and OpenCode are never silently installed.
@@ -33,7 +46,7 @@ Evaluation requires a Jev API key entered in setup and selected career materials
 
 ## Generate and export a CV
 
-After an accepted, Postgres-backed Evaluation, select **Generate CV** (requires OpenCode). The editable Markdown sits beside a formatted preview, following option A selected in [#34](https://github.com/peterle95/jobFinder/issues/34). Edits update the preview immediately; **Save CV** keeps them in jobFinder and **Copy CV** copies the Markdown.
+After an accepted, Postgres-backed Evaluation, expand **Evaluation workspace · sources, activity & documents** and select **Generate CV** (requires OpenCode). The editable Markdown sits beside a formatted preview, following option A selected in [#34](https://github.com/peterle95/jobFinder/issues/34). Edits update the preview immediately; **Save CV** keeps them in jobFinder and **Copy CV** copies the Markdown.
 
 Select **Print / Save as PDF** beside Save/Copy, choose **Microsoft Print to PDF** on Windows, and choose a destination. Use A4 paper. The print stylesheet suppresses the browser's date/time, app title, URL, and page-number headers and footers in current Chromium/WebView2, preserving the 18 mm page margins. Export includes the current draft, even unsaved edits, and prints only the CV in black on white. The native dialog controls final pagination; no PDF is saved until you confirm it. Rendering and PDF export are local. Cover letters remain editable/copyable Markdown.
 

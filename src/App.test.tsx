@@ -17,6 +17,7 @@ const checks: Diagnostic[] = [missing,
 let persisted: Config | null;
 
 beforeEach(() => {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   persisted = null;
   vi.mocked(isTauri).mockReturnValue(true);
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -36,6 +37,18 @@ async function openEvaluationInMain(evaluationId: string) {
     return found as unknown as [string, (event: { payload: { evaluation_id: string } }) => void];
   });
   call[1]({ payload: { evaluation_id: evaluationId } });
+}
+
+async function openEvidence(title: string) {
+  const back = screen.queryByRole('link', { name: '← All requirements' });
+  if (back) fireEvent.click(back);
+  const overview = await screen.findByRole('main', { name: 'Accepted report' });
+  const breakdown = within(overview).queryByRole('link', { name: /Requirements & why they match/ });
+  if (breakdown) fireEvent.click(breakdown);
+  const row = (await screen.findByText(title, { selector: '.title' })).closest('details')!;
+  if (!row.open) fireEvent.click(row.querySelector('summary')!);
+  fireEvent.click(within(row).getByRole('link', { name: /Review .*evidence/ }));
+  return (await screen.findByRole('heading', { name: title })).closest('section')!;
 }
 
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
@@ -283,9 +296,10 @@ test.each([
   });
   render(<App />);
   await openEvaluationInMain('1');
+  await openEvidence(title);
   await screen.findByText('suggested from memory — confirm');
-  expect(screen.getByText('german b2')).toBeTruthy();
-  expect(screen.getByText('unknown', { exact: true })).toBeTruthy();
+  expect(screen.getByText(/Remembered statement: german b2/)).toBeTruthy();
+  expect(screen.getByText('Unknown', { exact: true })).toBeTruthy();
   expect(screen.queryByText('remembered', { exact: true })).toBeNull();
   const suggestion = within(screen.getByRole('group', { name: `Suggested from memory: ${title}` }));
   fireEvent.click(suggestion.getByRole('button', { name: `Confirm: ${label}` }));
@@ -294,7 +308,7 @@ test.each([
   expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
   fireEvent.click(suggestion.getByRole('button', { name: 'Undo' }));
   expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
-  const uncertainty = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const uncertainty = within(screen.getByRole('group', { name: `Review saved match: ${title}` }));
   fireEvent.click(uncertainty.getByRole('button', { name: label }));
   expect(suggestion.getByRole('button', { name: `Confirm: ${label}` }).getAttribute('aria-pressed')).toBe('true');
   expect(uncertainty.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true');
@@ -362,9 +376,10 @@ test('confirmations share pending choices, undo, survive save failure, and recal
     { criterionIndex: 0, verdict: 'have' }, { criterionIndex: 1, verdict: 'have_not' },
   ] });
   expect(screen.getByText('Partial match')).toBeTruthy();
-  expect(screen.getAllByText('confirmed by you')).toHaveLength(2);
   expect(within(screen.getByRole('heading', { name: /Run 2/ }).closest('li')!).getByText('recalculates Run 1')).toBeTruthy();
   expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(within(await openEvidence('German B2')).getByText('confirmed by you')).toBeTruthy();
+  expect(within(await openEvidence('Rust systems')).getByText('confirmed by you')).toBeTruthy();
   expect(report.criteria[0].status).toBe('unknown');
 });
 
@@ -382,10 +397,18 @@ test('pending confirmations reset when another Evaluation is selected', async ()
   await openEvaluationInMain('1');
   fireEvent.click(await screen.findByRole('button', { name: 'I have this' }));
   expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  const evidence = within(await openEvidence('German B2'));
+  expect(evidence.getByRole('button', { name: 'I have this' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(screen.getByRole('link', { name: '← All requirements' }));
+  fireEvent.click(screen.getByRole('link', { name: '← Evaluation overview' }));
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
   await openEvaluationInMain('2');
   await screen.findByText(/Evaluation accepted. Its frozen inputs/);
   expect(screen.queryByText('Pending: I have this')).toBeNull();
   expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('link', { name: 'New evaluation' }));
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
+  expect((screen.getByRole('textbox', { name: 'Job posting' }) as HTMLTextAreaElement).value).toBe('');
 });
 
 test('a stale Evaluation load never overwrites a newer selection', async () => {
@@ -440,24 +463,28 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
   expect(screen.queryByText('Job posting')).toBeNull();
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   expect(screen.queryByText(/Uses the saved source boundary only/)).toBeNull();
   const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
   expect(start.disabled).toBe(true);
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Senior engineer posting' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
   expect(start.disabled).toBe(false);
   fireEvent.click(start);
   expect(await screen.findByText('Strong match')).toBeTruthy();
+  await openEvidence('Relevant experience');
   expect(screen.getByRole('heading', { name: 'Relevant experience' })).toBeTruthy();
-  expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
+  expect(screen.getByText(/Requirement 01 · 100% of overall score/)).toBeTruthy();
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
   expect(screen.getByText('Read-only copies held in memory for this session only.')).toBeTruthy();
   expect(screen.getByText(/Session work is discarded on restart\./)).toBeTruthy();
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('link', { name: '← All requirements' }));
+  fireEvent.click(screen.getByRole('link', { name: '← Evaluation overview' }));
+  expect(screen.getByText('Evaluation · Run session-run-1')).toBeTruthy();
+  expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
@@ -467,7 +494,8 @@ test('submits a full session report without Postgres, keeps provenance on retry,
       evaluation_id: 'session-evaluation', prior_run_id: 'session-run-1', timeout_ms: null, on_event: {},
     }));
     expect(await screen.findByText(/retries Run session-run-1/)).toBeTruthy();
-    expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
+    expect(screen.getByText('Evaluation · Run session-run-1')).toBeTruthy();
+    expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
     expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
@@ -480,12 +508,13 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
     expect(screen.getByText('Strong match')).toBeTruthy();
+    await openEvidence('Relevant experience');
     expect(screen.getAllByText('Frozen excerpt.')).toHaveLength(2);
 
     view.unmount();
     render(<App />);
     await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
-    expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+    expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
     expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('');
     fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
     await screen.findByText(/No Evaluations saved yet/);
@@ -513,14 +542,18 @@ test('explains requirement weights and verdicts with readable previews and intac
   });
   render(<App />);
   await openEvaluationInMain('1');
-  await screen.findByText(/Requirements & why they match/);
-  const row = (title: string) => screen.getByRole('heading', { name: title }).closest('li')!;
-  const meets = row(titles[0]);
-  expect(within(meets).getByText('19%').parentElement?.textContent).toBe('19% of overall score');
-  const outer = meets.querySelector(':scope > details') as HTMLDetailsElement;
-  expect(outer.open).toBe(false);
-  fireEvent.click(meets.querySelector(':scope > details > summary') as HTMLElement);
-  expect(outer.open).toBe(true);
+  fireEvent.click(await screen.findByRole('link', { name: /Requirements & why they match/ }));
+  const filters = within(screen.getByRole('group', { name: 'Filter requirement results' }));
+  for (const name of ['All · 6', 'Partial · 2', 'Meets · 1', 'Unknown · 1', 'Misses · 1', 'Conflicts · 1']) expect(filters.getByRole('button', { name })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Expand all shown' }));
+  expect(document.querySelectorAll('.row[open]')).toHaveLength(6);
+  fireEvent.click(filters.getByRole('button', { name: 'Unknown · 1' }));
+  expect(document.querySelectorAll('.row:not([hidden])')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Collapse all shown' }));
+  expect(document.querySelectorAll('.row[open]')).toHaveLength(5);
+  fireEvent.click(filters.getByRole('button', { name: 'All · 6' }));
+  const meets = await openEvidence(titles[0]);
+  expect(within(meets).getByText('Requirement 01 · 19% of overall score')).toBeTruthy();
   expect(within(meets).getByText('19 / 19 possible points')).toBeTruthy();
   expect(within(meets).getByText(/meet the whole requirement/)).toBeTruthy();
   expect(meets.querySelector('blockquote')?.textContent).toBe('Built TypeScript and React interfaces.');
@@ -532,17 +565,19 @@ test('explains requirement weights and verdicts with readable previews and intac
   expect(details.open).toBe(true);
   expect(details.querySelector('blockquote')?.textContent).toBe(excerpt);
   expect(within(details).getByText(config.careerMaterialPaths[0])).toBeTruthy();
-  const partial = row(titles[1]);
+  const partial = await openEvidence(titles[1]);
   expect(within(partial).getByText('9.5 / 19 possible points')).toBeTruthy();
   expect(within(partial).getByText(/insufficient to confirm the whole requirement/)).toBeTruthy();
   expect(partial.querySelector('blockquote')?.textContent).toBe('Integrated RESTful APIs with Node.js.No distributed systems experience.');
-  expect(within(row(titles[2])).getByText(/Missing information alone does not count as a failure/)).toBeTruthy();
-  expect(row(titles[2]).querySelector('blockquote')?.textContent).toBe('No distributed systems experience.');
-  expect(within(row(titles[3])).getByText(/This does not mean you lack the qualification/)).toBeTruthy();
-  expect(row(titles[3]).querySelector('blockquote')).toBeNull();
-  expect(within(row(titles[4])).getByText(/contradictory evidence/)).toBeTruthy();
-  for (const title of titles.slice(2)) expect(within(row(title)).getByText('0 / 20 possible points')).toBeTruthy();
-  const external = row('Accessible interfaces');
+  const misses = await openEvidence(titles[2]);
+  expect(within(misses).getByText(/Missing information alone does not count as a failure/)).toBeTruthy();
+  expect(misses.querySelector('blockquote')?.textContent).toBe('No distributed systems experience.');
+  const unknown = await openEvidence(titles[3]);
+  expect(within(unknown).getByText(/This does not mean you lack the qualification/)).toBeTruthy();
+  expect(unknown.querySelector('blockquote')).toBeNull();
+  expect(within(await openEvidence(titles[4])).getByText(/contradictory evidence/)).toBeTruthy();
+  for (const title of titles.slice(2)) expect(within(await openEvidence(title)).getByText('0 / 20 possible points')).toBeTruthy();
+  const external = await openEvidence('Accessible interfaces');
   expect(within(external).getByText(/Source passage preview/)).toBeTruthy();
   expect(within(external).getByText(/The portfolio shows related work/)).toBeTruthy();
   expect(within(external).getByRole('link').getAttribute('href')).toBe('https://example.com');
@@ -561,11 +596,12 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   await openEvaluationInMain('27');
+  await openEvidence('German B2');
   expect(await screen.findByText('Saved correction')).toBeTruthy();
   expect(screen.queryByText(/V1|V2/)).toBeNull();
-  expect(screen.getByText('meets')).toBeTruthy();
+  expect(screen.getByText('Meets')).toBeTruthy();
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
 });
 
@@ -595,10 +631,8 @@ test.each([
   });
   render(<App />);
   await openEvaluationInMain('27');
-  fireEvent.click(await screen.findByText(/Requirements & why they match/));
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
-  fireEvent.click(row.querySelector('summary')!);
-  const controls = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const row = await openEvidence(title);
+  const controls = within(screen.getByRole('group', { name: `Review saved match: ${title}` }));
   const confirm = controls.getByRole('button', { name: "I don't have this" });
   await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(confirm);
@@ -614,7 +648,7 @@ test.each([
   expect(panel.getByText('german b2')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
-  expect(within(screen.getByRole('group', { name: `Uncertainty: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: `Review saved match: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
   expect(JSON.stringify(evaluation)).toBe(original);
   expect(invoke).not.toHaveBeenCalledWith('delete_remembered_qualification', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
@@ -637,16 +671,16 @@ test('shows the original saved correction behind a semantic match and allows a p
   });
   render(<App />);
   await openEvaluationInMain('27');
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  const row = await openEvidence(title);
   expect(within(row).getByText('Saved correction')).toBeTruthy();
-  expect(within(row).getByText(statement)).toBeTruthy();
+  expect(within(row).getByRole('button', { name: `“${statement}”` })).toBeTruthy();
   expect(within(row).getByText(/wording differs/)).toBeTruthy();
   expect(within(row).getByText(/Equivalent meaning/)).toBeTruthy();
   expect(within(row).queryByText('CV / career materials')).toBeNull();
   const controls = within(row).getByRole('group', { name: `Review saved match: ${title}` });
   fireEvent.click(within(controls).getByRole('button', { name: "I don't have this" }));
   expect(within(controls).getByText("Pending: I don't have this")).toBeTruthy();
-  expect(within(row).getByText('meets')).toBeTruthy();
+  expect(within(row).getByText('Meets')).toBeTruthy();
   fireEvent.click(within(controls).getByRole('button', { name: 'Undo' }));
   expect(within(controls).queryByText(/Pending:/)).toBeNull();
 });
@@ -668,7 +702,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
@@ -749,7 +783,7 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   await openEvaluationInMain('2');
   await screen.findByText('The saved requirement filter could not be displayed.');
   expect(screen.queryByText(raw)).toBeNull();
@@ -771,8 +805,8 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByText(/could not complete/);
   expect(document.body.textContent).not.toContain('SECRET');
@@ -787,8 +821,8 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
@@ -810,7 +844,7 @@ test('exposes cancellation while Generated Documents are active', async () => {
   });
   render(<App />);
   await screen.findByRole('button', { name: 'History on • OpenCode connected' });
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: evaluation.posting } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByRole('button', { name: 'Generate CV' });
   fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
@@ -857,7 +891,7 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   }
   fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
@@ -926,10 +960,10 @@ test.each(['meets', 'partially_meets'])('shows original Have sources for a %s co
   });
   render(<App />);
   await openEvaluationInMain('27');
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  const row = await openEvidence(title);
   expect(within(row).getByText(/original saved verdicts have not changed/)).toBeTruthy();
-  expect(within(row).getAllByText(/— Have/)).toHaveLength(2);
-  expect(within(row).queryByText(/— Partially have/)).toBeNull();
+  expect(within(row).getAllByText('Have', { exact: true })).toHaveLength(2);
+  expect(within(row).queryByText('Partially have', { exact: true })).toBeNull();
   fireEvent.click(within(row).getByRole('button', { name: /python experience/ }));
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
   await panel.findByText('python experience');
@@ -1087,10 +1121,11 @@ test('main window loads the Evaluation requested from the history window', async
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  await openEvidence('Evidence');
   expect(screen.getAllByText('Accepted excerpt.').length).toBe(2);
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
@@ -1111,9 +1146,9 @@ test.each([
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
   fireEvent.click(screen.getByRole('button', { name: page }));
   expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
-  expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'A clearer view of your fit.' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
   expect(screen.queryByRole('button', { name: /V1|V2/ })).toBeNull();
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
@@ -1125,7 +1160,7 @@ test('main window shows only the Evaluation desk without the settings sections',
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
@@ -1191,7 +1226,7 @@ test('history errors can be refreshed and Back works while page data is still lo
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
 });
 
 test('saving in-app settings updates the Evaluation source boundary without an event bridge', async () => {
@@ -1261,8 +1296,9 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
   }
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
-  expect(screen.getByText(/Run 41 completed - fake-jev/)).toBeTruthy();
+  expect(within(screen.getByRole('main', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+  expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
 });
 
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
@@ -1298,12 +1334,12 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
   expect(print).toHaveBeenCalledTimes(1);
@@ -1320,7 +1356,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
     expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
     expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('New posting');
-    expect(screen.getByRole('article', { name: 'Accepted report' })).toBeTruthy();
+    expect(screen.getByRole('main', { name: 'Accepted report' })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
@@ -1472,7 +1508,7 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   await waitFor(() => expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false));
   expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
   expect(screen.getByDisplayValue('# Unsaved CV edit')).toBeTruthy();
-  expect(screen.getByRole('article', { name: 'Accepted report' })).toBeTruthy();
+  expect(screen.getByRole('main', { name: 'Accepted report' })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await screen.findByDisplayValue('# Recovered letter');
   view.unmount();
@@ -1501,7 +1537,7 @@ test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(pos
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Set up or check Jev' }));
   await screen.findByRole('heading', { name: 'Make yourself at home' });
 });
@@ -1529,7 +1565,7 @@ test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ pos
   await screen.findByText(/Run failed. No report was accepted; check Jev in Settings/);
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect(screen.getByRole('heading', { name: `Run ${id}` })).toBeTruthy();
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByText(/possible points/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
   for (const name of ['Start Evaluation', 'Retry latest Run']) {
@@ -1566,14 +1602,16 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: label }));
   expect(screen.getByText(`Pending: ${label}`)).toBeTruthy();
-  expect(screen.getByText('0 / 100 possible points')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 0 out of 100' })).toBeTruthy();
   expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
   await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
   expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
     confirmations: [{ criterionIndex: 0, verdict }] });
+  expect(screen.getByText('Evaluation · Run session-run-2')).toBeTruthy();
+  expect(screen.getByText('Accepted · jobfinder.local · user-confirmation')).toBeTruthy();
+  await openEvidence('German B2');
   expect(screen.getByText(`${score} / 100 possible points`)).toBeTruthy();
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-2 completed - jobfinder.local/)).toBeTruthy();
   expect(screen.getByRole('heading', { name: 'Run session-run-1' })).toBeTruthy();
   expect(screen.getByText('recalculates Run session-run-1')).toBeTruthy();
   expect(screen.queryByText(/Pending:/)).toBeNull();
@@ -1583,7 +1621,7 @@ test.each([
   view.unmount();
   render(<App />);
   await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
   expect(screen.queryByText(/Pending:/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
@@ -1630,7 +1668,7 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
   fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check saved settings' : 'Refresh' }));
   await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
@@ -1699,6 +1737,6 @@ test('retrying an expired session during a pending History check clears the repo
   await screen.findByText(/This Evaluation is no longer available/);
   await screen.findByRole('button', { name: 'History on • OpenCode connected' });
   await act(async () => { finishHistoryCheck(readyChecks); });
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
 });

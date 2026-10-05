@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "kind": "html",
+  "title": "match-evidence.html",
+  "entry": "match-evidence.html",
+  "renderer": "html",
+  "status": "complete",
+  "exports": [
+    "html",
+    "pdf",
+    "zip"
+  ],
+  "createdAt": "2026-10-05T07:10:20.953Z",
+  "updatedAt": "2026-10-05T08:18:35.316Z",
+  "metadata": {
+    "inferred": true,
+    "reconciled": true
+  }
+}

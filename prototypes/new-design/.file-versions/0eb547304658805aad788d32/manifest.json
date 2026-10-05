@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 2,
+  "fileName": "index.html",
+  "currentVersionId": "597296bc-7913-48c7-a46a-c153990e9aa4",
+  "entries": [
+    {
+      "id": "597296bc-7913-48c7-a46a-c153990e9aa4",
+      "fileName": "index.html",
+      "version": 1,
+      "label": "Version 1",
+      "createdAt": 1791184262524,
+      "source": "ai",
+      "prompt": "Continue from the stopped or incomplete turn. Read the conversation, current project files, and any visible errors, then take the next concrete step. If a primary artifact already exists, update it in place; otherwise create the missing primary artifact and summarize what changed.",
+      "size": 3656,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0001-597296bc-7913-48c7-a46a-c153990e9aa4.html",
+      "contentDigest": "037a0379f3fe63f0318476f546f660d5256c6973336dc9b2fff60f7ff54686ca",
+      "promptSource": "message"
+    }
+  ]
+}

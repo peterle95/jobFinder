@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "kind": "html",
+  "title": "match-breakdown.html",
+  "entry": "match-breakdown.html",
+  "renderer": "html",
+  "status": "complete",
+  "exports": [
+    "html",
+    "pdf",
+    "zip"
+  ],
+  "createdAt": "2026-10-05T07:10:20.928Z",
+  "updatedAt": "2026-10-05T07:10:20.928Z",
+  "metadata": {
+    "inferred": true,
+    "reconciled": true
+  }
+}
