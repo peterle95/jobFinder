@@ -35,11 +35,12 @@ export function StartView({ posting, onPosting, onSubmit, canStart, running = fa
       <textarea id="posting" aria-label="Job posting" placeholder="Paste the job posting text here…" required value={posting} onChange={event => onPosting(event.target.value)} autoComplete="off" spellCheck={false} />
       <div className="form-bottom"><div className="actions"><button className="btn primary" disabled={!canStart} aria-label={running ? 'Evaluating...' : 'Start Evaluation'}>{running ? 'Evaluating…' : 'Start evaluation'} <span aria-hidden="true">↗</span></button>{running && onCancel && <button className="btn" type="button" onClick={onCancel} disabled={!canCancel}>Cancel active Run</button>}</div><p className="hint" /></div>
       {runInfo && <div className="legacy-content">{runInfo}</div>}
+      {children}
     </form><aside className="side glass"><h2>From posting to perspective</h2>
       <div className="step"><span className="num">01</span><div><strong>Add the opportunity</strong><p>Paste the full posting, including its requirements.</p></div></div>
       <div className="step"><span className="num">02</span><div><strong>Compare your experience</strong><p>Evaluate against your saved sources and corrections.</p></div></div>
       <div className="step"><span className="num">03</span><div><strong>Look beyond the score</strong><p>See what matches and where more evidence is needed.</p></div></div><div className="safe">Windows-first · Read-only sources</div>
-    </aside></div>{children}
+    </aside></div>
   </main>;
 }
 
