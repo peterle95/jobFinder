@@ -29,9 +29,9 @@ export function DesignShell({ screen, onNavigate, onSettings, onHistory, sample 
 export function StartView({ posting, onPosting, onSubmit, canStart, running = false, onCancel, canCancel = false, runInfo, children }: {
   posting: string; onPosting: (posting: string) => void; onSubmit: () => void; canStart: boolean; running?: boolean; onCancel?: () => void; canCancel?: boolean; runInfo?: ReactNode; children?: ReactNode;
 }) {
-  return <main id="main" tabIndex={-1}><div className="intro"><h1>A clearer view of your fit.</h1><p>Compare a job posting with your saved career materials. Understand the match, then review the evidence.</p></div>
+  return <main id="main" tabIndex={-1}>
     <div className="layout"><form className="posting glass" aria-busy={running} onSubmit={event => { event.preventDefault(); if (canStart) onSubmit(); }}>
-      <label htmlFor="posting">Evaluate one posting <span>Job description</span></label>
+      <label htmlFor="posting">Evaluate one posting</label>
       <textarea id="posting" aria-label="Job posting" placeholder="Paste the job posting text here…" required value={posting} onChange={event => onPosting(event.target.value)} autoComplete="off" spellCheck={false} />
       <div className="form-bottom"><div className="actions"><button className="btn primary" disabled={!canStart} aria-label={running ? 'Evaluating...' : 'Start Evaluation'}>{running ? 'Evaluating…' : 'Start evaluation'} <span aria-hidden="true">↗</span></button>{running && onCancel && <button className="btn" type="button" onClick={onCancel} disabled={!canCancel}>Cancel active Run</button>}</div><p className="hint" /></div>
       {runInfo && <div className="legacy-content">{runInfo}</div>}

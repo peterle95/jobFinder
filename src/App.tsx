@@ -541,7 +541,7 @@ function EvaluationApp() {
   const diagnosticsVersion = useRef(0);
   const pendingDiagnostics = useRef<{ version: number; request: Promise<Diagnostic[]> } | null>(null);
   const [evalBusy, setEvalBusy] = useState(false);
-  const [evalNotice, setEvalNotice] = useState('Enter a job posting, then start the Evaluation against the saved sources.');
+  const [evalNotice, setEvalNotice] = useState('');
   const [documentBusy, setDocumentBusy] = useState(false);
   const [documentGenerating, setDocumentGenerating] = useState(false);
   const [historyDeleteBusy, setHistoryDeleteBusy] = useState(false);
@@ -613,7 +613,7 @@ function EvaluationApp() {
     setConfirmations({});
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
     setRunEvents([]);
-    setEvalNotice('Settings updated. Enter a job posting, then start the Evaluation against the saved sources.');
+    setEvalNotice('Settings updated.');
     void loadSavedConfig();
   }
 
@@ -865,7 +865,7 @@ function EvaluationApp() {
       if (selectedVersion !== selectionVersion.current || !evaluation || isSessionEvaluation(evaluation) || (id !== null && evaluation.id !== id)) return;
       selectionVersion.current++;
       setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); setRunEvents([]);
-      setEvalNotice('The selected Evaluation was deleted. Enter a job posting to start a new Evaluation.');
+      setEvalNotice('The selected Evaluation was deleted.');
     }}
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
 
@@ -932,8 +932,8 @@ function EvaluationApp() {
     if (screen === 'start') {
       if (workBusy) return;
       selectionVersion.current++;
-      setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); setRunEvents([]); setPosting('');
-      setEvalNotice('Enter a job posting, then start the Evaluation against the saved sources.');
+      setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);       setRunEvents([]); setPosting('');
+      setEvalNotice('');
     } else if (screen !== 'index') setReportScreen(screen);
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
   };
@@ -952,14 +952,14 @@ function EvaluationApp() {
         {criterion.evidence.length ? <ul className="evidence-list">{criterion.evidence.map((item, index) => <EvidencePassage key={index} item={item} requirement={criterion.title} />)}</ul> : <p className="helper">{criterion.qualification ? 'Based on your answer; no source passage was used.' : 'No supporting passage is available. Missing evidence is not evidence that you lack this qualification.'}</p>}
       </>}>
       <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
-      <p className="notice" role="status">{evalNotice}</p>{tools}
+      {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}{tools}
     </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
       onCancel={() => void cancelEvaluation()} canCancel={desktop}
       runInfo={evalBusy ? <>
         <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>
         {runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
       </> : undefined}>
-      <p className="notice" role="status">{evalNotice}</p>
+      {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}
       {desktop && !busy && (!savedConfig || !jevReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
       {(evaluation || !postgresReady || (!busy && (!jevReady || !savedConfig))) && <div className="legacy-content">
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}

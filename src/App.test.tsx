@@ -463,7 +463,7 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
   expect(screen.queryByText('Job posting')).toBeNull();
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
@@ -596,7 +596,7 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('27');
   await openEvidence('German B2');
   expect(await screen.findByText('Saved correction')).toBeTruthy();
@@ -702,7 +702,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
@@ -783,7 +783,7 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('2');
   await screen.findByText('The saved requirement filter could not be displayed.');
   expect(screen.queryByText(raw)).toBeNull();
@@ -805,7 +805,7 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByText(/could not complete/);
@@ -821,7 +821,7 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
@@ -891,7 +891,7 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   }
   fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
-  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
@@ -1121,7 +1121,7 @@ test('main window loads the Evaluation requested from the history window', async
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
@@ -1146,9 +1146,9 @@ test.each([
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
   fireEvent.click(screen.getByRole('button', { name: page }));
   expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
-  expect(screen.queryByRole('heading', { name: 'A clearer view of your fit.' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'From posting to perspective' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
   expect(screen.queryByRole('button', { name: /V1|V2/ })).toBeNull();
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
@@ -1160,7 +1160,7 @@ test('main window shows only the Evaluation desk without the settings sections',
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
@@ -1226,7 +1226,7 @@ test('history errors can be refreshed and Back works while page data is still lo
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'A clearer view of your fit.' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
 });
 
 test('saving in-app settings updates the Evaluation source boundary without an event bridge', async () => {
@@ -1334,7 +1334,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'A clearer view of your fit.' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
