@@ -191,6 +191,7 @@ async fn request(
         let status = response.status().as_u16();
         match status {
             401 => return Err(("invalid_key", None)),
+            402 => return Err(("payment_required", None)),
             422 => return Err(("invalid_request", None)),
             429 | 529 if attempt < 3 => {
                 let jitter = std::time::SystemTime::now()
@@ -252,6 +253,7 @@ fn client() -> Result<reqwest::Client, &'static str> {
 fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     match mode {
         "failure" | "rate_limit" => return Err(("unavailable", None)),
+        "payment_required" => return Err(("payment_required", None)),
         "malformed" => return Err(("malformed_output", None)),
         "incomplete" => return Err(("incomplete_output", None)),
         "success" | "low_confidence" | "classification_mix" | "semantic_memory" => {}
@@ -670,6 +672,8 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "invalid", message: "laya returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(("payment_required", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
+        Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "unavailable", message: "laya is unavailable or its bounded check failed. Check connectivity; community requests are rate-limited per IP and jobFinder will recheck automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
@@ -963,6 +967,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jev_billing_failure_suggests_a_manual_switch_without_transient_retries() {
+        let _guard = clef_key_lock().lock().unwrap();
+        let ready = json!({"model": "jev-1.13.0", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![
+            (402, "SECRET account and billing details".into()),
+            (200, ready.to_string()),
+        ], None).await;
+        crate::secrets::set(crate::secrets::JEV, "test-jev-key").unwrap();
+        let transport = Transport {
+            provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            endpoint: url,
+        };
+        let check = diagnostic_for(&transport).await;
+        assert_eq!((check.id, check.status), ("jev", "unavailable"));
+        assert!(check.message.contains("402"), "billing failure hidden: {}", check.message);
+        assert!(check.message.contains("billing"), "no billing guidance: {}", check.message);
+        assert!(check.message.contains("switch"), "no manual switch suggestion: {}", check.message);
+        assert!(!check.message.contains("SECRET") && !check.message.contains("test-jev-key"));
+        assert_eq!(diagnostic_for(&transport).await.status, "ready");
+        assert_eq!(server.await.unwrap().len(), 2, "payment failures must not use transient retries");
+        crate::secrets::set(crate::secrets::JEV, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_billing_failure_fails_the_run_without_a_report() {
+        let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(), byte_length: 18, modified_unix_ms: None }];
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_mode("Rust systems", &snapshots, &BTreeMap::new(), None, receiver,
+            |_| {}, Some("payment_required".into())).await;
+        assert_eq!(result.lifecycle, "failed");
+        assert_eq!(result.outcome, "payment_required");
+        assert!(result.report.is_none());
+    }
+
+    #[tokio::test]
     async fn custom_transport_hits_the_configured_endpoint() {
         let ready = json!({"model": "custom-1", "answers": {"check": {
             "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
@@ -983,6 +1025,7 @@ mod tests {
             (vec![429, 529, 200], None),
             (vec![429; 4], Some("unavailable")),
             (vec![401], Some("invalid_key")),
+            (vec![402], Some("payment_required")),
             (vec![400], Some("invalid_request")),
             (vec![422], Some("invalid_request")),
             (vec![500], Some("unavailable")),
