@@ -1,5 +1,6 @@
 //! Secrets never cross the read-config IPC boundary or enter config.json.
 pub const JEV: &str = "jev-api-key";
+pub const CLEF: &str = "clef-flash-api-key";
 static SERVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub fn initialize(identifier: String) {
@@ -34,6 +35,14 @@ pub fn jev() -> Result<Option<String>, ()> {
     // Import the old environment-based setup once; subsequent reads use the OS store.
     match std::env::var("JEV_API").ok().filter(|key| !key.trim().is_empty()) {
         Some(key) => { set(JEV, &key)?; Ok(Some(key)) }
+        None => Ok(None),
+    }
+}
+
+pub fn clef() -> Result<Option<String>, ()> {
+    if let Some(key) = get(CLEF)? { return Ok(Some(key)); }
+    match std::env::var("CLEF_API").ok().filter(|key| !key.trim().is_empty()) {
+        Some(key) => { set(CLEF, &key)?; Ok(Some(key)) }
         None => Ok(None),
     }
 }

@@ -34,10 +34,16 @@ pub struct Config {
     pub decision_endpoint: String,
 }
 
-/// Provider recorded on every Run when no provider is switched.
+/// Paid legacy provider. Saved Jev configurations keep working unchanged.
 pub const DECISION_PROVIDER_JEV: &str = "jev";
 /// Endpoint used when no provider is switched. Matches the hardcoded Jev path.
 pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
+/// Free-tier hosted provider preselected for new users.
+pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
+/// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
+/// holding the free-tier allocation; live checks stay opt-in, never in CI.
+pub const DECISION_ENDPOINT_CLEF: &str =
+    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone";
 
 fn default_decision_provider() -> String {
     DECISION_PROVIDER_JEV.into()
@@ -45,6 +51,20 @@ fn default_decision_provider() -> String {
 
 fn default_decision_endpoint() -> String {
     DECISION_ENDPOINT_JEV.into()
+}
+
+/// Privacy line shown before a Provider is picked and alongside its Runs.
+/// Hosted Providers receive selected career text; local-only keeps it on device.
+pub fn provider_privacy(provider: &str) -> &'static str {
+    if provider == DECISION_PROVIDER_JEV {
+        "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
+    } else if provider == DECISION_PROVIDER_CLEF {
+        "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
+    } else if provider == "local" {
+        "Local-only: Career Materials stay on this device; no career text leaves the machine."
+    } else {
+        "Hosted: selected career text and retrieved saved statements leave the device to the configured Provider."
+    }
 }
 
 fn legacy_version() -> u8 { 1 }
@@ -301,6 +321,8 @@ fn validate_database(config: &Config) -> Result<(), Diagnostic> {
 
 impl Store {
     pub fn defaults(&self) -> Config {
+        // New users start on the free-tier hosted Provider; saved Jev
+        // configurations keep their explicit values and load unchanged.
         Config {
             schema_version: 2,
             repository: String::new(),
@@ -309,8 +331,8 @@ impl Store {
             db_host: "127.0.0.1".into(), db_port: 5432,
             db_name: "jobfinder".into(), db_user: "jobfinder".into(),
             password_env: String::new(),
-            decision_provider: default_decision_provider(),
-            decision_endpoint: default_decision_endpoint(),
+            decision_provider: DECISION_PROVIDER_CLEF.into(),
+            decision_endpoint: DECISION_ENDPOINT_CLEF.into(),
         }
     }
     pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {
