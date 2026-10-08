@@ -64,7 +64,7 @@ const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
   decisionProvider: 'clef-flash',
-  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone',
+  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash',
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
@@ -427,7 +427,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <option value="jev">jev (paid legacy)</option>
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
-              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder="https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone"
+              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder="https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash"
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
               <label>Decision-engine key<input type="password" autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>

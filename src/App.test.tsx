@@ -6,7 +6,7 @@ import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
-const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', decisionProvider: 'clef-flash', decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone' };
+const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', decisionProvider: 'clef-flash', decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
@@ -84,7 +84,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
 
 test('new users start on the free-tier hosted Provider and persist the selection', async () => {
   window.location.hash = '#/settings';
-  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone';
+  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
     if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Decision-engine key saved in the OS credential manager.' };
@@ -1933,6 +1933,71 @@ test('retrying an expired session during a pending History check clears the repo
   await act(async () => { finishHistoryCheck(readyChecks); });
   expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('shows a distinct daily-reset message for spent clef-flash allocation and keeps automatic recheck', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  window.location.hash = '#/settings';
+  const quota = 'clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs.';
+  let engine: Diagnostic['status'] = 'unavailable';
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      return [...checks, { id: 'clef-flash', status: engine, message: engine === 'ready' ? 'clef-flash authenticated successfully.' : quota }];
+    }
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  await act(async () => { render(<App />); });
+  const initialChecks = checksCount;
+  expect(initialChecks).toBeGreaterThan(0);
+  expect(screen.getByText(/daily free allocation is spent/)).toBeTruthy();
+  expect(screen.queryByText(/Replace it in setup/)).toBeNull();
+  expect(screen.queryByText(/Check connectivity/)).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(checksCount).toBe(initialChecks + 1);
+  engine = 'ready';
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(screen.getByText('clef-flash authenticated successfully.')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+  expect(checksCount).toBe(initialChecks + 2);
+});
+
+test('a quota-spent Evaluation stays retryable with frozen inputs after the daily reset', async () => {
+  const quota: Diagnostic = { id: 'clef-flash', status: 'unavailable',
+    message: 'clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC.' };
+  const failedRun = { id: '7', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1',
+    model: 'unresolved', provider: 'clef-flash', endpoint: config.decisionEndpoint, effort: 'structured-decision', diagnostics: [] };
+  const failed = { id: '7', posting: 'Rust required', lifecycle: 'failed', acceptedReport: null, reportRunId: null,
+    createdAt: 'now', snapshots: [], documents: [], runs: [failedRun] };
+  let reset = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      const base = checks.map(check => check.id === 'jev' ? { ...check, status: 'missing' as const } : check);
+      return reset ? [...base, { id: 'clef-flash', status: 'ready' as const, message: 'clef-flash authenticated successfully.' }] : [...base, quota];
+    }
+    if (command === 'load_evaluation') return failed;
+    if (command === 'retry_evaluation') return { ...failed, runs: [...failed.runs, { ...failedRun, id: '8', priorRunId: '7' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('7');
+  await waitFor(() => expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust required'));
+  expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
+  reset = true;
+  fireEvent.focus(window);
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '7', prior_run_id: '7', timeout_ms: null, on_event: {},
+  }));
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust required');
+  expect(await screen.findByText(/retries Run 7/)).toBeTruthy();
 });
 
 test('Settings shows Jev 402 billing copy with a manual switch suggestion', async () => {
