@@ -44,6 +44,12 @@ pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 /// holding the free-tier allocation; live checks stay opt-in, never in CI.
 pub const DECISION_ENDPOINT_CLEF: &str =
     "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone";
+/// Offline fallback provider. Requires a decision-capable llama-server build
+/// (see docs/local-sidecar.md), not an older chat-only server.
+pub const DECISION_PROVIDER_LOCAL: &str = "local";
+/// Default localhost endpoint for the local sidecar. No key is needed and no
+/// career text leaves the machine on this Provider.
+pub const DECISION_ENDPOINT_LOCAL: &str = "http://127.0.0.1:8080/v1/systemone";
 
 fn default_decision_provider() -> String {
     DECISION_PROVIDER_JEV.into()
@@ -60,7 +66,7 @@ pub fn provider_privacy(provider: &str) -> &'static str {
         "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
     } else if provider == DECISION_PROVIDER_CLEF {
         "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
-    } else if provider == "local" {
+    } else if provider == DECISION_PROVIDER_LOCAL {
         "Local-only: Career Materials stay on this device; no career text leaves the machine."
     } else {
         "Hosted: selected career text and retrieved saved statements leave the device to the configured Provider."
@@ -235,7 +241,13 @@ fn normalize(
         normalized.decision_provider = default_decision_provider();
     }
     if normalized.decision_endpoint.trim().is_empty() {
-        normalized.decision_endpoint = default_decision_endpoint();
+        // An empty endpoint backfills to the selected Provider's default so
+        // the local sidecar never inherits the hosted Jev path.
+        normalized.decision_endpoint = if normalized.decision_provider == DECISION_PROVIDER_LOCAL {
+            DECISION_ENDPOINT_LOCAL.into()
+        } else {
+            default_decision_endpoint()
+        };
     }
     normalized.repository = display_path(&repository);
     normalized.working_directory = display_path(&working);
@@ -265,8 +277,20 @@ pub(crate) fn display_path(path: &Path) -> String {
     comparable_path(path).to_owned()
 }
 
+pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
+    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.username().is_empty() && parsed.password().is_none()
+            && parsed.query().is_none() && parsed.fragment().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                matches!(host.trim_start_matches('[').trim_end_matches(']'),
+                    "127.0.0.1" | "::1" | "localhost")
+            })
+    })
+}
+
 fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
-    // Empty values backfill to the Jev default in normalize; only non-empty values are validated here.
+    // Empty values backfill to the provider default in normalize; only non-empty values are validated here.
     if !config.decision_provider.is_empty()
         && (config.decision_provider.len() > 64
             || !config
@@ -275,6 +299,17 @@ fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
     {
         return Err(config_error("invalid", "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)."));
+    }
+    if config.decision_provider == DECISION_PROVIDER_LOCAL
+        && !config.decision_endpoint.is_empty()
+        && config.decision_endpoint != "local"
+    {
+        // The local sidecar must stay on this device: only localhost URLs are
+        // accepted so career text cannot leave the machine on this Provider.
+        if !is_local_endpoint(&config.decision_endpoint) {
+            return Err(config_error("invalid", "The local sidecar endpoint must stay on this device: use a localhost URL (127.0.0.1, ::1, localhost) or \"local\"."));
+        }
+        return Ok(());
     }
     if !config.decision_endpoint.is_empty() && config.decision_endpoint != "local" {
         if config.decision_endpoint.len() > 2048 {

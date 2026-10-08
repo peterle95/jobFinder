@@ -74,6 +74,31 @@ fn local_decision_endpoint_saves_for_on_device_runs() {
 }
 
 #[test]
+fn local_provider_defaults_to_localhost_and_rejects_off_device_endpoints() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    // An empty endpoint backfills to the localhost sidecar default, never the hosted path.
+    let mut config = fixture(temp.path());
+    config.decision_provider = super::DECISION_PROVIDER_LOCAL.into();
+    config.decision_endpoint.clear();
+    assert_eq!(store.save(&config).status, "ready");
+    assert_eq!(store.load().config.unwrap().decision_endpoint, super::DECISION_ENDPOINT_LOCAL);
+    // Off-device endpoints fail closed so career text cannot leave the machine.
+    for endpoint in [
+        "https://example.com/v1/systemone",
+        "http://192.168.1.5:8080/v1/systemone",
+    ] {
+        let mut off_device = config.clone();
+        off_device.decision_endpoint = endpoint.into();
+        assert_eq!(store.save(&off_device).status, "invalid", "accepted {endpoint}");
+    }
+    // Loopback URLs still save.
+    let mut loopback = config.clone();
+    loopback.decision_endpoint = "http://localhost:8080/v1/systemone".into();
+    assert_eq!(store.save(&loopback).status, "ready");
+}
+
+#[test]
 fn config_roundtrip_replacement_and_rejected_write_preserve_sources() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
