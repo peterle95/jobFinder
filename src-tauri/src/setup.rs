@@ -276,7 +276,7 @@ fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
     {
         return Err(config_error("invalid", "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)."));
     }
-    if !config.decision_endpoint.is_empty() {
+    if !config.decision_endpoint.is_empty() && config.decision_endpoint != "local" {
         if config.decision_endpoint.len() > 2048 {
             return Err(config_error("invalid", "Choose a valid decision-engine endpoint URL."));
         }
