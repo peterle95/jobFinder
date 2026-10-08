@@ -28,7 +28,7 @@ beforeEach(() => {
     throw new Error('Unexpected command');
   });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); window.location.hash = ''; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); window.location.hash = ''; });
 
 async function openEvaluationInMain(evaluationId: string) {
   const call = await waitFor(() => {
@@ -1599,6 +1599,98 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   await screen.findByDisplayValue('# Saved CV');
   expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false);
   expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
+});
+
+test.each([
+  ['evaluation', 'jev'],
+  ['settings', 'clef-flash'],
+] as const)('rechecks unavailable %s decision engine automatically on the %s page and stops after recovery', async (page, id) => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  window.location.hash = page === 'evaluation' ? '' : `#/${page}`;
+  let engine: Diagnostic['status'] = 'unavailable';
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      const base = checks.map(check => check.id === 'jev' ? { ...check, status: id === 'jev' ? engine : 'missing' as const,
+        message: id === 'jev' && engine !== 'ready' ? 'clef-flash is unavailable or its bounded check failed. Check connectivity.' : check.message } : check);
+      if (id === 'clef-flash') return [...base, { id, status: engine, message: engine === 'ready' ? 'clef-flash authenticated successfully.' : 'clef-flash is unavailable or its bounded check failed. Check connectivity.' }];
+      return base;
+    }
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  await act(async () => { render(<App />); });
+  const initialChecks = checksCount;
+  expect(initialChecks).toBeGreaterThan(0);
+  if (page === 'settings') {
+    expect(screen.getByText(/Check connectivity/)).toBeTruthy();
+    expect(screen.getByText(/recheck automatically|retry every minute/i)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: 'Unsaved source edit' } });
+  }
+  if (page === 'evaluation') {
+    fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+    expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(checksCount).toBe(initialChecks + 1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(59_999); });
+  expect(checksCount).toBe(initialChecks + 1);
+  engine = 'ready';
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(checksCount).toBe(initialChecks + 2);
+  if (page === 'settings') {
+    expect(screen.getByText('clef-flash authenticated successfully.')).toBeTruthy();
+    expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe('Unsaved source edit');
+  }
+  if (page === 'evaluation') expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+  expect(checksCount).toBe(initialChecks + 2);
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test('pauses decision-engine recovery while hidden, shares foreground/connectivity checks, and cleans up on unmount', async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  window.location.hash = '#/settings';
+  let pending: Promise<Diagnostic[]> | undefined;
+  let finishCheck!: (checks: Diagnostic[]) => void;
+  let checksCount = 0;
+  const unavailable: Diagnostic[] = [...checks.map(check => check.id === 'jev' ? { ...check, status: 'missing' as const } : check),
+    { id: 'clef-flash', status: 'unavailable' as const, message: 'clef-flash is unavailable or its bounded check failed. Check connectivity.' }];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') { checksCount++; return pending ?? unavailable; }
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  let view!: ReturnType<typeof render>;
+  await act(async () => { view = render(<App />); });
+  const initialChecks = checksCount;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+    fireEvent(window, new Event('online'));
+    fireEvent.focus(window);
+  });
+  expect(checksCount).toBe(initialChecks);
+  pending = new Promise(resolve => { finishCheck = resolve; });
+  visibility.mockReturnValue('visible');
+  await act(async () => {
+    fireEvent(document, new Event('visibilitychange'));
+    fireEvent.focus(window);
+    fireEvent(window, new Event('online'));
+  });
+  expect(checksCount).toBe(initialChecks + 1);
+  await act(async () => { finishCheck(unavailable); });
+  view.unmount();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+    fireEvent.focus(window);
+    fireEvent(window, new Event('online'));
+  });
+  expect(checksCount).toBe(initialChecks + 1);
 });
 
 test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(postgres =>

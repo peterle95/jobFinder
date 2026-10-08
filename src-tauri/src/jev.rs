@@ -661,7 +661,7 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
-        Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+        Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
     }
 }
 
@@ -669,6 +669,13 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The OS-credential stand-in is process-global; serialize the tests that
+    // set the clef-flash key so the missing-key assertion stays deterministic.
+    fn clef_key_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
 
     fn batch() -> Batch {
         Batch {
@@ -806,6 +813,8 @@ mod tests {
 
     #[tokio::test]
     async fn clef_flash_readiness_uses_connection_check_only_and_reports_hosted_privacy() {
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
         let missing = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
             endpoint: "http://127.0.0.1:9/v1/systemone".into(),
@@ -830,6 +839,36 @@ mod tests {
         let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
         assert!(body.contains("connection check"), "readiness sent no check string: {body}");
         assert!(!body.contains("career") && !body.contains("snapshot"), "readiness leaked career text: {body}");
+    }
+
+    #[tokio::test]
+    async fn clef_flash_failed_readiness_is_actionable_and_sends_no_career_text() {
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        let (url, server) = server_replies(vec![
+            (401, "SECRET server details".into()),
+            (500, "SECRET server details".into()),
+        ], None).await;
+        let transport = Transport {
+            provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+            endpoint: url,
+        };
+        let rejected = diagnostic_for(&transport).await;
+        assert_eq!((rejected.id, rejected.status), ("clef-flash", "invalid"));
+        assert!(rejected.message.contains("Replace it"), "auth failure needs replace-key guidance: {}", rejected.message);
+        let down = diagnostic_for(&transport).await;
+        assert_eq!((down.id, down.status), ("clef-flash", "unavailable"));
+        assert!(down.message.contains("connectivity"), "service failure needs connectivity guidance: {}", down.message);
+        assert!(down.message.contains("recheck automatically"), "service failure needs automatic-recheck note: {}", down.message);
+        assert!(!down.message.contains("SECRET") && !down.message.contains("test-clef-key"));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+            assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+            assert!(!body.contains("career") && !body.contains("snapshot"), "failed readiness leaked career text: {body}");
+        }
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
     }
 
     #[tokio::test]
