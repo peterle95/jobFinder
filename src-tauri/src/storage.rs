@@ -29,6 +29,14 @@ fn error(code: &'static str, message: &'static str) -> StorageError {
     StorageError { code, message }
 }
 
+fn default_run_provider() -> String {
+    "jev".into()
+}
+
+fn default_run_endpoint() -> String {
+    "https://api.typesafe.ai/v1/systemone".into()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PersistRunRequest {
@@ -38,6 +46,10 @@ pub struct PersistRunRequest {
     pub prompt_version: String,
     pub contract_version: String,
     pub model: String,
+    #[serde(default = "default_run_provider")]
+    pub provider: String,
+    #[serde(default = "default_run_endpoint")]
+    pub endpoint: String,
     pub effort: String,
     pub lifecycle: String,
     #[serde(default)]
@@ -132,6 +144,10 @@ pub struct Run {
     pub prompt_version: String,
     pub contract_version: String,
     pub model: String,
+    #[serde(default = "default_run_provider")]
+    pub provider: String,
+    #[serde(default = "default_run_endpoint")]
+    pub endpoint: String,
     pub effort: String,
     pub lifecycle: String,
     pub created_at: String,
@@ -331,6 +347,25 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
 
 pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), StorageError> {
     let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
+    // Empty provider/endpoint backfill to the Jev default at insert time;
+    // only non-empty values are validated here so legacy callers keep working.
+    if !request.provider.is_empty()
+        && (request.provider.len() > 64
+            || !request
+                .provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
+    if !request.endpoint.is_empty()
+        && (request.endpoint.len() > 2048
+            || !(request.endpoint == "local"
+                || request.endpoint.starts_with("http://")
+                || request.endpoint.starts_with("https://")))
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
     if !valid_text(&request.prompt, 1024 * 1024)
         || !valid_text(&request.prompt_version, 128)
         || !valid_text(&request.contract_version, 128)
@@ -531,13 +566,25 @@ async fn insert_run(
         "completed" | "failed" | "incomplete" | "cancelled"
     );
     let started = request.lifecycle != "queued";
-    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN clock_timestamp() END, CASE WHEN $10 THEN clock_timestamp() END, $11) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
+    let provider = if request.provider.trim().is_empty() {
+        default_run_provider()
+    } else {
+        request.provider.clone()
+    };
+    let endpoint = if request.endpoint.trim().is_empty() {
+        default_run_endpoint()
+    } else {
+        request.endpoint.clone()
+    };
+    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN clock_timestamp() END, CASE WHEN $12 THEN clock_timestamp() END, $13) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
         .bind(evaluation_id)
         .bind(prior_run_id)
         .bind(&request.prompt)
         .bind(&request.prompt_version)
         .bind(&request.contract_version)
         .bind(&request.model)
+        .bind(&provider)
+        .bind(&endpoint)
         .bind(&request.effort)
         .bind(&request.lifecycle)
         .bind(started)
@@ -577,6 +624,8 @@ async fn insert_run(
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,
         model: request.model,
+        provider,
+        endpoint,
         effort: request.effort,
         lifecycle: request.lifecycle,
         created_at,
@@ -662,7 +711,8 @@ pub async fn recalculate_evaluation(
         evaluation_id: evaluation_id.into(), prior_run_id: Some(prior_run_id.into()),
         prompt: format!("Recalculate Run {prior_run_id} from user confirmations; retain weights and use the existing score aggregation."),
         prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
-        model: "jobfinder.local".into(), effort: "user-confirmation".into(), lifecycle: "completed".into(),
+        model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
+        effort: "user-confirmation".into(), lifecycle: "completed".into(),
         diagnostics: vec![DiagnosticInput {
             kind: "confirmations".into(),
             content: serde_json::to_vec(confirmations).map_err(|_| error("invalid", INVALID_MESSAGE))?,
@@ -820,7 +870,7 @@ async fn load_evaluation_on(
         .fetch_all(&mut *connection)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -840,11 +890,13 @@ async fn load_evaluation_on(
             prompt_version: run_row.get(4),
             contract_version: run_row.get(5),
             model: run_row.get(6),
-            effort: run_row.get(7),
-            lifecycle: run_row.get(8),
-            created_at: run_row.get(9),
-            started_at: run_row.get(10),
-            finished_at: run_row.get(11),
+            provider: run_row.try_get(7).unwrap_or_else(|_| default_run_provider()),
+            endpoint: run_row.try_get(8).unwrap_or_else(|_| default_run_endpoint()),
+            effort: run_row.get(9),
+            lifecycle: run_row.get(10),
+            created_at: run_row.get(11),
+            started_at: run_row.get(12),
+            finished_at: run_row.get(13),
             diagnostics: diagnostic_rows
                 .into_iter()
                 .map(|diagnostic| RunDiagnostic {
@@ -974,6 +1026,8 @@ mod tests {
             prompt_version: "prompt.v1".into(),
             contract_version: "jobfinder.run.v1".into(),
             model: "test-model".into(),
+            provider: "jev".into(),
+            endpoint: "https://api.typesafe.ai/v1/systemone".into(),
             effort: "medium".into(),
             lifecycle: "completed".into(),
             diagnostics: vec![DiagnosticInput {
@@ -1013,6 +1067,25 @@ mod tests {
             assert!(!message.contains("SECRET"));
             assert!(message.contains("retry") || message.contains("Review"));
         }
+    }
+
+    #[test]
+    fn run_provenance_defaults_to_jev_and_rejects_bad_transport() {
+        // Legacy IPC payloads without provider/endpoint keep working and stamp Jev.
+        let legacy = serde_json::json!({
+            "evaluationId": "1", "prompt": "p", "promptVersion": "v",
+            "contractVersion": "c", "model": "m", "effort": "e", "lifecycle": "completed",
+        });
+        let request: PersistRunRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(request.provider, "jev");
+        assert_eq!(request.endpoint, "https://api.typesafe.ai/v1/systemone");
+        assert!(validate_run_fields(&request).is_ok());
+        let mut bad = run("1", None);
+        bad.provider = "bad provider!".into();
+        assert_eq!(validate_run_fields(&bad).unwrap_err().code, "invalid");
+        bad.provider = "custom".into();
+        bad.endpoint = "ftp://example.com/x".into();
+        assert_eq!(validate_run_fields(&bad).unwrap_err().code, "invalid");
     }
 
     #[test]

@@ -1253,6 +1253,8 @@ mod tests {
             db_name: String::new(),
             db_user: String::new(),
             password_env: String::new(),
+            decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
         };
         let prompt = documents_prompt(
             "Seeking a Rust software developer. Keep both documents brief.",

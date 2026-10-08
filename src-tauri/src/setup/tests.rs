@@ -15,6 +15,8 @@ pub(crate) fn fixture(root: &Path) -> Config {
         db_name: "disposable".into(),
         db_user: "test_user".into(),
         password_env: String::new(),
+        decision_provider: super::default_decision_provider(),
+        decision_endpoint: super::default_decision_endpoint(),
     }
 }
 
@@ -29,6 +31,20 @@ pub(crate) fn junction(link: &Path, target: &Path) {
     assert!(
         status.success(),
         "Creating disposable local junction failed"
+    );
+}
+
+#[test]
+fn decision_engine_transport_defaults_to_jev_alongside_the_hardcoded_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let config = fixture(temp.path());
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = serde_json::to_value(store.load().config.unwrap()).unwrap();
+    assert_eq!(saved["decisionProvider"], serde_json::json!("jev"));
+    assert_eq!(
+        saved["decisionEndpoint"],
+        serde_json::json!("https://api.typesafe.ai/v1/systemone")
     );
 }
 

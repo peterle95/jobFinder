@@ -21,6 +21,8 @@ export type Config = {
   dbName: string;
   dbUser: string;
   passwordEnv?: string;
+  decisionProvider?: string;
+  decisionEndpoint?: string;
 };
 export type Diagnostic = {
   id: string;
@@ -50,7 +52,7 @@ export type Report = {
 type RunDiagnostic = { position: number; kind: string; content: number[]; recordedAt: string };
 export type Run = {
   id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
-  model: string; effort: string; diagnostics?: RunDiagnostic[];
+  model: string; provider?: string; endpoint?: string; effort: string; diagnostics?: RunDiagnostic[];
 };
 type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string };
 type Evaluation = {
@@ -515,7 +517,7 @@ function RunTechnicalDetails({ run }: { run: Run }) {
   return <details className="technical-details" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>Technical details</summary>
     {expanded && <>
-      <dl className="run-metadata"><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
+      <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? 'jev'}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? 'https://api.typesafe.ai/v1/systemone'}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
       {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
