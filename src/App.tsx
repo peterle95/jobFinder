@@ -63,7 +63,17 @@ type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { 
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
+  decisionProvider: 'clef-flash',
+  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone',
 };
+
+// Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
+const providerPrivacy: Record<string, string> = {
+  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
+  'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
+};
+const privacyFor = (provider?: string) =>
+  (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
 
 const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
 const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
@@ -280,7 +290,7 @@ function RememberedQualificationsPanel({ initialSearch = '' }: { initialSearch?:
 
 function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDiagnostics, qualificationSearch }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; diagnostics: Diagnostic[]; checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch?: string }) {
   const [config, setConfig] = useState(defaults);
-  const [jevKey, setJevKey] = useState('');
+  const [decisionKey, setDecisionKey] = useState('');
   const [adminUser, setAdminUser] = useState('postgres');
   const [adminPassword, setAdminPassword] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
@@ -325,10 +335,10 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     if (workBusy) return;
     setBusy(true);
     try {
-      if (jevKey) {
-        const secret = jevKey;
-        setJevKey('');
-        const result = await invoke<Diagnostic>('save_jev_key', { key: secret });
+      if (decisionKey) {
+        const secret = decisionKey;
+        setDecisionKey('');
+        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'clef-flash', key: secret });
         if (result.status !== 'ready') { setNotice(result.message); return; }
       }
       const result = await invoke<Diagnostic>('save_config', { config });
@@ -411,7 +421,16 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-              <label>Jev API key<input type="password" autoComplete="new-password" value={jevKey} onChange={event => setJevKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
+              <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'clef-flash'}
+                onChange={event => setConfig({ ...config, decisionProvider: event.target.value })}>
+                <option value="clef-flash">clef-flash (free-tier hosted)</option>
+                <option value="jev">jev (paid legacy)</option>
+              </select></label>
+              <p className="helper">{privacyFor(config.decisionProvider)}</p>
+              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder="https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone"
+                autoComplete="off" spellCheck={false}
+                onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
+              <label>Decision-engine key<input type="password" autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
               <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
             </fieldset>
             <details><summary>Advanced local settings</summary>
@@ -451,7 +470,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -518,6 +537,7 @@ function RunTechnicalDetails({ run }: { run: Run }) {
     <summary>Technical details</summary>
     {expanded && <>
       <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? 'jev'}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? 'https://api.typesafe.ai/v1/systemone'}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
+      <p className="helper">{privacyFor(run.provider ?? 'jev')}</p>
       {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
@@ -846,12 +866,12 @@ function EvaluationApp() {
     }
   }
 
-   const jevReady = diagnostics.some(item => item.id === 'jev' && item.status === 'ready');
+   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'ready');
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
    const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
      : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
-   const canStart = !busy && !workBusy && desktop && jevReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+   const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
@@ -888,14 +908,14 @@ function EvaluationApp() {
           <h2 id="evaluation-title">Evaluation workspace</h2>
           {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => setPage('settings')}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
           {!postgresReady && <p className="helper">{sessionNote}</p>}
-          {!busy && !jevReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
+          {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
           {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
             {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !jevReady || workBusy}>Retry latest Run</button> : null}
+            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
           </div>
             {evalBusy && evaluation?.acceptedReport && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && evaluation?.acceptedReport && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
@@ -962,13 +982,13 @@ function EvaluationApp() {
         {runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
       </> : undefined}>
       {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}
-      {desktop && !busy && (!savedConfig || !jevReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
-      {(evaluation || !postgresReady || (!busy && (!jevReady || !savedConfig))) && <div className="legacy-content">
+      {desktop && !busy && (!savedConfig || !engineReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
+      {(evaluation || !postgresReady || (!busy && (!engineReady || !savedConfig))) && <div className="legacy-content">
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         {!postgresReady && <p className="helper">{sessionNote}</p>}
-        {!busy && !jevReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
+        {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !jevReady || workBusy}>Retry latest Run</button></div> : null}
+        {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
         {evaluationContext}
       </div>}
     </StartView>}

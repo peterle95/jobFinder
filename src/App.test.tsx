@@ -6,7 +6,7 @@ import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
-const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user' };
+const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', decisionProvider: 'clef-flash', decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
@@ -56,7 +56,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   let provisioned = false;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
-    if (command === 'save_jev_key') return { id: 'jev', status: 'ready', message: 'Key saved.' };
+    if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Key saved.' };
     if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
     if (command === 'run_diagnostics') return checks.map(check => check.id === 'postgres' && provisioned ? { ...check, status: 'ready' } : check);
     if (command === 'provision_database') { provisioned = true; return { id: 'migrations', status: 'ready', message: 'Database ready.' }; }
@@ -67,12 +67,12 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
-  fireEvent.change(screen.getByLabelText('Jev API key'), { target: { value: 'JEV-SECRET' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'JEV-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('One-time PostgreSQL setup');
-  expect(invoke).toHaveBeenCalledWith('save_jev_key', { key: 'JEV-SECRET' });
+  expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'JEV-SECRET' });
   expect(invoke).toHaveBeenCalledWith('save_config', { config });
-  expect((screen.getByLabelText('Jev API key') as HTMLInputElement).value).toBe('');
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
   fireEvent.change(screen.getByLabelText('Administrator password'), { target: { value: 'ADMIN-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create local database' }));
   await screen.findByText('Database ready.');
@@ -80,6 +80,56 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   await waitFor(() => expect(screen.queryByLabelText('Administrator password')).toBeNull());
   expect(JSON.stringify(persisted)).not.toContain('SECRET');
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('new users start on the free-tier hosted Provider and persist the selection', async () => {
+  window.location.hash = '#/settings';
+  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Decision-engine key saved in the OS credential manager.' };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  expect(provider.value).toBe('clef-flash');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(clefEndpoint);
+  expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'CLEF-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'CLEF-SECRET' });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'clef-flash', decisionEndpoint: clefEndpoint }) });
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
+  expect(document.body.textContent).not.toContain('SECRET');
+  fireEvent.change(provider, { target: { value: 'jev' } });
+  expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev' }) }));
+});
+
+test('a ready free-tier Provider unlocks Evaluation start without Jev', async () => {
+  const ready: Diagnostic[] = [{ ...missing, status: 'ready' },
+    { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
+    { id: 'jev', status: 'missing', message: 'Enter your Jev API key in setup.' },
+    { id: 'clef-flash', status: 'ready', message: 'clef-flash authenticated successfully.' },
+    { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
+    { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
+  ];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return ready;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
@@ -800,6 +850,8 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
 test('run history shows decision-engine identity with Jev fallbacks for legacy runs', async () => {
   const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
     runs: [
+      { id: '3', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'clef-flash-1',
+        provider: 'clef-flash', endpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone', effort: 'structured-decision', diagnostics: [] },
       { id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev-1.13.0',
         provider: 'custom', endpoint: 'http://127.0.0.1:9/v1/systemone', effort: 'structured-decision', diagnostics: [] },
       { id: '1', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev',
@@ -814,12 +866,15 @@ test('run history shows decision-engine identity with Jev fallbacks for legacy r
   await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('2');
   const toggles = await screen.findAllByText('Technical details');
-  expect(toggles).toHaveLength(2);
+  expect(toggles).toHaveLength(3);
   toggles.forEach(toggle => fireEvent.click(toggle));
   expect(await screen.findByText('http://127.0.0.1:9/v1/systemone')).toBeTruthy();
   expect(screen.getByText('custom')).toBeTruthy();
   expect(await screen.findByText('https://api.typesafe.ai/v1/systemone')).toBeTruthy();
   expect(screen.getByText('jev-1.13.0')).toBeTruthy();
+  expect(screen.getByText('clef-flash-1')).toBeTruthy();
+  expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
+  expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
 });
 
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
