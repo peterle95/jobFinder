@@ -61,6 +61,19 @@ fn decision_engine_transport_defaults_to_jev_alongside_the_hardcoded_path() {
 }
 
 #[test]
+fn local_decision_endpoint_saves_for_on_device_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.decision_provider = "local".into();
+    config.decision_endpoint = "local".into();
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = store.load().config.unwrap();
+    assert_eq!(saved.decision_provider, "local");
+    assert_eq!(saved.decision_endpoint, "local");
+}
+
+#[test]
 fn config_roundtrip_replacement_and_rejected_write_preserve_sources() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));

@@ -530,7 +530,7 @@ where
                 Err((reason, raw)) => {
                     if let Some(bytes) = raw {
                         diagnostics.push(RunDiagnostic {
-                            stream: "jev",
+                            stream: provider_id(&transport.provider),
                             content: bytes,
                         });
                     }
@@ -538,7 +538,7 @@ where
                 }
             };
             diagnostics.push(RunDiagnostic {
-                stream: "jev",
+                stream: provider_id(&transport.provider),
                 content: serde_json::to_vec(&response).unwrap(),
             });
             model = response.model;
@@ -560,7 +560,7 @@ where
                     Err((reason, raw)) => {
                         if let Some(bytes) = raw {
                             diagnostics.push(RunDiagnostic {
-                                stream: "jev",
+                                stream: provider_id(&transport.provider),
                                 content: bytes,
                             });
                         }
@@ -568,7 +568,7 @@ where
                     }
                 };
                 diagnostics.push(RunDiagnostic {
-                    stream: "jev",
+                    stream: provider_id(&transport.provider),
                     content: serde_json::to_vec(&response).unwrap(),
                 });
                 model = response.model;
@@ -589,10 +589,10 @@ where
                 if batch.questions.is_empty() { continue; }
                 let response = decide_batched(&client, &transport.endpoint, &key, &batch, mode.as_deref()).await
                     .map_err(|(reason, raw)| {
-                        if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: "jev", content: bytes }); }
+                        if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: provider_id(&transport.provider), content: bytes }); }
                         reason
                     })?;
-                diagnostics.push(RunDiagnostic { stream: "jev", content: serde_json::to_vec(&response).unwrap() });
+                diagnostics.push(RunDiagnostic { stream: provider_id(&transport.provider), content: serde_json::to_vec(&response).unwrap() });
                 model = response.model;
                 matches.extend(response.answers);
             }
@@ -1134,6 +1134,96 @@ mod tests {
             .unwrap();
         assert_eq!(merged.answers.len(), MAX_QUESTIONS_PER_REQUEST + 10);
         assert_eq!(merged.model, "fake-jev");
+    }
+
+    #[tokio::test]
+    async fn raw_diagnostics_file_under_the_active_provider() {
+        let snapshots = [Snapshot {
+            position: 0,
+            source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(),
+            byte_length: 18,
+            modified_unix_ms: None,
+        }];
+        let provider_streams = |result: &RunOutput| {
+            result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.stream != "requirement_filter"
+                        && diagnostic.stream != "qualification_profile"
+                })
+                .map(|diagnostic| diagnostic.stream)
+                .collect::<Vec<_>>()
+        };
+        // The hardcoded Jev path keeps its legacy stream byte-identical.
+        let (_sender, receiver) = watch::channel(false);
+        let jev = evaluate_with_transport(
+            &Transport::jev(),
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            Some("success".into()),
+        )
+        .await;
+        assert_eq!(jev.lifecycle, "completed");
+        let streams = provider_streams(&jev);
+        assert!(!streams.is_empty());
+        assert!(streams.iter().all(|stream| *stream == "jev"));
+        // The free-tier hosted Provider files raw responses under its own slot.
+        let (_sender, receiver) = watch::channel(false);
+        let clef = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+                endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+            },
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            Some("success".into()),
+        )
+        .await;
+        assert_eq!(clef.lifecycle, "completed");
+        let streams = provider_streams(&clef);
+        assert!(!streams.is_empty());
+        assert!(
+            streams.iter().all(|stream| *stream == "clef-flash"),
+            "clef streams mislabeled: {streams:?}"
+        );
+        // A malformed provider body is preserved as raw bytes under the same slot.
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        let (url, server) = server(vec![200], "{bad".into(), None).await;
+        let (_sender, receiver) = watch::channel(false);
+        let failed = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+                endpoint: url,
+            },
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            None,
+        )
+        .await;
+        assert_eq!(failed.lifecycle, "failed");
+        let raw = failed
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.stream == "clef-flash")
+            .expect("clef raw response missing");
+        assert_eq!(raw.content, b"{bad");
+        server.await.unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
     }
 
     #[tokio::test]

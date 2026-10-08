@@ -847,6 +847,28 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
   await waitFor(() => expect(screen.queryByText(raw)).toBeNull());
 });
 
+test('clef run exposes its raw response under Technical details', async () => {
+  const raw = JSON.stringify({ model: 'clef-flash-1', answers: {} });
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'clef-flash-1',
+      provider: 'clef-flash', endpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone', effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'clef-flash', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  await screen.findByText('Technical details');
+  expect(screen.queryByText(raw)).toBeNull();
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('clef-flash diagnostic')).textContent).toBe(raw);
+});
+
 test('run history shows decision-engine identity with Jev fallbacks for legacy runs', async () => {
   const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
     runs: [
