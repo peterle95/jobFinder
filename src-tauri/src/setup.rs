@@ -43,7 +43,7 @@ pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 /// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
 /// holding the free-tier allocation; live checks stay opt-in, never in CI.
 pub const DECISION_ENDPOINT_CLEF: &str =
-    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone";
+    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
 
 fn default_decision_provider() -> String {
     DECISION_PROVIDER_JEV.into()

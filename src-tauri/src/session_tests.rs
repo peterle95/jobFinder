@@ -58,6 +58,58 @@ fn disk(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
 }
 
 #[test]
+fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    config.decision_provider = setup::DECISION_PROVIDER_CLEF.into();
+    config.decision_endpoint = setup::DECISION_ENDPOINT_CLEF.into();
+    let source = std::path::Path::new(&config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    config.career_material_paths = vec![source.to_string_lossy().into_owned()];
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    std::env::set_var("JOBFINDER_FAKE_JEV", "quota_exhausted");
+    let failed = call(&window, "start_evaluation", json!({
+        "posting": "Requirements:\nRust systems experience", "paths": [source],
+        "timeout_ms": null, "on_event": "__CHANNEL__:1",
+    })).unwrap();
+    assert_eq!(failed["lifecycle"], "failed");
+    assert!(failed["acceptedReport"].is_null());
+    assert_eq!(failed["runs"][0]["provider"], "clef-flash");
+    std::fs::write(&source, "Changed source: no Rust experience").unwrap();
+    std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+    let recovered = call(&window, "retry_evaluation", json!({
+        "evaluation_id": failed["id"], "prior_run_id": failed["runs"][0]["id"],
+        "timeout_ms": null, "on_event": "__CHANNEL__:2",
+    })).unwrap();
+    assert_eq!(recovered["acceptedReport"]["score"], 100);
+    assert_eq!(recovered["runs"][1]["provider"], "clef-flash");
+    assert_eq!(recovered["runs"][1]["priorRunId"], failed["runs"][0]["id"]);
+    config.decision_provider = setup::DECISION_PROVIDER_JEV.into();
+    config.decision_endpoint = setup::DECISION_ENDPOINT_JEV.into();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    let switched = call(&window, "retry_evaluation", json!({
+        "evaluation_id": failed["id"], "prior_run_id": recovered["runs"][1]["id"],
+        "timeout_ms": null, "on_event": "__CHANNEL__:3",
+    })).unwrap();
+    for evaluation in [&recovered, &switched] {
+        for field in ["id", "posting", "snapshots"] {
+            assert_eq!(evaluation[field], failed[field], "retry changed {field}");
+        }
+        assert_eq!(evaluation["runs"][0], failed["runs"][0]);
+    }
+    assert_eq!(switched["runs"][2]["provider"], "jev");
+    assert_eq!(switched["runs"][2]["endpoint"], setup::DECISION_ENDPOINT_JEV);
+    assert_eq!(switched["runs"][2]["lifecycle"], "completed");
+    assert_eq!(switched["runs"][2]["priorRunId"], recovered["runs"][1]["id"]);
+    assert_eq!(switched["acceptedReport"], recovered["acceptedReport"]);
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+}
+
+#[test]
 fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restart() {
     let _environment = tests::ENGINE_ENV.lock().unwrap();
     let root = tempfile::tempdir().unwrap();
