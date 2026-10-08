@@ -74,6 +74,22 @@ fn local_decision_endpoint_saves_for_on_device_runs() {
 }
 
 #[test]
+fn community_endpoint_discloses_storage_and_saves() {
+    let privacy = super::provider_privacy(super::DECISION_PROVIDER_LAYA);
+    assert!(privacy.contains("stor"), "community privacy must disclose storage: {privacy}");
+    assert!(privacy.contains("rate-limit"), "community privacy must disclose per-IP rate limiting: {privacy}");
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.decision_provider = super::DECISION_PROVIDER_LAYA.into();
+    config.decision_endpoint = super::DECISION_ENDPOINT_LAYA.into();
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = store.load().config.unwrap();
+    assert_eq!(saved.decision_provider, super::DECISION_PROVIDER_LAYA);
+    assert_eq!(saved.decision_endpoint, super::DECISION_ENDPOINT_LAYA);
+}
+
+#[test]
 fn config_roundtrip_replacement_and_rejected_write_preserve_sources() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));

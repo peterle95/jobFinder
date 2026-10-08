@@ -68,9 +68,11 @@ const defaults: Config = {
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
+const layaEndpoint = 'https://api.laya.community/v1/systemone';
 const providerPrivacy: Record<string, string> = {
   jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
+  laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
 };
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
@@ -297,7 +299,15 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [snapshots, setSnapshots] = useState<SourceSnapshot[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
+  const [layaWarning, setLayaWarning] = useState(false);
   const desktop = isTauri();
+
+  function pickProvider(value: string) {
+    // The community endpoint needs explicit stored-data consent before first
+    // use; declining leaves the current Provider and endpoint untouched.
+    if (value === 'laya' && config.decisionProvider !== 'laya') setLayaWarning(true);
+    else setConfig({ ...config, decisionProvider: value });
+  }
 
   async function refresh() {
     await checkDiagnostics();
@@ -422,11 +432,17 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
               <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'clef-flash'}
-                onChange={event => setConfig({ ...config, decisionProvider: event.target.value })}>
+                onChange={event => pickProvider(event.target.value)}>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="jev">jev (paid legacy)</option>
+                <option value="laya">laya (community)</option>
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
+              {layaWarning && <div className="history-confirm" role="alertdialog" aria-label="Community endpoint warning">
+                <p>Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials. Use the community endpoint?</p>
+                <div className="actions"><button type="button" className="primary" onClick={() => { setLayaWarning(false); setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaEndpoint }); }}>Accept and use community</button>
+                  <button type="button" onClick={() => setLayaWarning(false)}>Not now</button></div>
+              </div>}
               <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder="https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone"
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
@@ -470,7 +486,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', laya: 'Laya (community)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -667,7 +683,7 @@ function EvaluationApp() {
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
     };
-    const retry = diagnostics.some(item => (item.id === 'jev' || item.id === 'clef-flash' || item.id === 'decision-engine') && item.status === 'unavailable')
+    const retry = diagnostics.some(item => (item.id === 'jev' || item.id === 'clef-flash' || item.id === 'laya' || item.id === 'decision-engine') && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -871,7 +887,7 @@ function EvaluationApp() {
     }
   }
 
-   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'ready');
+   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'laya', 'decision-engine'].includes(item.id) && item.status === 'ready');
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
    const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'

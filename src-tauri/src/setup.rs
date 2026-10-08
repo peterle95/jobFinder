@@ -44,6 +44,11 @@ pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 /// holding the free-tier allocation; live checks stay opt-in, never in CI.
 pub const DECISION_ENDPOINT_CLEF: &str =
     "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone";
+/// Community provider selected only behind an explicit stored-data warning.
+pub const DECISION_PROVIDER_LAYA: &str = "laya";
+/// Community endpoint. Rate-limited per IP; requests may be stored.
+/// Live checks stay opt-in, never in CI.
+pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemone";
 
 fn default_decision_provider() -> String {
     DECISION_PROVIDER_JEV.into()
@@ -60,6 +65,8 @@ pub fn provider_privacy(provider: &str) -> &'static str {
         "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
     } else if provider == DECISION_PROVIDER_CLEF {
         "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
+    } else if provider == DECISION_PROVIDER_LAYA {
+        "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials."
     } else if provider == "local" {
         "Local-only: Career Materials stay on this device; no career text leaves the machine."
     } else {
