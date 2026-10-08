@@ -191,6 +191,8 @@ mod tests {
             db_name: "disposable".into(),
             db_user: "test_user".into(),
             password_env: String::new(),
+            decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
         };
         let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
         assert_eq!(store.save(&config).status, "ready");
@@ -246,6 +248,8 @@ mod tests {
             db_name: "disposable".into(),
             db_user: "test_user".into(),
             password_env: String::new(),
+            decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
         };
 
         assert_eq!(

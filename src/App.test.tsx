@@ -797,6 +797,31 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
   await waitFor(() => expect(screen.queryByText(raw)).toBeNull());
 });
 
+test('run history shows decision-engine identity with Jev fallbacks for legacy runs', async () => {
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [
+      { id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev-1.13.0',
+        provider: 'custom', endpoint: 'http://127.0.0.1:9/v1/systemone', effort: 'structured-decision', diagnostics: [] },
+      { id: '1', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev',
+        effort: 'structured-decision', diagnostics: [] },
+    ] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  const toggles = await screen.findAllByText('Technical details');
+  expect(toggles).toHaveLength(2);
+  toggles.forEach(toggle => fireEvent.click(toggle));
+  expect(await screen.findByText('http://127.0.0.1:9/v1/systemone')).toBeTruthy();
+  expect(screen.getByText('custom')).toBeTruthy();
+  expect(await screen.findByText('https://api.typesafe.ai/v1/systemone')).toBeTruthy();
+  expect(screen.getByText('jev-1.13.0')).toBeTruthy();
+});
+
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };

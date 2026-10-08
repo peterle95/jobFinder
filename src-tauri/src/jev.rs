@@ -9,7 +9,51 @@ use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
 use tokio::sync::watch;
 
+#[allow(dead_code)]
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+/// Decision-engine transport: which Provider runs the typed contract and which
+/// Endpoint it exposes. Jev defaults match the hardcoded path; custom values
+/// ride the same request/validate pipeline with no behavior change otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transport {
+    pub provider: String,
+    pub endpoint: String,
+}
+
+impl Transport {
+    pub fn jev() -> Self {
+        Self {
+            provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
+        }
+    }
+
+    pub fn from_config(config: &crate::setup::Config) -> Self {
+        let provider = if config.decision_provider.trim().is_empty() {
+            crate::setup::DECISION_PROVIDER_JEV.into()
+        } else {
+            config.decision_provider.clone()
+        };
+        let endpoint = if config.decision_endpoint.trim().is_empty() {
+            crate::setup::DECISION_ENDPOINT_JEV.into()
+        } else {
+            config.decision_endpoint.clone()
+        };
+        Self { provider, endpoint }
+    }
+}
+
+fn resolve_key(provider: &str) -> Result<String, &'static str> {
+    if provider == crate::setup::DECISION_PROVIDER_JEV {
+        return crate::secrets::jev()
+            .map_err(|_| "unavailable")?
+            .filter(|key| !key.trim().is_empty())
+            .ok_or("missing_key");
+    }
+    // ponytail: non-Jev providers share no secret yet; per-Provider credential
+    // manager accounts land with their tickets (#48 hosted, #50 local needs none).
+    Ok(String::new())
+}
 const MAX_REQUEST: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 // Token-limit rejections are split further; question count alone cannot bound tokens.
@@ -374,6 +418,7 @@ async fn cancelled(cancellation: &mut watch::Receiver<bool>) {
     }
 }
 
+#[allow(dead_code)]
 pub async fn evaluate<F>(
     posting: &str,
     snapshots: &[Snapshot],
@@ -402,6 +447,32 @@ async fn evaluate_with_mode<F>(
     snapshots: &[Snapshot],
     remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
     timeout_ms: Option<u64>,
+    cancellation: watch::Receiver<bool>,
+    publish: F,
+    mode: Option<String>,
+) -> RunOutput
+where
+    F: FnMut(RunEvent),
+{
+    evaluate_with_transport(
+        &Transport::jev(),
+        posting,
+        snapshots,
+        remembered,
+        timeout_ms,
+        cancellation,
+        publish,
+        mode,
+    )
+    .await
+}
+
+pub async fn evaluate_with_transport<F>(
+    transport: &Transport,
+    posting: &str,
+    snapshots: &[Snapshot],
+    remembered: &BTreeMap<String, crate::storage::QualificationVerdict>,
+    timeout_ms: Option<u64>,
     mut cancellation: watch::Receiver<bool>,
     mut publish: F,
     mode: Option<String>,
@@ -421,9 +492,7 @@ where
         let key = if mode.is_some() {
             String::new()
         } else {
-            crate::secrets::jev().map_err(|_| "unavailable")?
-                .filter(|key| !key.trim().is_empty())
-                .ok_or("missing_key")?
+            resolve_key(&transport.provider)?
         };
         let client = client()?;
         let (chunks, unsupported) = evaluation::chunks(snapshots);
@@ -433,7 +502,7 @@ where
         if !requirements.is_empty() {
             let response = match decide_batched(
                 &client,
-                ENDPOINT,
+                &transport.endpoint,
                 &key,
                 &evaluation::classification(&requirements),
                 mode.as_deref(),
@@ -468,7 +537,7 @@ where
                 diagnostics.push(RunDiagnostic { stream: "qualification_profile", content: serde_json::to_vec(&batch.state["saved_qualifications"]).unwrap() });
             }
             if !batch.questions.is_empty() {
-                let response = match decide_batched(&client, ENDPOINT, &key, &batch, mode.as_deref()).await
+                let response = match decide_batched(&client, &transport.endpoint, &key, &batch, mode.as_deref()).await
                 {
                     Ok(response) => response,
                     Err((reason, raw)) => {
@@ -501,7 +570,7 @@ where
                     evaluation::qualification_verification(&requirements, &classes, remembered, &matches)
                 };
                 if batch.questions.is_empty() { continue; }
-                let response = decide_batched(&client, ENDPOINT, &key, &batch, mode.as_deref()).await
+                let response = decide_batched(&client, &transport.endpoint, &key, &batch, mode.as_deref()).await
                     .map_err(|(reason, raw)| {
                         if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: "jev", content: bytes }); }
                         reason
@@ -533,10 +602,20 @@ where
 }
 
 pub async fn diagnostic() -> Diagnostic {
-    let key = match crate::secrets::jev() {
-        Ok(Some(key)) if !key.trim().is_empty() => key,
-        Ok(_) => return Diagnostic { id: "jev", status: "missing", message: "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents." },
-        Err(()) => return Diagnostic { id: "jev", status: "unavailable", message: "Unlock the OS credential manager and retry the Jev check." },
+    diagnostic_for(&Transport::jev()).await
+}
+
+pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
+    // Jev keeps its existing missing/unavailable semantics; other providers
+    // need no OS secret yet and go straight to the connection check.
+    let key = if transport.provider == crate::setup::DECISION_PROVIDER_JEV {
+        match crate::secrets::jev() {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            Ok(_) => return Diagnostic { id: "jev", status: "missing", message: "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents." },
+            Err(()) => return Diagnostic { id: "jev", status: "unavailable", message: "Unlock the OS credential manager and retry the Jev check." },
+        }
+    } else {
+        String::new()
     };
     let batch = Batch {
         state: json!("connection check"),
@@ -547,7 +626,7 @@ pub async fn diagnostic() -> Diagnostic {
         )]),
     };
     let result = match client() {
-        Ok(client) => request(&client, ENDPOINT, &key, &batch).await,
+        Ok(client) => request(&client, &transport.endpoint, &key, &batch).await,
         Err(e) => Err((e, None)),
     };
     match result {
@@ -670,6 +749,45 @@ mod tests {
             requests
         });
         (format!("http://{address}"), task)
+    }
+
+    #[test]
+    fn transport_defaults_to_jev_alongside_the_hardcoded_path() {
+        assert_eq!(
+            Transport::jev(),
+            Transport {
+                provider: "jev".into(),
+                endpoint: "https://api.typesafe.ai/v1/systemone".into(),
+            }
+        );
+        let empty = crate::setup::Config {
+            schema_version: 2,
+            repository: String::new(),
+            working_directory: String::new(),
+            career_material_paths: Vec::new(),
+            db_host: "127.0.0.1".into(),
+            db_port: 5432,
+            db_name: String::new(),
+            db_user: String::new(),
+            password_env: String::new(),
+            decision_provider: String::new(),
+            decision_endpoint: String::new(),
+        };
+        assert_eq!(Transport::from_config(&empty), Transport::jev());
+    }
+
+    #[tokio::test]
+    async fn custom_transport_hits_the_configured_endpoint() {
+        let ready = json!({"model": "custom-1", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
+        let transport = Transport { provider: "custom".into(), endpoint: url };
+        let check = diagnostic_for(&transport).await;
+        assert_eq!(check.status, "ready");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("connection check"));
     }
 
     #[tokio::test]

@@ -286,7 +286,7 @@ fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError
 
 async fn execute_evaluation(
     backend: &CommandStore<'_>,
-    _config: &Config,
+    config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
     timeout_ms: Option<u64>,
@@ -308,7 +308,9 @@ async fn execute_evaluation(
                 return Err(error);
             }
         };
-        let output = jev::evaluate(
+        let transport = jev::Transport::from_config(config);
+        let output = jev::evaluate_with_transport(
+            &transport,
             &evaluation.posting,
             &evaluation.snapshots,
             &remembered,
@@ -319,6 +321,7 @@ async fn execute_evaluation(
                     let _ = on_event.send(event);
                 }
             },
+            std::env::var("JOBFINDER_FAKE_JEV").ok(),
         )
         .await;
         // This atomic handoff makes cancellation and acceptance mutually
@@ -358,6 +361,8 @@ async fn execute_evaluation(
                 prompt_version: evaluation::PROMPT_VERSION.into(),
                 contract_version: evaluation::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
+                provider: transport.provider.clone(),
+                endpoint: transport.endpoint.clone(),
                 effort: output.effort.unwrap_or("unresolved".into()),
                 lifecycle: run_lifecycle,
                 diagnostics: output
@@ -888,7 +893,8 @@ mod tests {
             "schemaVersion": 2,
             "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
             "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
-            "dbUser": "test_user"
+            "dbUser": "test_user", "decisionProvider": "jev",
+            "decisionEndpoint": "https://api.typesafe.ai/v1/systemone"
         });
         std::fs::write(sources.join("cv.md"), b"frozen cv").unwrap();
         let mut permissions = std::fs::metadata(sources.join("cv.md"))

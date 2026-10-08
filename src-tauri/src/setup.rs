@@ -26,6 +26,25 @@ pub struct Config {
     pub db_user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password_env: String,
+    /// Decision-engine transport identity. Untouched installs keep the
+    /// hardcoded Jev path: provider "jev" with the TypeSafe endpoint.
+    #[serde(default = "default_decision_provider")]
+    pub decision_provider: String,
+    #[serde(default = "default_decision_endpoint")]
+    pub decision_endpoint: String,
+}
+
+/// Provider recorded on every Run when no provider is switched.
+pub const DECISION_PROVIDER_JEV: &str = "jev";
+/// Endpoint used when no provider is switched. Matches the hardcoded Jev path.
+pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
+
+fn default_decision_provider() -> String {
+    DECISION_PROVIDER_JEV.into()
+}
+
+fn default_decision_endpoint() -> String {
+    DECISION_ENDPOINT_JEV.into()
 }
 
 fn legacy_version() -> u8 { 1 }
@@ -190,7 +209,14 @@ fn normalize(
         }
     }
     validate_database(config)?;
+    validate_decision_transport(config)?;
     let mut normalized = config.clone();
+    if normalized.decision_provider.trim().is_empty() {
+        normalized.decision_provider = default_decision_provider();
+    }
+    if normalized.decision_endpoint.trim().is_empty() {
+        normalized.decision_endpoint = default_decision_endpoint();
+    }
     normalized.repository = display_path(&repository);
     normalized.working_directory = display_path(&working);
     normalized.career_material_paths = sources
@@ -217,6 +243,31 @@ fn comparable_path(path: &Path) -> &str {
 
 pub(crate) fn display_path(path: &Path) -> String {
     comparable_path(path).to_owned()
+}
+
+fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
+    // Empty values backfill to the Jev default in normalize; only non-empty values are validated here.
+    if !config.decision_provider.is_empty()
+        && (config.decision_provider.len() > 64
+            || !config
+                .decision_provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    {
+        return Err(config_error("invalid", "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)."));
+    }
+    if !config.decision_endpoint.is_empty() {
+        if config.decision_endpoint.len() > 2048 {
+            return Err(config_error("invalid", "Choose a valid decision-engine endpoint URL."));
+        }
+        let parsed = url::Url::parse(&config.decision_endpoint).map_err(|_| {
+            config_error("invalid", "Choose a valid decision-engine endpoint URL.")
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(config_error("invalid", "Choose a valid decision-engine endpoint URL."));
+        }
+    }
+    Ok(())
 }
 
 fn validate_database(config: &Config) -> Result<(), Diagnostic> {
@@ -258,6 +309,8 @@ impl Store {
             db_host: "127.0.0.1".into(), db_port: 5432,
             db_name: "jobfinder".into(), db_user: "jobfinder".into(),
             password_env: String::new(),
+            decision_provider: default_decision_provider(),
+            decision_endpoint: default_decision_endpoint(),
         }
     }
     pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {

@@ -339,7 +339,8 @@ async fn replay(id: &str, persist: bool) {
         let new_run = backend.append(storage::PersistRunRequest { evaluation_id: created.id.clone(), prior_run_id: None,
             prompt: format!("{}: replay frozen inputs from Evaluation {id} Run {}; full-profile discovery, binary applicability verification and verified-positive composition; Rust scores and binds provenance.", evaluation::PROMPT_VERSION, run.id),
             prompt_version: evaluation::PROMPT_VERSION.into(), contract_version: evaluation::CONTRACT_VERSION.into(),
-            model: output.resolved_model.unwrap(), effort: "structured-decision".into(), lifecycle: "completed".into(),
+            model: output.resolved_model.unwrap(), provider: run.provider.clone(), endpoint: run.endpoint.clone(),
+            effort: "structured-decision".into(), lifecycle: "completed".into(),
             diagnostics: output.diagnostics.into_iter().map(|d| storage::DiagnosticInput { kind: d.stream.into(), content: d.content }).collect(),
         }, Some(("accepted", Some(report.clone())))).await.unwrap();
         let reloaded = backend.load(&created.id).await.unwrap();
