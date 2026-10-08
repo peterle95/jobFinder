@@ -442,7 +442,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <option value="local">Julia-1 (local sidecar, offline)</option>
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
-              {config.decisionProvider === 'local' && <p className="helper">Download llama.cpp b11513 (decision-capable build) and ggml-org/Julia-1-GGUF, Julia-1-Q8_0.gguf (~168 MB). Older stock llama-server builds do not expose SystemOne. Start: <code>llama-server -m Julia-1-Q8_0.gguf --alias Julia-1-Q8_0 --host 127.0.0.1 --port 8080 -c 8192 -b 8192 -ub 8192</code>. Keep the endpoint at {localEndpointDefault}. Downloads and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>}
+              {config.decisionProvider === 'local' && <p className="helper">Download llama.cpp b11513 and ggml-org/Julia-1-GGUF, Julia-1-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>llama-server -m Julia-1-Q8_0.gguf --alias Julia-1-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline</code>. Keep the endpoint at {localEndpointDefault}. Downloads and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>}
               <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone'}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>

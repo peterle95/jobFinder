@@ -1526,7 +1526,8 @@ mod tests {
         ).await;
         assert_eq!(result.lifecycle, "completed", "{:?}", result.outcome);
         assert!(result.report.is_some());
-        assert_eq!(result.resolved_model.as_deref(), Some("Julia-1-Q8_0"));
+        let expected_model = std::env::var("JOBFINDER_LOCAL_TEST_MODEL").unwrap();
+        assert_eq!(result.resolved_model.as_deref(), Some(expected_model.as_str()));
         assert!(result.diagnostics.iter().any(|d| d.stream == "local"));
         println!("real local Evaluation: model={:?}, lifecycle={}, report={:?}", result.resolved_model, result.lifecycle, result.report);
     }
@@ -1695,7 +1696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_offline_run_stamps_julia_identity_and_never_leaves_loopback() {
+    async fn local_contract_fixture_stamps_returned_identity_and_never_leaves_loopback() {
         let snapshots = [Snapshot {
             position: 0,
             source_path: "cv.md".into(),

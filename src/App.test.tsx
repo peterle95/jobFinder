@@ -1949,7 +1949,8 @@ test('local sidecar Provider shows local-only privacy, setup hint, and persists 
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
   fireEvent.change(provider, { target: { value: 'local' } });
   expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
-  expect(screen.getByText(/llama-server/)).toBeTruthy();
+  expect(screen.getByText(/^llama-server -m/)).toBeTruthy();
+  expect(screen.getByText(/native SystemOne API/)).toBeTruthy();
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(localEndpoint);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
