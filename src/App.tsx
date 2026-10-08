@@ -468,7 +468,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
           </section>}
           <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
-            <p className="helper">Checks run on launch and after saving. Availability is not compatibility.</p>
+            <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
               <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
@@ -663,17 +663,22 @@ function EvaluationApp() {
   }, [desktop]);
 
   useEffect(() => {
-    if (!desktop || busy || workBusy || page !== 'evaluation') return;
+    if (!desktop || busy || workBusy) return;
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
     };
+    const retry = diagnostics.some(item => (item.id === 'jev' || item.id === 'clef-flash' || item.id === 'decision-engine') && item.status === 'unavailable')
+      ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
+    window.addEventListener('online', check);
     document.addEventListener('visibilitychange', check);
     return () => {
+      window.clearTimeout(retry);
       window.removeEventListener('focus', check);
+      window.removeEventListener('online', check);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [desktop, busy, workBusy, page]);
+  }, [desktop, busy, workBusy, diagnostics]);
 
   useEffect(() => {
     if (!desktop) return;
