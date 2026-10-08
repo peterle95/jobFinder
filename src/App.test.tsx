@@ -1934,3 +1934,37 @@ test('retrying an expired session during a pending History check clears the repo
   expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
 });
+
+test('Settings shows Jev 402 billing copy with a manual switch suggestion', async () => {
+  const billing: Diagnostic = { id: 'jev', status: 'unavailable', message: 'TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key\u2019s account, or switch the decision-engine Provider to the free-tier hosted option in Settings.' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return [...checks.filter(check => check.id !== 'jev'), billing];
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  window.location.hash = '#/settings';
+  render(<App />);
+  await screen.findByText(/HTTP 402/);
+  expect(screen.getByText(/billing/i)).toBeTruthy();
+  expect(screen.getByText(/switch/i)).toBeTruthy();
+});
+
+test('Evaluation suggests a manual provider switch on Jev 402 and never switches automatically', async () => {
+  const billing: Diagnostic = { id: 'jev', status: 'unavailable', message: 'TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key\u2019s account, or switch the decision-engine Provider to the free-tier hosted option in Settings.' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return [...checks.filter(check => check.id !== 'jev'), billing];
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await screen.findByText(/HTTP 402/);
+  expect(screen.getByText(/billing/i)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /switch provider/i }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});

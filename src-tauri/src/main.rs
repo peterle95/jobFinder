@@ -1372,6 +1372,35 @@ mod tests {
             {
                 return Err("a failed retry erased the prior accepted report".into());
             }
+            // Switching Provider keeps the frozen posting and snapshots: the
+            // retry runs under the current transport and stamps the newRun
+            // with the switched Provider.
+            let mut switched = config.clone();
+            switched["decisionProvider"] = json!("clef-flash");
+            switched["decisionEndpoint"] = json!("https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone");
+            assert_eq!(
+                call("save_config", json!({ "config": switched })).unwrap()["status"],
+                "ready"
+            );
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+            let switched_retry = call(
+                "retry_evaluation",
+                json!({
+                    "evaluation_id": evaluation["id"],
+                    "prior_run_id": failed_retry["runs"][2]["id"],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:14",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
+            if switched_retry["posting"] != evaluation["posting"]
+                || switched_retry["snapshots"] != evaluation["snapshots"]
+                || switched_retry["runs"][3]["provider"] != "clef-flash"
+                || switched_retry["runs"][3]["priorRunId"] != failed_retry["runs"][2]["id"]
+            {
+                return Err("switching Provider did not preserve frozen inputs for retry".into());
+            }
             let older = call("create_evaluation", json!({
                 "posting": "Requirements:\nRust systems\nBenefits:\nFree lunch",
                 "paths": [sources.join("cv.md")],
