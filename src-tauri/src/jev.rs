@@ -50,9 +50,26 @@ fn resolve_key(provider: &str) -> Result<String, &'static str> {
             .filter(|key| !key.trim().is_empty())
             .ok_or("missing_key");
     }
-    // ponytail: non-Jev providers share no secret yet; per-Provider credential
-    // manager accounts land with their tickets (#48 hosted, #50 local needs none).
+    if provider == crate::setup::DECISION_PROVIDER_CLEF {
+        return crate::secrets::clef()
+            .map_err(|_| "unavailable")?
+            .filter(|key| !key.trim().is_empty())
+            .ok_or("missing_key");
+    }
+    // ponytail: local sidecars and custom endpoints carry no managed secret.
     Ok(String::new())
+}
+
+/// Diagnostic slot per Provider. Jev keeps its `jev` slot; the free-tier
+/// hosted Provider reports as `clef-flash`; anything else is `decision-engine`.
+fn provider_id(provider: &str) -> &'static str {
+    if provider == crate::setup::DECISION_PROVIDER_JEV {
+        "jev"
+    } else if provider == crate::setup::DECISION_PROVIDER_CLEF {
+        "clef-flash"
+    } else {
+        "decision-engine"
+    }
 }
 const MAX_REQUEST: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
@@ -606,13 +623,20 @@ pub async fn diagnostic() -> Diagnostic {
 }
 
 pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
-    // Jev keeps its existing missing/unavailable semantics; other providers
-    // need no OS secret yet and go straight to the connection check.
+    // The readiness check always sends the fixed connection-check string only;
+    // Career Materials and snapshots never leave the device on this path.
+    let id = provider_id(&transport.provider);
     let key = if transport.provider == crate::setup::DECISION_PROVIDER_JEV {
         match crate::secrets::jev() {
             Ok(Some(key)) if !key.trim().is_empty() => key,
-            Ok(_) => return Diagnostic { id: "jev", status: "missing", message: "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents." },
-            Err(()) => return Diagnostic { id: "jev", status: "unavailable", message: "Unlock the OS credential manager and retry the Jev check." },
+            Ok(_) => return Diagnostic { id, status: "missing", message: "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents." },
+            Err(()) => return Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry the Jev check." },
+        }
+    } else if transport.provider == crate::setup::DECISION_PROVIDER_CLEF {
+        match crate::secrets::clef() {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            Ok(_) => return Diagnostic { id, status: "missing", message: "Enter your clef-flash key in setup. It is saved in the OS credential manager; the free tier needs no card." },
+            Err(()) => return Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry the clef-flash check." },
         }
     } else {
         String::new()
@@ -630,10 +654,14 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Err(e) => Err((e, None)),
     };
     match result {
-        Ok(_) => Diagnostic { id: "jev", status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
-        Err(("invalid_key", _)) => Diagnostic { id: "jev", status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
-        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id: "jev", status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
-        Err(_) => Diagnostic { id: "jev", status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+        Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
+        Ok(_) => Diagnostic { id, status: "ready", message: "clef-flash authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
+        Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
+        Err(("invalid_key", _)) => Diagnostic { id, status: "invalid", message: "clef-flash rejected the saved key. Replace it in setup; the key and server response are withheld." },
+        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+        Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
     }
 }
 
@@ -774,6 +802,34 @@ mod tests {
             decision_endpoint: String::new(),
         };
         assert_eq!(Transport::from_config(&empty), Transport::jev());
+    }
+
+    #[tokio::test]
+    async fn clef_flash_readiness_uses_connection_check_only_and_reports_hosted_privacy() {
+        let missing = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+            endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+        })
+        .await;
+        assert_eq!(missing.id, "clef-flash");
+        assert_eq!(missing.status, "missing");
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        let ready = json!({"model": "clef-flash-1", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+            endpoint: url,
+        })
+        .await;
+        assert_eq!((check.id, check.status), ("clef-flash", "ready"));
+        assert!(check.message.contains("leave the device"), "hosted privacy hidden: {}", check.message);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+        assert!(!body.contains("career") && !body.contains("snapshot"), "readiness leaked career text: {body}");
     }
 
     #[tokio::test]

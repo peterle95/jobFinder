@@ -35,6 +35,18 @@ pub(crate) fn junction(link: &Path, target: &Path) {
 }
 
 #[test]
+fn new_users_start_on_the_free_tier_hosted_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let defaults = store.defaults();
+    assert_eq!(defaults.decision_provider, super::DECISION_PROVIDER_CLEF);
+    assert_eq!(defaults.decision_endpoint, super::DECISION_ENDPOINT_CLEF);
+    assert!(super::provider_privacy(&defaults.decision_provider).contains("leave the device"));
+    // Saved Jev configurations keep working unchanged.
+    assert_eq!(super::default_decision_provider(), "jev");
+}
+
+#[test]
 fn decision_engine_transport_defaults_to_jev_alongside_the_hardcoded_path() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
