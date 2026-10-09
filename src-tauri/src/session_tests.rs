@@ -92,7 +92,7 @@ fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() 
     config.decision_endpoint = setup::DECISION_ENDPOINT_JEV.into();
     assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
     let switched = call(&window, "retry_evaluation", json!({
-        "evaluation_id": failed["id"], "prior_run_id": recovered["runs"][1]["id"],
+        "evaluation_id": failed["id"], "prior_run_id": failed["runs"][0]["id"],
         "timeout_ms": null, "on_event": "__CHANNEL__:3",
     })).unwrap();
     for evaluation in [&recovered, &switched] {
@@ -104,8 +104,46 @@ fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() 
     assert_eq!(switched["runs"][2]["provider"], "jev");
     assert_eq!(switched["runs"][2]["endpoint"], setup::DECISION_ENDPOINT_JEV);
     assert_eq!(switched["runs"][2]["lifecycle"], "completed");
-    assert_eq!(switched["runs"][2]["priorRunId"], recovered["runs"][1]["id"]);
+    assert_eq!(switched["runs"][2]["priorRunId"], failed["runs"][0]["id"]);
     assert_eq!(switched["acceptedReport"], recovered["acceptedReport"]);
+    let mut previous = switched;
+    for (provider, endpoint) in [
+        (setup::DECISION_PROVIDER_LAYA, setup::DECISION_ENDPOINT_LAYA),
+        (setup::DECISION_PROVIDER_LOCAL, setup::DECISION_ENDPOINT_LOCAL),
+    ] {
+        config.decision_provider = provider.into();
+        config.decision_endpoint = endpoint.into();
+        if provider == setup::DECISION_PROVIDER_LOCAL {
+            let replacement = source.with_file_name("replacement-cv.md");
+            std::fs::write(&replacement, "No relevant experience in current Career Materials").unwrap();
+            config.career_material_paths = vec![replacement.to_string_lossy().into_owned()];
+        }
+        assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+        if provider == setup::DECISION_PROVIDER_LOCAL {
+            std::fs::remove_file(&source).unwrap();
+        }
+        let retried = call(&window, "retry_evaluation", json!({
+            "evaluation_id": failed["id"], "prior_run_id": failed["runs"][0]["id"],
+            "timeout_ms": null, "on_event": "__CHANNEL__:4",
+        })).unwrap();
+        for field in ["id", "posting", "snapshots", "acceptedReport"] {
+            assert_eq!(retried[field], previous[field], "historical retry changed {field}");
+        }
+        let old_runs = previous["runs"].as_array().unwrap();
+        let runs = retried["runs"].as_array().unwrap();
+        assert_eq!(&runs[..old_runs.len()], old_runs.as_slice());
+        let latest = runs.last().unwrap();
+        assert_eq!(latest["provider"], provider);
+        assert_eq!(latest["endpoint"], endpoint);
+        assert_eq!(latest["priorRunId"], failed["runs"][0]["id"]);
+        assert_eq!(latest["lifecycle"], "completed");
+        assert_eq!(latest["model"], "fake-jev");
+        assert!(latest["diagnostics"].as_array().unwrap().iter().any(|diagnostic| {
+            diagnostic["kind"] == provider && !diagnostic["content"].as_array().unwrap().is_empty()
+        }));
+        assert_eq!(call(&window, "load_evaluation", json!({"evaluation_id": failed["id"]})).unwrap(), retried);
+        previous = retried;
+    }
     std::env::remove_var("JOBFINDER_FAKE_JEV");
 }
 
