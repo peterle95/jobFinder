@@ -1,4 +1,4 @@
-# Local Julia-1 sidecar
+# Local Julia-1 / kev-0.8B sidecar
 
 ## Verified protocol (not live inference evidence)
 
@@ -24,7 +24,21 @@ The [pinned `post_systemone` handler](https://github.com/ggml-org/llama.cpp/blob
 
 Single-model mode is intentional; do not use router mode with the app's legacy request model selector. Keep the process running. Bind only loopback, do not enable remote RPC, tools or MCP, and avoid prompt logging for sensitive inputs. The app disables proxies/redirects and rejects off-device local endpoints. This does not sandbox a malicious server.
 
-4. Select **Julia-1 (local sidecar, offline)** in Settings. Endpoint: `http://127.0.0.1:8080/v1/systemone`. No key. Save & check setup sends only a fixed connection-check string. PostgreSQL is optional for session Evaluations; OpenCode document generation is separate and may use network.
+4. Select **Julia-1 / kev-0.8B (local sidecar, offline)** in Settings. Endpoint: `http://127.0.0.1:8080/v1/systemone`. No key. Save & check setup sends only a fixed connection-check string. PostgreSQL is optional for session Evaluations; OpenCode document generation is separate and may use network.
+
+## Select kev-0.8B instead
+
+The [upstream GGUF card](https://huggingface.co/ggml-org/Kev-0.8B-GGUF/blob/e551e319d483ff57e1ff208924b349d397cffc1c/README.md) explicitly requires `/v1/systemone`, links the same native implementation PR, and declares Apache-2.0. Its [actual file list](https://huggingface.co/ggml-org/Kev-0.8B-GGUF/tree/e551e319d483ff57e1ff208924b349d397cffc1c) contains **Kev-0.8B-Q8_0.gguf** (capital K). Download that file, not the original PEFT adapter alone. In Settings choose **kev-0.8B** under **Local engine setup** for its command:
+
+```powershell
+.\llama-server.exe -m Kev-0.8B-Q8_0.gguf --alias Kev-0.8B-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline
+```
+
+Stop the Julia server first. The setup selector is an instruction aid, not saved engine state or a remote model switch. The saved local Provider/endpoint stays unchanged; the loaded single-model server chooses the engine and returns the Run identity. Restart it with the desired weights, recheck readiness, then start an Evaluation. An alias distinguishes Runs but is server-supplied, not cryptographic proof of loaded weights.
+
+**Trade-off against Julia-1:** Kev Q8 is roughly 812 MB versus Julia Q8 roughly 168 MB, so it costs more disk/memory and may be slower on the same CPU. Both support the native typed contract; no measured jobFinder head-to-head accuracy or latency is available. The [author's Kev card](https://huggingface.co/jaredpalmer/kev-0.8b/blob/main/README.md) reports English only, 8,192-token validated context, weak date arithmetic and out-of-domain performance. Its source-model benchmark/calibration numbers are not evidence for this quantized GGUF on Career Materials. Do not infer DE/IT parity, better accuracy than Julia, or suitability for automated employment decisions; review reports and validate labelled EN/DE/IT samples before relying on thresholds.
+
+For the live check below, use `JOBFINDER_LOCAL_TEST_MODEL = 'Kev-0.8B-Q8_0'` with this real server. Offline HTTP fixtures exercise readiness and completed Evaluations for both distinct returned identities, and UI fixtures render both Runs; they do **not** load weights, prove inference quality or demonstrate durable desktop history. Ticket #53 has no live-weight verification evidence from these fixtures.
 
 ## Runnable contract and live Evaluation check
 

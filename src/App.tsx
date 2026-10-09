@@ -307,6 +307,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
   const [layaWarning, setLayaWarning] = useState(false);
+  const [localEngine, setLocalEngine] = useState('Julia-1');
   const desktop = isTauri();
 
   function pickProvider(value: string) {
@@ -449,7 +450,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="jev">jev (paid legacy)</option>
                 <option value="laya">laya (community)</option>
-                <option value="local">Julia-1 (local sidecar, offline)</option>
+                <option value="local">Julia-1 / kev-0.8B (local sidecar, offline)</option>
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
               {layaWarning && <div className="history-confirm" role="alertdialog" aria-label="Community endpoint warning">
@@ -457,7 +458,12 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <div className="actions"><button type="button" className="primary" onClick={() => { setLayaWarning(false); setDecisionKey(''); setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaEndpoint }); }}>Accept and use community</button>
                   <button type="button" onClick={() => setLayaWarning(false)}>Not now</button></div>
               </div>}
-              {config.decisionProvider === 'local' && <p className="helper">Download llama.cpp b11513 and ggml-org/Julia-1-GGUF, Julia-1-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>llama-server -m Julia-1-Q8_0.gguf --alias Julia-1-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline</code>. Keep the endpoint at {localEndpointDefault}. Downloads and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>}
+              {config.decisionProvider === 'local' && <>
+                <label>Local engine setup<select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
+                  <option value="Julia-1">Julia-1</option><option value="Kev-0.8B">kev-0.8B</option>
+                </select></label>
+                <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
+              </>}
               <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash'}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
@@ -501,7 +507,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', laya: 'Laya (community)', local: 'Local sidecar (Julia-1)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
