@@ -1255,6 +1255,7 @@ mod tests {
             password_env: String::new(),
             decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
+            community_consent_endpoint: None,
         };
         let prompt = documents_prompt(
             "Seeking a Rust software developer. Keep both documents brief.",

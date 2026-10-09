@@ -193,6 +193,7 @@ mod tests {
             password_env: String::new(),
             decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
+            community_consent_endpoint: None,
         };
         let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
         assert_eq!(store.save(&config).status, "ready");
@@ -250,6 +251,7 @@ mod tests {
             password_env: String::new(),
             decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
+            community_consent_endpoint: None,
         };
 
         assert_eq!(

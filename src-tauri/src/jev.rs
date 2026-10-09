@@ -18,6 +18,7 @@ const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub struct Transport {
     pub provider: String,
     pub endpoint: String,
+    pub community_consent_endpoint: Option<String>,
 }
 
 impl Transport {
@@ -25,6 +26,7 @@ impl Transport {
         Self {
             provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
+            community_consent_endpoint: None,
         }
     }
 
@@ -48,7 +50,7 @@ impl Transport {
         } else {
             config.decision_endpoint.clone()
         };
-        Self { provider, endpoint }
+        Self { provider, endpoint, community_consent_endpoint: config.community_consent_endpoint.clone() }
     }
 }
 
@@ -627,6 +629,10 @@ where
     publish(event(RunEventDetail::Started));
     let mut diagnostics = Vec::new();
     let work = async {
+        if !crate::setup::community_consent_valid(&transport.provider, &transport.endpoint,
+            transport.community_consent_endpoint.as_deref()) {
+            return Err("community_consent_required");
+        }
         let (mut requirements, filter) = evaluation::filter::prepare(posting);
         diagnostics.push(RunDiagnostic {
             stream: "requirement_filter",
@@ -770,6 +776,10 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
     // The readiness check always sends the fixed connection-check string only;
     // Career Materials and snapshots never leave the device on this path.
     let id = provider_id(&transport.provider);
+    if !crate::setup::community_consent_valid(&transport.provider, &transport.endpoint,
+        transport.community_consent_endpoint.as_deref()) {
+        return Diagnostic { id, status: "invalid", message: crate::setup::COMMUNITY_CONSENT_MESSAGE };
+    }
     let key = if transport.provider == crate::setup::DECISION_PROVIDER_JEV {
         match crate::secrets::jev() {
             Ok(Some(key)) if !key.trim().is_empty() => key,
@@ -833,6 +843,33 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn manual_community_transport_requires_recipient_consent_before_any_send() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let transport = Transport { provider: "laya".into(), endpoint, ..Transport::jev() };
+        let check = diagnostic_for(&transport).await;
+        assert_eq!(check.status, "invalid");
+        let (_sender, receiver) = watch::channel(false);
+        let run = evaluate_with_transport(&transport, "Rust experience", &[], &BTreeMap::new(),
+            Some(100), receiver, |_| {}, None).await;
+        assert_eq!(run.outcome, "community_consent_required");
+        assert!(run.report.is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(),
+            "neither readiness nor evaluation may contact an unacknowledged recipient");
+        let stale = Transport { community_consent_endpoint: Some("https://previous.example/v1/systemone".into()),
+            ..transport.clone() };
+        assert_eq!(diagnostic_for(&stale).await.status, "invalid");
+        let (_sender, receiver) = watch::channel(false);
+        let run = evaluate_with_transport(&stale, "Rust experience", &[], &BTreeMap::new(),
+            Some(100), receiver, |_| {}, None).await;
+        assert_eq!(run.outcome, "community_consent_required");
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        let relabeled = Transport { provider: "jev".into(), endpoint: "https://API.LAYA.COMMUNITY:443/v1/systemone".into(),
+            ..Transport::jev() };
+        assert_eq!(diagnostic_for(&relabeled).await.status, "invalid");
+    }
 
     // The OS-credential stand-in is process-global; serialize the tests that
     // set the clef-flash key so the missing-key assertion stays deterministic.
@@ -957,6 +994,7 @@ mod tests {
             Transport {
                 provider: "jev".into(),
                 endpoint: "https://api.typesafe.ai/v1/systemone".into(),
+                community_consent_endpoint: None,
             }
         );
         let empty = crate::setup::Config {
@@ -971,6 +1009,7 @@ mod tests {
             password_env: String::new(),
             decision_provider: String::new(),
             decision_endpoint: String::new(),
+            community_consent_endpoint: None,
         };
         assert_eq!(Transport::from_config(&empty), Transport::jev());
     }
@@ -982,6 +1021,7 @@ mod tests {
         let missing = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
             endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+            ..Transport::jev()
         })
         .await;
         assert_eq!(missing.id, "clef-flash");
@@ -994,6 +1034,7 @@ mod tests {
         let check = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
             endpoint: url,
+            ..Transport::jev()
         })
         .await;
         assert_eq!((check.id, check.status), ("clef-flash", "ready"));
@@ -1016,6 +1057,7 @@ mod tests {
         let transport = Transport {
             provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
             endpoint: url,
+            ..Transport::jev()
         };
         let rejected = diagnostic_for(&transport).await;
         assert_eq!((rejected.id, rejected.status), ("clef-flash", "invalid"));
@@ -1043,6 +1085,7 @@ mod tests {
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
         let check = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
+            community_consent_endpoint: Some(url.clone()),
             endpoint: url,
         })
         .await;
@@ -1060,6 +1103,7 @@ mod tests {
         let (url, server) = server_replies(vec![(500, "SECRET server details".into())], None).await;
         let down = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
+            community_consent_endpoint: Some(url.clone()),
             endpoint: url,
         })
         .await;
@@ -1096,6 +1140,7 @@ mod tests {
         let check = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
             endpoint: url,
+            ..Transport::jev()
         })
         .await;
         assert_eq!((check.id, check.status), ("clef-flash", "unavailable"));
@@ -1124,6 +1169,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
                 endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+                community_consent_endpoint: Some("http://127.0.0.1:9/v1/systemone".into()),
             },
             "Rust systems",
             &snapshots,
@@ -1176,6 +1222,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
                 endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+                ..Transport::jev()
             },
             "Rust systems",
             &snapshots,
@@ -1228,6 +1275,7 @@ mod tests {
         let transport = Transport {
             provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             endpoint: url,
+            ..Transport::jev()
         };
         let check = diagnostic_for(&transport).await;
         assert_eq!((check.id, check.status), ("jev", "unavailable"));
@@ -1258,7 +1306,7 @@ mod tests {
             "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
-        let transport = Transport { provider: "custom".into(), endpoint: url };
+        let transport = Transport { provider: "custom".into(), endpoint: url, ..Transport::jev() };
         let check = diagnostic_for(&transport).await;
         assert_eq!(check.status, "ready");
         let requests = server.await.unwrap();
@@ -1373,7 +1421,7 @@ mod tests {
                 } else { response.to_string() };
                 let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching.clone()))], None).await;
                 let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
-                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}") };
+                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}"), community_consent_endpoint: Some(format!("{url}{route}")) };
                 let snapshots = [Snapshot { position:0, source_path:"cv.md".into(), content:b"Python development".to_vec(), byte_length:18, modified_unix_ms:None }];
                 let (_sender, receiver) = watch::channel(false);
                 let result = evaluate_with_transport(&transport, "Requirements:\nPython experience", &snapshots,
@@ -1430,7 +1478,7 @@ mod tests {
                 replies.push((200, serde_json::to_string(&composed).unwrap()));
             }
             let (url, server) = server_replies(replies, None).await;
-            let transport = Transport { provider: crate::setup::DECISION_PROVIDER_LOCAL.into(), endpoint: format!("{url}/v1/systemone") };
+            let transport = Transport { provider: crate::setup::DECISION_PROVIDER_LOCAL.into(), endpoint: format!("{url}/v1/systemone"), ..Transport::jev() };
             let (_sender, receiver) = watch::channel(false);
             let result = evaluate_with_transport(&transport, posting, &[], &remembered, None, receiver, |_| {}, None).await;
             assert_eq!(result.lifecycle, "completed");
@@ -1463,7 +1511,7 @@ mod tests {
                 } else { response.to_string() };
                 let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching))], None).await;
                 let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
-                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}") };
+                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}"), community_consent_endpoint: Some(format!("{url}{route}")) };
                 let (_sender, receiver) = watch::channel(false);
                 let result = evaluate_with_transport(&transport, posting, &snapshots, &BTreeMap::new(),
                     None, receiver, |_| {}, None).await;
@@ -1740,6 +1788,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
                 endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+                ..Transport::jev()
             },
             "Rust systems",
             &snapshots,
@@ -1766,6 +1815,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
                 endpoint: url,
+                ..Transport::jev()
             },
             "Rust systems",
             &snapshots,
@@ -2042,6 +2092,7 @@ mod tests {
             password_env: String::new(),
             decision_provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
             decision_endpoint: endpoint.into(),
+            community_consent_endpoint: None,
         }
     }
 
@@ -2073,6 +2124,7 @@ mod tests {
             let transport = Transport {
                 provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
                 endpoint: endpoint.into(),
+                ..Transport::jev()
             };
             assert!(local_endpoint(&transport).is_err(), "off-device accepted: {endpoint}");
         }
@@ -2086,6 +2138,7 @@ mod tests {
         let check = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
             endpoint,
+            ..Transport::jev()
         }).await;
         assert_eq!((check.id, check.status), ("local", "unavailable"));
         assert!(check.message.contains("Start llama-server"));
@@ -2102,6 +2155,7 @@ mod tests {
         let check = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
             endpoint: url,
+            ..Transport::jev()
         })
         .await;
         assert_eq!((check.id, check.status), ("local", "ready"));
@@ -2119,6 +2173,7 @@ mod tests {
         let blocked = diagnostic_for(&Transport {
             provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
             endpoint: "http://192.168.1.5:8080/v1/systemone".into(),
+            ..Transport::jev()
         })
         .await;
         assert_ne!(blocked.status, "ready");
@@ -2232,6 +2287,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
                 endpoint: url,
+                ..Transport::jev()
             },
             "Rust systems",
             &snapshots,
@@ -2268,6 +2324,7 @@ mod tests {
             &Transport {
                 provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
                 endpoint: "http://192.168.1.5:8080/v1/systemone".into(),
+                ..Transport::jev()
             },
             "Rust systems",
             &snapshots,
