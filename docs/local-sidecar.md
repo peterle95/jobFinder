@@ -8,7 +8,7 @@ Stock llama.cpp **b11513**, commit `71ad0590f4808b6202f9213d166913858c73b1bc`, s
 - [Pinned route registration](https://github.com/ggml-org/llama.cpp/blob/71ad0590f4808b6202f9213d166913858c73b1bc/tools/server/server.cpp) registers `routes.post_systemone`. [Merged implementation PR](https://github.com/ggml-org/llama.cpp/pull/29818) explicitly includes Julia-1.
 - [Upstream Julia GGUF model card](https://huggingface.co/ggml-org/Julia-1-GGUF): decision model, Apache-2.0, explicitly requires this API. A normal chat model returns 501, not typed classification.
 
-jobFinder already sends this native shape and validates every returned choice/probability/confidence. There is no translation layer. Run identity comes from the response, not the Provider picker. Native probabilities are not guaranteed calibrated for Career Materials; EN/DE/IT quality still requires live evaluation.
+jobFinder already sends this native shape and validates every returned choice/probability/confidence. There is no translation layer. Run identity comes from the response, not the Provider picker. Native probabilities are not guaranteed calibrated for Career Materials; EN/DE/IT quality still requires live evaluation. The [conservative policy](../README.md#conservative-gates-not-measured-calibration) keeps established 0.70/0.50 gates but requires both confidence and selected probability and withholds scoring evidence for ties. It covers saved-source verification and composition too; raw diagnostics remain unchanged. This is not measured Julia/Kev tuning or a guarantee against confidently wrong unsupported claims.
 
 The [pinned `post_systemone` handler](https://github.com/ggml-org/llama.cpp/blob/71ad0590f4808b6202f9213d166913858c73b1bc/tools/server/server-context.cpp#L5740-L5824) parses state/questions and returns `meta->model_name`; it does not select a model from the request's `model` field in single-model mode. Thus the existing `jev-latest` request field does not stamp Julia Runs or require rewriting the contract.
 
@@ -24,7 +24,7 @@ The [pinned `post_systemone` handler](https://github.com/ggml-org/llama.cpp/blob
 
 Single-model mode is intentional; do not use router mode with the app's legacy request model selector. Keep the process running. Bind only loopback, do not enable remote RPC, tools or MCP, and avoid prompt logging for sensitive inputs. The app disables proxies/redirects and rejects off-device local endpoints. This does not sandbox a malicious server.
 
-4. Select **Julia-1 / kev-0.8B (local sidecar, offline)** in Settings. Endpoint: `http://127.0.0.1:8080/v1/systemone`. No key. Save & check setup sends only a fixed connection-check string. PostgreSQL is optional for session Evaluations; OpenCode document generation is separate and may use network.
+4. Select **Julia-1 / kev-0.8B (local sidecar, offline)** in Settings. Endpoint: `http://127.0.0.1:8080/v1/systemone`. No key. Save & check setup sends only a fixed connection-check string. Review the Saved source boundary for local read authorization; it does not authorize server tools or promise upstream retention for other Providers. PostgreSQL is optional for session Evaluations; OpenCode document generation is separate and may use network. Switching from a hosted Provider is manual: save/check local, then Retry with the frozen posting/snapshots. Old reports and Provider identities remain intact; no automatic hosted fallback or source-file refresh occurs on Retry.
 
 ## Select kev-0.8B instead
 
