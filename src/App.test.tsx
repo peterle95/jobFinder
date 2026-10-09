@@ -2074,6 +2074,9 @@ test('local sidecar Provider shows local-only privacy, setup hint, and persists 
   expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
   expect(screen.getByText(/^llama-server -m/)).toBeTruthy();
   expect(screen.getByText(/native SystemOne API/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Local engine setup'), { target: { value: 'Kev-0.8B' } });
+  expect(screen.getByText(/^llama-server -m Kev-0.8B-Q8_0.gguf --alias Kev-0.8B-Q8_0/)).toBeTruthy();
+  expect(screen.getByText(/Restart the sidecar/)).toBeTruthy();
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(localEndpoint);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
@@ -2102,10 +2105,36 @@ test('a ready local sidecar unlocks Evaluation start without any hosted key', as
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
-test('local run shows Julia-1 identity with local-only privacy under Technical details', async () => {
-  const raw = JSON.stringify({ model: 'Julia-1-local', answers: {} });
+test('unavailable local sidecar blocks Evaluation until a foreground recheck recovers', async () => {
+  let recovered = false;
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: { ...config, decisionProvider: 'local', decisionEndpoint: 'http://127.0.0.1:8080/v1/systemone' }, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      return checks.filter(item => item.id !== 'jev').concat({ id: 'local', status: recovered ? 'ready' : 'unavailable', message: recovered ? 'Local sidecar is ready.' : 'Start llama-server at http://127.0.0.1:8080/v1/systemone.' });
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await waitFor(() => expect(checksCount).toBeGreaterThan(0));
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
+  expect(start.disabled).toBe(true);
+  fireEvent.click(start);
+  fireEvent.submit(start.closest('form')!);
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'start_evaluation')).toBe(false);
+  recovered = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(start.disabled).toBe(false));
+  expect(checksCount).toBeGreaterThan(1);
+});
+
+test.each(['Julia-1-local', 'Kev-0.8B-Q8_0'])('local run shows returned %s identity with local-only privacy under Technical details', async model => {
+  const raw = JSON.stringify({ model, answers: {} });
   const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
-    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'Julia-1-local',
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model,
       provider: 'local', endpoint: 'http://127.0.0.1:8080/v1/systemone', effort: 'structured-decision',
       diagnostics: [
         { position: 0, kind: 'local', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
@@ -2122,7 +2151,7 @@ test('local run shows Julia-1 identity with local-only privacy under Technical d
   expect(screen.queryByText(raw)).toBeNull();
   fireEvent.click(screen.getByText('Technical details'));
   expect((await screen.findByLabelText('local diagnostic')).textContent).toBe(raw);
-  expect(screen.getByText('Julia-1-local')).toBeTruthy();
+  expect(screen.getByText(model)).toBeTruthy();
   expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
 });
 
