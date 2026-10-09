@@ -312,7 +312,7 @@ async fn execute_evaluation(
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 32, independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
+    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 18 (at most 20 options), independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
