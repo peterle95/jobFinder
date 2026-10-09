@@ -105,6 +105,22 @@ fn provider_id(provider: &str) -> &'static str {
         "decision-engine"
     }
 }
+
+/// Conservative scoring policy, NOT measured calibration. Upstream confidence
+/// is probability-derived, not necessarily the selected probability. Require
+/// both at existing gates; tied choices supply no scoring evidence. Apply only
+/// after recording raw responses, and never change legacy Jev semantics.
+fn scoring_answers(provider: &str, mut answers: BTreeMap<String, Answer>) -> BTreeMap<String, Answer> {
+    if matches!(provider, crate::setup::DECISION_PROVIDER_CLEF | crate::setup::DECISION_PROVIDER_LAYA | crate::setup::DECISION_PROVIDER_LOCAL) {
+        for answer in answers.values_mut() {
+            let selected = answer.probabilities[&answer.choice];
+            let tied = answer.probabilities.iter().any(|(choice, probability)|
+                choice != &answer.choice && *probability >= selected);
+            answer.confidence = if tied { 0.0 } else { answer.confidence.min(selected) };
+        }
+    }
+    answers
+}
 const MAX_REQUEST: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 // Token-limit rejections are split further; question count alone cannot bound tokens.
@@ -700,7 +716,7 @@ where
                         }).collect::<Vec<_>>();
                     diagnostics.push(RunDiagnostic { stream: "qualification_recall", content: serde_json::to_vec(&recall).unwrap() });
                 }
-                matches = response.answers;
+                matches = scoring_answers(&transport.provider, response.answers);
                 publish(event(RunEventDetail::Activity {
                     timestamp: 0,
                     activity: "matched",
@@ -722,7 +738,7 @@ where
                     })?;
                 diagnostics.push(RunDiagnostic { stream: provider_id(&transport.provider), content: serde_json::to_vec(&response).unwrap() });
                 model = response.model;
-                matches.extend(response.answers);
+                matches.extend(scoring_answers(&transport.provider, response.answers));
             }
         }
         let report =
@@ -1316,6 +1332,111 @@ mod tests {
         let mut value = response();
         value["usage"]["cache_tokens"] = json!(3);
         assert!(validate(&serde_json::to_vec(&value).unwrap(), &batch()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn provider_probability_boundaries_keep_uncertain_evidence_unknown() {
+        let _environment = crate::tests::ENGINE_ENV.lock().unwrap();
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        crate::secrets::set(crate::secrets::JEV, "test-jev-key").unwrap();
+        // Contract/policy controls, not empirical model calibration.
+        for provider in [crate::setup::DECISION_PROVIDER_LOCAL, crate::setup::DECISION_PROVIDER_LAYA,
+            crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_JEV] {
+            for (choice, probability, confidence, free_status, jev_status) in [
+                ("meets", 0.699, 0.95, "unknown", "meets"),
+                ("meets", 0.70, 0.70, "meets", "meets"),
+                ("meets", 0.90, 0.699, "unknown", "unknown"),
+                ("partially_meets", 0.499, 0.95, "unknown", "partially_meets"),
+                ("partially_meets", 0.50, 0.50, "partially_meets", "partially_meets"),
+                ("partially_meets", 0.90, 0.499, "unknown", "unknown"),
+                ("meets", 0.50, 0.95, "unknown", "meets"),
+                ("unknown", 0.95, 0.95, "unknown", "unknown"),
+            ] {
+                let classification = json!({"model":"boundary-fixture", "answers": {
+                    "r0":{"type":"choice","choice":"must_have","confidence":0.95,
+                        "probabilities":{"must_have":1.0,"nice_to_have":0.0,"responsibility":0.0,"context":0.0,"not_requirement":0.0}}
+                },"usage":{}});
+                let mut probabilities = json!({"meets":0.0,"partially_meets":0.0,"misses":0.0,"unknown":0.0,"conflicts":0.0});
+                probabilities[choice] = json!(probability);
+                if choice == "unknown" { probabilities["meets"] = json!(1.0 - probability); }
+                else if choice == "partially_meets" && probability <= 0.50 {
+                    // Unique maximum even at the partial boundary, not a binary tie.
+                    probabilities["unknown"] = json!(0.30);
+                    probabilities["misses"] = json!(1.0 - probability - 0.30);
+                } else { probabilities["unknown"] = json!(1.0 - probability); }
+                let matching = json!({"model":"boundary-fixture", "answers": {
+                    "r0_c0":{"type":"choice","choice":choice,"confidence":confidence,"probabilities":probabilities}
+                },"usage":{}});
+                let wire = |response: Value| if provider == crate::setup::DECISION_PROVIDER_CLEF {
+                    json!({"success":true,"result":response}).to_string()
+                } else { response.to_string() };
+                let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching.clone()))], None).await;
+                let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
+                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}") };
+                let snapshots = [Snapshot { position:0, source_path:"cv.md".into(), content:b"Python development".to_vec(), byte_length:18, modified_unix_ms:None }];
+                let (_sender, receiver) = watch::channel(false);
+                let result = evaluate_with_transport(&transport, "Requirements:\nPython experience", &snapshots,
+                    &BTreeMap::new(), None, receiver, |_| {}, None).await;
+                assert_eq!(result.lifecycle, "completed", "{provider}: {choice} p={probability} c={confidence}");
+                let report = result.report.unwrap();
+                let expected = if provider == crate::setup::DECISION_PROVIDER_JEV { jev_status } else { free_status };
+                assert_eq!(report["criteria"][0]["status"], expected, "{provider}: {choice} p={probability} c={confidence}");
+                if expected == "unknown" { assert_eq!(report["criteria"][0]["evidence"], json!([])); }
+                let raw: Value = serde_json::from_slice(&result.diagnostics.iter().filter(|d| d.stream == provider_id(provider)).last().unwrap().content).unwrap();
+                assert_eq!(raw["answers"]["r0_c0"]["confidence"], confidence, "raw confidence must not be rewritten");
+                assert_eq!(raw["answers"]["r0_c0"]["probabilities"][choice], probability);
+                assert_eq!(raw["answers"]["r0_c0"]["choice"], choice);
+                server.await.unwrap();
+            }
+        }
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
+        crate::secrets::set(crate::secrets::JEV, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn free_saved_source_and_composition_probability_gates_are_independent_of_discovery() {
+        use crate::storage::QualificationVerdict::Have;
+        for (components, probability, expected) in [(false, 0.699, "unknown"),
+            (false, 0.70, "meets"), (true, 0.699, "partially_meets"), (true, 0.70, "meets")] {
+            let posting = "Requirements:\nExperience with Python and AWS";
+            let requirements = evaluation::requirements(posting);
+            let classified = fake(&evaluation::classification(&requirements), "success").unwrap();
+            let remembered = BTreeMap::from([("aws experience".into(), Have), ("python programming experience".into(), Have)]);
+            let discovery = evaluation::matching(&requirements, &classified.answers, &[], &remembered);
+            let selected = fake(&discovery, "semantic_memory").unwrap();
+            let verification = evaluation::qualification_verification(&requirements, &classified.answers, &remembered, &selected.answers);
+            let mut verified = fake(&verification, "success").unwrap();
+            for (id, answer) in &mut verified.answers {
+                answer.choice = if components != id.ends_with("_partial") { "unknown" } else { "applies" }.into();
+                answer.confidence = 0.95;
+                for (key, p) in &mut answer.probabilities {
+                    *p = if key == &answer.choice { if components { 1.0 } else { probability } }
+                        else if components { 0.0 } else { 1.0 - probability };
+                }
+            }
+            let mut replies = vec![(200, serde_json::to_string(&classified).unwrap()),
+                (200, serde_json::to_string(&selected).unwrap()), (200, serde_json::to_string(&verified).unwrap())];
+            if components {
+                let mut all = selected.answers;
+                all.extend(verified.answers);
+                let composition = evaluation::qualification_composition(&requirements, &classified.answers, &remembered, &all);
+                let mut composed = fake(&composition, "success").unwrap();
+                assert!(!composed.answers.is_empty());
+                for answer in composed.answers.values_mut() {
+                    answer.confidence = 0.95;
+                    for (key, p) in &mut answer.probabilities { *p = if key == &answer.choice { probability } else { 1.0 - probability }; }
+                }
+                replies.push((200, serde_json::to_string(&composed).unwrap()));
+            }
+            let (url, server) = server_replies(replies, None).await;
+            let transport = Transport { provider: crate::setup::DECISION_PROVIDER_LOCAL.into(), endpoint: format!("{url}/v1/systemone") };
+            let (_sender, receiver) = watch::channel(false);
+            let result = evaluate_with_transport(&transport, posting, &[], &remembered, None, receiver, |_| {}, None).await;
+            assert_eq!(result.lifecycle, "completed");
+            assert_eq!(result.report.unwrap()["criteria"][0]["status"], expected, "components={components}, probability={probability}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
