@@ -113,6 +113,77 @@ test('new users start on the free-tier hosted Provider and persist the selection
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev' }) }));
 });
 
+test('community option shows stored-data warning; declining keeps current Provider with no side effects', async () => {
+  window.location.hash = '#/settings';
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  expect(provider.value).toBe('clef-flash');
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  expect(await screen.findByText(/may be stored/i)).toBeTruthy();
+  expect(provider.value).toBe('clef-flash');
+  expect(endpoint.value).not.toBe(layaEndpoint);
+  fireEvent.click(screen.getByRole('button', { name: /not now|decline/i }));
+  await waitFor(() => expect(screen.queryByText(/may be stored/i)).toBeNull());
+  expect(provider.value).toBe('clef-flash');
+  expect(endpoint.value).not.toBe(layaEndpoint);
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('accepting the community warning selects laya and retains the warning on its Run', async () => {
+  window.location.hash = '#/settings';
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  await screen.findByText(/may be stored/i);
+  fireEvent.click(screen.getByRole('button', { name: /accept|use community/i }));
+  await waitFor(() => expect(provider.value).toBe('laya'));
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(layaEndpoint);
+  expect(screen.getByText(/may be stored/i)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+});
+
+test('laya run exposes its raw response and stored-data warning under Technical details', async () => {
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  const raw = JSON.stringify({ model: 'laya-1', answers: {} });
+  const evaluation = { id: '9', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '9', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'laya-1',
+      provider: 'laya', endpoint: layaEndpoint, effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'laya', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('9');
+  await screen.findByText('Technical details');
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('laya diagnostic')).textContent).toBe(raw);
+  expect(screen.getByText(layaEndpoint)).toBeTruthy();
+  expect(screen.getByText(/may be stored/i)).toBeTruthy();
+});
+
 test('a ready free-tier Provider unlocks Evaluation start without Jev', async () => {
   const ready: Diagnostic[] = [{ ...missing, status: 'ready' },
     { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },

@@ -82,18 +82,23 @@ fn resolve_key(provider: &str) -> Result<String, &'static str> {
             .filter(|key| !key.trim().is_empty())
             .ok_or("missing_key");
     }
+    if provider == crate::setup::DECISION_PROVIDER_LAYA {
+        // Community endpoint is keyless and rate-limited per IP; no secret is stored.
+        return Ok(String::new());
+    }
     // ponytail: local sidecars and custom endpoints carry no managed secret.
     Ok(String::new())
 }
 
 /// Diagnostic slot per Provider. Jev keeps its `jev` slot; the free-tier
-/// hosted Provider reports as `clef-flash`; the localhost sidecar reports as
-/// `local`; anything else is `decision-engine`.
+/// hosted Provider reports as `clef-flash`, community as `laya`, local as `local`.
 fn provider_id(provider: &str) -> &'static str {
     if provider == crate::setup::DECISION_PROVIDER_JEV {
         "jev"
     } else if provider == crate::setup::DECISION_PROVIDER_CLEF {
         "clef-flash"
+    } else if provider == crate::setup::DECISION_PROVIDER_LAYA {
+        "laya"
     } else if provider == crate::setup::DECISION_PROVIDER_LOCAL {
         "local"
     } else {
@@ -778,17 +783,21 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
     };
     match result {
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
+        Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "ready", message: "laya community endpoint answered the connection check. Community endpoint: selected career text and retrieved saved statements leave the device; requests may be stored and are rate-limited per IP." },
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "ready", message: "Local sidecar is ready. Career Materials stay on this device; no career text leaves the machine." },
         Ok(_) => Diagnostic { id, status: "ready", message: "clef-flash authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
+        Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "invalid", message: "laya community endpoint rejected the connection check. Verify the community endpoint URL; requests are rate-limited per IP." },
         Err(("invalid_key", _)) => Diagnostic { id, status: "invalid", message: "clef-flash rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "invalid", message: "laya returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "invalid", message: "The local sidecar returned an incompatible structured contract. Use a sidecar exposing the SystemOne shape before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("quota_exhausted", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF => Diagnostic { id, status: "unavailable", message: "clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
         Err(("payment_required", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "unavailable", message: "laya is unavailable or its bounded check failed. Check connectivity; community requests are rate-limited per IP and jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start it from the Settings hint and retry; jobFinder rechecks automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
     }
@@ -1001,6 +1010,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn laya_readiness_uses_connection_check_only_and_reports_storage_warning() {
+        let ready = json!({"model": "laya-1", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
+            endpoint: url,
+        })
+        .await;
+        assert_eq!((check.id, check.status), ("laya", "ready"));
+        assert!(check.message.contains("stor"), "community readiness must retain the storage warning: {}", check.message);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+        assert!(!body.contains("career") && !body.contains("snapshot"), "readiness leaked career text: {body}");
+    }
+
+    #[tokio::test]
+    async fn laya_failed_readiness_is_actionable_and_sends_no_career_text() {
+        let (url, server) = server_replies(vec![(500, "SECRET server details".into())], None).await;
+        let down = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
+            endpoint: url,
+        })
+        .await;
+        assert_eq!((down.id, down.status), ("laya", "unavailable"));
+        assert!(down.message.contains("connectivity"), "service failure needs connectivity guidance: {}", down.message);
+        assert!(down.message.contains("recheck automatically"), "service failure needs automatic-recheck note: {}", down.message);
+        assert!(!down.message.contains("SECRET"));
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+        assert!(!body.contains("career") && !body.contains("snapshot"), "failed readiness leaked career text: {body}");
+    }
+
+    #[tokio::test]
     async fn clef_flash_quota_exhausted_reports_daily_reset_without_retries() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
@@ -1034,6 +1082,37 @@ mod tests {
         assert!(body.contains("connection check"), "readiness sent no check string: {body}");
         assert!(!body.contains("career") && !body.contains("snapshot"), "quota readiness leaked career text: {body}");
         crate::secrets::set(crate::secrets::CLEF, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn laya_run_files_raw_responses_under_laya() {
+        let snapshots = [Snapshot {
+            position: 0,
+            source_path: "cv.md".into(),
+            content: b"Rust systems".to_vec(),
+            sha256: "hash".into(),
+            modified_unix_ms: None,
+        }];
+        let (_sender, receiver) = watch::channel(false);
+        let run = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_LAYA.into(),
+                endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+            },
+            "Rust systems",
+            &snapshots,
+            &[],
+            None,
+            receiver,
+            |_| {},
+            Some("success".into()),
+        ).await;
+        assert_eq!(run.lifecycle, "completed");
+        let streams = run.diagnostics.iter()
+            .filter(|diagnostic| diagnostic.stream != "requirement_filter" && diagnostic.stream != "qualification_profile")
+            .map(|diagnostic| diagnostic.stream).collect::<Vec<_>>();
+        assert!(!streams.is_empty());
+        assert!(streams.iter().all(|stream| *stream == "laya"), "laya streams mislabeled: {streams:?}");
     }
 
     #[tokio::test]

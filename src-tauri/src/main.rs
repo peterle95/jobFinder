@@ -108,6 +108,8 @@ fn save_decision_key(provider: String, key: String) -> Diagnostic {
         ("jev", secrets::JEV)
     } else if provider == setup::DECISION_PROVIDER_CLEF {
         ("clef-flash", secrets::CLEF)
+    } else if provider == setup::DECISION_PROVIDER_LAYA {
+        return Diagnostic { id: "laya", status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." };
     } else {
         return Diagnostic { id: "decision-engine", status: "invalid", message: "Choose a supported decision-engine Provider before saving its key." };
     };
