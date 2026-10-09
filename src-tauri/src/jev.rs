@@ -798,7 +798,7 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "unavailable", message: "laya is unavailable or its bounded check failed. Check connectivity; community requests are rate-limited per IP and jobFinder will recheck automatically while the window is visible." },
-        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start it from the Settings hint and retry; jobFinder rechecks automatically while the window is visible." },
+        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start llama-server with Julia-1 using the download and launch instructions in Settings, and keep it running. Expected default endpoint: http://127.0.0.1:8080/v1/systemone; if you changed the port, verify the saved localhost endpoint. Select Check saved settings after startup; Evaluation start stays blocked until readiness recovers. jobFinder rechecks automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
     }
 }
@@ -1871,6 +1871,21 @@ mod tests {
             };
             assert!(local_endpoint(&transport).is_err(), "off-device accepted: {endpoint}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_connection_refused_guides_user_to_start_sidecar() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        drop(listener);
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+            endpoint,
+        }).await;
+        assert_eq!((check.id, check.status), ("local", "unavailable"));
+        assert!(check.message.contains("Start llama-server"));
+        assert!(check.message.contains("http://127.0.0.1:8080/v1/systemone"));
+        assert!(check.message.contains("Check saved settings"));
     }
 
     #[tokio::test]
