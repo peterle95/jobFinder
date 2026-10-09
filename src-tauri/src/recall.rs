@@ -33,7 +33,7 @@ fn mix<'a>(verdicts: impl Iterator<Item = &'a QualificationVerdict>) -> Value {
 fn decisions(run: &storage::Run) -> (BTreeMap<String, jev::Answer>, BTreeMap<String, jev::Answer>) {
     let mut classes = BTreeMap::new();
     let mut matches = BTreeMap::new();
-    for diagnostic in run.diagnostics.iter().filter(|d| d.kind == "jev") {
+    for diagnostic in run.diagnostics.iter().filter(|d| matches!(d.kind.as_str(), "jev" | "clef-flash" | "local" | "laya")) {
         if let Ok(response) = serde_json::from_slice::<jev::Response>(&diagnostic.content) {
             for (id, answer) in response.answers {
                 if id.contains('_') { matches.insert(id, answer); }
@@ -116,7 +116,7 @@ async fn audit() {
             let r = &item.requirement;
             let matching = answers.iter().filter(|(id, _)| id.starts_with(&format!("{}_", r.id))).collect::<Vec<_>>();
             let memories = matching.iter().filter(|(id, _)| id.contains("_m")).collect::<Vec<_>>();
-            let verified_matching = run.prompt_version == evaluation::PROMPT_VERSION;
+            let verified_matching = matches!(run.prompt_version.as_str(), "evaluation.jev.v4" | "evaluation.jev.v5");
             let category = if !item.included || classes.get(&r.id).is_none_or(|a| !matches!(a.choice.as_str(), "must_have" | "nice_to_have")) {
                 "classification-excluded"
             } else if if verified_matching { criterion["rationale"].as_str().unwrap().contains("Saved corrections disagree") }
@@ -152,10 +152,10 @@ async fn audit() {
                 json!({"id": format!("m{i}"), "statement": signal(&q.normalized_statement), "verdict": q.verdict, "updatedAfterRun": q.updated_at > run.created_at})).collect::<Vec<_>>());
             sample["selectedMapping"] = json!(memories.iter().filter(|(_,a)| a.choice.strip_prefix('m').is_some_and(|s| s.parse::<usize>().is_ok()))
                 .filter_map(|(_,a)| profile.and_then(|p| p.get(&a.choice)).map(|q| json!({"id": a.choice, "statement": signal(q["statement"].as_str().unwrap()), "verdict": q["verdict"]}))).collect::<Vec<_>>());
-            sample["groupVerdictMix"] = profile.map(|p| json!((0..p.as_object().unwrap().len().div_ceil(32)).map(|page| {
+            sample["groupVerdictMix"] = profile.map(|p| json!(answers.iter().filter(|(id, _)| id.starts_with(&format!("{}_memory", r.id)) && !id[id.find("_memory").unwrap() + 7..].contains('_')).map(|(id, answer)| {
                 let mut counts = BTreeMap::new();
-                for i in page*32..(page+1)*32 { if let Some(q) = p.get(format!("m{i}")) { count(&mut counts, q["verdict"].as_str().unwrap()); } }
-                (format!("memory{page}"), counts)
+                for memory_id in answer.probabilities.keys() { if let Some(q) = p.get(memory_id) { count(&mut counts, q["verdict"].as_str().unwrap()); } }
+                (id.clone(), counts)
             }).collect::<BTreeMap<_,_>>())).unwrap_or(Value::Null);
             samples.push(sample);
         }

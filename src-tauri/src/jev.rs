@@ -690,6 +690,16 @@ where
                     content: serde_json::to_vec(&response).unwrap(),
                 });
                 model = response.model;
+                if batch.questions.values().any(|q| q.instructions["memory_ids"].as_array().is_some_and(|ids| ids.len() + 2 == 20)) {
+                    let recall = batch.questions.iter().filter(|(_, q)| q.instructions["memory_ids"].is_array())
+                        .map(|(id, q)| {
+                            let answer = &response.answers[id];
+                            json!({"question_id": id, "memory_ids": q.instructions["memory_ids"],
+                                "options": q.criteria.len(), "choice": answer.choice,
+                                "confidence": answer.confidence, "selected_probability": answer.probabilities[&answer.choice]})
+                        }).collect::<Vec<_>>();
+                    diagnostics.push(RunDiagnostic { stream: "qualification_recall", content: serde_json::to_vec(&recall).unwrap() });
+                }
                 matches = response.answers;
                 publish(event(RunEventDetail::Activity {
                     timestamp: 0,
@@ -1309,6 +1319,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn de_it_native_http_and_fake_providers_preserve_evidence_and_scope() {
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        // Scripted contract fixtures, NOT measurements of a model's linguistic accuracy.
+        for posting in ["Dein Profil:\nErfahrung mit Python\nEnglisch auf muttersprachlichem Niveau",
+            "Requisiti:\nEsperienza con Python\nInglese a livello madrelingua"] {
+            for provider in [crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_LOCAL] {
+                let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+                    content: b"Python development. Professional working proficiency in English.".to_vec(),
+                    byte_length: 66, modified_unix_ms: None }];
+                let classification = json!({"model":"multilingual-contract-fixture", "answers": {
+                    "r0":{"type":"choice","choice":"must_have","confidence":0.95,"probabilities":{"must_have":1.0,"nice_to_have":0.0,"responsibility":0.0,"context":0.0,"not_requirement":0.0}},
+                    "r1":{"type":"choice","choice":"must_have","confidence":0.95,"probabilities":{"must_have":1.0,"nice_to_have":0.0,"responsibility":0.0,"context":0.0,"not_requirement":0.0}}
+                },"usage":{}});
+                let matching = json!({"model":"multilingual-contract-fixture", "answers": {
+                    "r0_c0":{"type":"choice","choice":"meets","confidence":0.70,"probabilities":{"meets":0.70,"partially_meets":0.10,"misses":0.0,"unknown":0.20,"conflicts":0.0}},
+                    "r1_c0":{"type":"choice","choice":"unknown","confidence":0.95,"probabilities":{"meets":0.0,"partially_meets":0.0,"misses":0.0,"unknown":1.0,"conflicts":0.0}}
+                },"usage":{}});
+                let wire = |response: Value| if provider == crate::setup::DECISION_PROVIDER_CLEF {
+                    json!({"success": true, "result": response}).to_string()
+                } else { response.to_string() };
+                let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching))], None).await;
+                let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
+                let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}") };
+                let (_sender, receiver) = watch::channel(false);
+                let result = evaluate_with_transport(&transport, posting, &snapshots, &BTreeMap::new(),
+                    None, receiver, |_| {}, None).await;
+                assert_eq!(result.lifecycle, "completed", "{provider}: {posting}");
+                let report = result.report.unwrap();
+                assert!(evaluation::normalize_accepted_report(&report, &["cv.md".into()]).is_some());
+                assert_eq!(report["score"], 50);
+                assert_eq!(report["criteria"][0]["status"], "meets");
+                assert_eq!(report["criteria"][1]["status"], "unknown");
+                assert_eq!(report["criteria"][1]["evidence"], json!([]));
+                let evidence = &report["criteria"][0]["evidence"][0];
+                assert_eq!(evidence["source"], "cv.md");
+                assert!(std::str::from_utf8(&snapshots[0].content).unwrap().contains(evidence["excerpt"].as_str().unwrap()));
+                let sent = server.await.unwrap().into_iter().map(|r| serde_json::from_str::<Value>(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect::<Vec<_>>();
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[0]["state"]["posting_segments"]["r0"]["text"], report["criteria"][0]["title"]);
+                assert!(sent.iter().all(|batch| batch["questions"].as_object().unwrap().values().all(|q| q["criteria"].as_object().unwrap().len() <= 20)));
+                assert!(result.diagnostics.iter().filter(|d| d.stream == provider_id(provider)).count() == 2);
+                let (_sender, receiver) = watch::channel(false);
+                let fake_result = evaluate_with_transport(&transport, posting, &snapshots, &BTreeMap::new(),
+                    None, receiver, |_| {}, Some("success".into())).await;
+                assert_eq!(fake_result.lifecycle, "completed");
+                assert!(evaluation::normalize_accepted_report(&fake_result.report.unwrap(), &["cv.md".into()]).is_some());
+            }
+        }
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_profile_menus_are_short_and_recall_is_logged() {
+        let remembered = (0..55).map(|i| (format!("saved skill {i:02}"), crate::storage::QualificationVerdict::Have)).collect();
+        let requirements = evaluation::requirements("Python experience");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
+        assert!(batch.questions.values().all(|q| q.criteria.len() <= 20));
+        let offered = batch.questions.values().flat_map(|q| q.instructions["memory_ids"].as_array().unwrap())
+            .map(|id| id.as_str().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(offered.len(), 55);
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_transport(&Transport::jev(), "Python experience", &[], &remembered,
+            None, receiver, |_| {}, Some("semantic_memory".into())).await;
+        assert_eq!(result.lifecycle, "completed");
+        let recall = result.diagnostics.iter().find(|d| d.stream == "qualification_recall").unwrap();
+        let recall: Value = serde_json::from_slice(&recall.content).unwrap();
+        assert_eq!(recall.as_array().unwrap().len(), 4);
+        assert!(recall.as_array().unwrap().iter().all(|entry| entry["options"].as_u64().unwrap() <= 20));
+        assert!(recall[0]["choice"].as_str().unwrap().starts_with('m'));
+    }
+
+    #[tokio::test]
     async fn provider_token_limit_splits_matching_and_keeps_all_decisions() {
         use crate::storage::QualificationVerdict::PartiallyHave;
         let requirements = evaluation::requirements("Strong English communication skills");
@@ -1316,7 +1400,7 @@ mod tests {
         let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
             content: b"English proficiency".to_vec(), byte_length: 19, modified_unix_ms: None }];
         let (chunks, _) = evaluation::chunks(&snapshots);
-        let remembered = (0..96).map(|index| (format!("saved qualification {index}"), PartiallyHave)).collect();
+        let remembered = (0..54).map(|index| (format!("saved qualification {index}"), PartiallyHave)).collect();
         let batch = evaluation::matching(&requirements, &classes, &chunks, &remembered);
         let ids = batch.questions.keys().cloned().collect::<Vec<_>>();
         assert_eq!(ids.len(), 4);
@@ -1427,7 +1511,7 @@ mod tests {
         let remembered = (0..32).map(|index| (format!("saved qualification {index}"), crate::storage::QualificationVerdict::Have)).collect();
         let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
         let mut response = fake(&batch, "semantic_memory").unwrap();
-        // With 34 options, small non-selected probabilities can all round to zero.
+        // Small non-selected probabilities can all round to zero even in short menus.
         response.answers.get_mut("r0_memory0").unwrap().probabilities.insert("m0".into(), 0.90);
         assert!(validate(&serde_json::to_vec(&response).unwrap(), &batch).is_ok());
         response.answers.get_mut("r0_memory0").unwrap().probabilities.insert("m0".into(), 0.50);
