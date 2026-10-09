@@ -64,7 +64,7 @@ const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
   decisionProvider: 'clef-flash',
-  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone',
+  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash',
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
@@ -443,7 +443,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
               {config.decisionProvider === 'local' && <p className="helper">Download llama.cpp b11513 and ggml-org/Julia-1-GGUF, Julia-1-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>llama-server -m Julia-1-Q8_0.gguf --alias Julia-1-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline</code>. Keep the endpoint at {localEndpointDefault}. Downloads and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>}
-              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone'}
+              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash'}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
               <label>Decision-engine key<input type="password" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
@@ -888,6 +888,8 @@ function EvaluationApp() {
   }
 
    const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
+   const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
+   const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
    const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
@@ -930,6 +932,7 @@ function EvaluationApp() {
           {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => setPage('settings')}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
           {!postgresReady && <p className="helper">{sessionNote}</p>}
           {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
+          {billingNotice}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
           {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
@@ -1008,6 +1011,7 @@ function EvaluationApp() {
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         {!postgresReady && <p className="helper">{sessionNote}</p>}
         {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
+        {billingNotice}
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
         {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
         {evaluationContext}

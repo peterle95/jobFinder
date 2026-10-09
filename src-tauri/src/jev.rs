@@ -190,13 +190,50 @@ pub fn validate(bytes: &[u8], batch: &Batch) -> Result<Response, &'static str> {
     Ok(response)
 }
 
+/// Cloudflare documents HTTP 429 / 3036 as "Account limited":
+/// https://developers.cloudflare.com/workers-ai/platform/errors/
+/// The pricing docs specify reset at 00:00 UTC. Reads at most 8 KiB:
+/// an oversized or unreadable body stays on the transient path.
+async fn quota_exhausted(response: &mut reqwest::Response) -> bool {
+    const MAX_QUOTA_BODY: usize = 8192;
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_QUOTA_BODY as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) => return false,
+        };
+        if bytes.len() + chunk.len() > MAX_QUOTA_BODY {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(error) = serde_json::from_slice::<Value>(&bytes) else { return false; };
+    error["success"] == false && error["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|error| error["code"] == 3036 || error["message"].as_str()
+            .is_some_and(|message| message.to_lowercase().contains("you have used up your daily free allocation")))
+    })
+}
+
 async fn request(
     client: &reqwest::Client,
     endpoint: &str,
     key: &str,
     batch: &Batch,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
-    let body = serde_json::to_vec(batch).map_err(|_| ("invalid", None))?;
+    // Only the native Workers AI route uses its model selector and REST envelope.
+    // Jev-compatible custom endpoints retain their existing wire contract.
+    let cloudflare = reqwest::Url::parse(endpoint).is_ok_and(|url|
+        url.path().ends_with("/ai/run/@cf/cloudflare/clef-flash"));
+    let mut payload = serde_json::to_value(batch).map_err(|_| ("invalid", None))?;
+    if cloudflare { payload["model"] = json!("clef-flash"); }
+    let body = serde_json::to_vec(&payload).map_err(|_| ("invalid", None))?;
     // Bounded serialized payload, including repeated per-question retrieval.
     if body.len() > MAX_REQUEST {
         return Err(("request_overflow", None));
@@ -213,8 +250,14 @@ async fn request(
         let status = response.status().as_u16();
         match status {
             401 => return Err(("invalid_key", None)),
+            402 => return Err(("payment_required", None)),
             422 => return Err(("invalid_request", None)),
             429 | 529 if attempt < 3 => {
+                // A spent daily allocation is not transient: report it at
+                // once instead of burning backoff retries against the quota.
+                if cloudflare && status == 429 && quota_exhausted(&mut response).await {
+                    return Err(("quota_exhausted", None));
+                }
                 let jitter = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -226,6 +269,14 @@ async fn request(
                 ))
                 .await;
                 continue;
+            }
+            // Final attempt: classify before giving up. Provider error
+            // bodies stay out of diagnostics either way.
+            429 | 529 => {
+                if cloudflare && status == 429 && quota_exhausted(&mut response).await {
+                    return Err(("quota_exhausted", None));
+                }
+                return Err(("unavailable", None));
             }
             200 | 400 => {}
             _ => return Err(("unavailable", None)),
@@ -252,8 +303,17 @@ async fn request(
                 .is_ok_and(|error| error["detail"]["error_type"] == "max_tokens_exceeded");
             return Err((if token_limit { "request_overflow" } else { "invalid_request" }, None));
         }
-        let response =
-            validate(&bytes, batch).map_err(|reason| (reason, Some(bytes)))?;
+        let decision = if cloudflare {
+            let envelope: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ("malformed_output", Some(bytes.clone())))?;
+            if envelope["success"] != true {
+                return Err(("unavailable", None));
+            }
+            serde_json::to_vec(&envelope["result"]).map_err(|_| ("malformed_output", None))?
+        } else {
+            bytes.clone()
+        };
+        let response = validate(&decision, batch).map_err(|reason| (reason, Some(bytes)))?;
         if !key.is_empty() && response.model.contains(key) {
             let raw = serde_json::to_vec(&response).unwrap_or_default();
             return Err(("malformed_output", Some(raw)));
@@ -289,6 +349,8 @@ fn transport_client(transport: &Transport) -> Result<reqwest::Client, &'static s
 fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     match mode {
         "failure" | "rate_limit" => return Err(("unavailable", None)),
+        "quota_exhausted" => return Err(("quota_exhausted", None)),
+        "payment_required" => return Err(("payment_required", None)),
         "malformed" => return Err(("malformed_output", None)),
         "incomplete" => return Err(("incomplete_output", None)),
         "success" | "low_confidence" | "classification_mix" | "semantic_memory" => {}
@@ -723,6 +785,9 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "invalid", message: "The local sidecar returned an incompatible structured contract. Use a sidecar exposing the SystemOne shape before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(("quota_exhausted", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF => Diagnostic { id, status: "unavailable", message: "clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
+        Err(("payment_required", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
+        Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start it from the Settings hint and retry; jobFinder rechecks automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
@@ -936,6 +1001,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clef_flash_quota_exhausted_reports_daily_reset_without_retries() {
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
+        // Documented Cloudflare signal when the 10,000-Neurons/day free allocation
+        // is spent: HTTP 429 with internal code 3036 and
+        // a "daily free allocation" message. Per-minute rate limits carry no
+        // such marker and stay on the transient path (#49).
+        let quota = json!({"success": false, "errors": [{"code": 3036,
+            "message": "you have used up your daily free allocation of 10,000 neurons, please upgrade to Cloudflare's Workers Paid plan if you would like to continue usage."}]}).to_string();
+        let client = client().unwrap();
+        let (url, direct) = server(vec![429], quota.clone(), None).await;
+        let url = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        let (reason, raw) = request(&client, &url, "test-key", &batch()).await.unwrap_err();
+        assert_eq!(reason, "quota_exhausted");
+        assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
+        assert_eq!(direct.await.unwrap().len(), 1, "a spent daily allocation is not transient: no backoff retries");
+        let (url, readiness) = server(vec![429], quota, None).await;
+        let url = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+            endpoint: url,
+        })
+        .await;
+        assert_eq!((check.id, check.status), ("clef-flash", "unavailable"));
+        assert!(check.message.contains("daily") && check.message.contains("reset"), "quota needs daily-reset copy: {}", check.message);
+        assert!(!check.message.contains("Replace it"), "quota copy must differ from auth failure: {}", check.message);
+        assert!(!check.message.contains("connectivity"), "quota copy must differ from transient failure: {}", check.message);
+        let requests = readiness.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+        assert!(!body.contains("career") && !body.contains("snapshot"), "quota readiness leaked career text: {body}");
+        crate::secrets::set(crate::secrets::CLEF, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloudflare_quota_does_not_confuse_capacity_auth_or_unrelated_numbers() {
+        let client = client().unwrap();
+        for (status, body, native, expected, count) in [
+            (429, json!({"success": false, "errors": [{"code": 3040, "message": "Capacity temporarily exceeded, please try again."}]}).to_string(), true, "unavailable", 4),
+            (429, json!({"success": false, "errors": [{"code": 3040, "message": "request 3036, 4006"}]}).to_string(), true, "unavailable", 4),
+            (429, "daily free allocation 3036".into(), true, "unavailable", 4),
+            (429, json!({"success": false, "errors": [{"code": 3036}]}).to_string(), false, "unavailable", 4),
+            (401, json!({"success": false, "errors": [{"code": 3036}]}).to_string(), true, "invalid_key", 1),
+            (429, json!({"success": false, "errors": [{"code": 3036}]}).to_string(), true, "quota_exhausted", 1),
+            (429, json!({"success": false, "errors": [{"code": 4006, "message": "You have used up your daily free allocation of 10,000 neurons."}]}).to_string(), true, "quota_exhausted", 1),
+        ] {
+            let (url, task) = server(vec![status; count], body, None).await;
+            let endpoint = if native { format!("{url}/ai/run/@cf/cloudflare/clef-flash") } else { url };
+            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            assert_eq!(reason, expected);
+            assert!(raw.is_none());
+            assert_eq!(task.await.unwrap().len(), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_exhausted_run_fails_without_report_and_stays_retryable() {
+        let snapshots = [Snapshot {
+            position: 0,
+            source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(),
+            byte_length: 18,
+            modified_unix_ms: None,
+        }];
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_CLEF.into(),
+                endpoint: "http://127.0.0.1:9/v1/systemone".into(),
+            },
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            Some("quota_exhausted".into()),
+        )
+        .await;
+        assert_eq!(result.lifecycle, "failed");
+        assert_eq!(result.outcome, "quota_exhausted");
+        assert!(result.report.is_none());
+        // Frozen inputs survive: retry_evaluation reuses the same posting and
+        // snapshots with the current Provider, so the Evaluation stays retryable.
+        assert_eq!(result.diagnostics[0].stream, "requirement_filter");
+    }
+
+    #[tokio::test]
+    async fn cloudflare_native_transport_uses_clef_model_and_validates_result() {
+        let client = client().unwrap();
+        let mut decision = response();
+        decision["model"] = json!("clef-flash");
+        let (url, task) = server(vec![200], json!({"success": true, "errors": [], "result": decision}).to_string(), None).await;
+        let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        let result = request(&client, &endpoint, "test-key", &batch()).await.unwrap();
+        assert_eq!(result.model, "clef-flash");
+        let requests = task.await.unwrap();
+        let sent: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(sent["model"], "clef-flash");
+        assert_eq!(sent["state"], "Rust");
+        assert_eq!(sent["questions"]["r0"]["type"], "choice");
+        let (url, task) = server(vec![200], json!({"success": true, "result": {"model": "clef-flash", "answers": {}, "usage": {}}}).to_string(), None).await;
+        let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        assert_eq!(request(&client, &endpoint, "test-key", &batch()).await.unwrap_err().0, "malformed_output");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jev_billing_failure_suggests_a_manual_switch_without_transient_retries() {
+        let _guard = clef_key_lock().lock().unwrap();
+        let ready = json!({"model": "jev-1.13.0", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![
+            (402, "SECRET account and billing details".into()),
+            (200, ready.to_string()),
+        ], None).await;
+        crate::secrets::set(crate::secrets::JEV, "test-jev-key").unwrap();
+        let transport = Transport {
+            provider: crate::setup::DECISION_PROVIDER_JEV.into(),
+            endpoint: url,
+        };
+        let check = diagnostic_for(&transport).await;
+        assert_eq!((check.id, check.status), ("jev", "unavailable"));
+        assert!(check.message.contains("402"), "billing failure hidden: {}", check.message);
+        assert!(check.message.contains("billing"), "no billing guidance: {}", check.message);
+        assert!(check.message.contains("switch"), "no manual switch suggestion: {}", check.message);
+        assert!(!check.message.contains("SECRET") && !check.message.contains("test-jev-key"));
+        assert_eq!(diagnostic_for(&transport).await.status, "ready");
+        assert_eq!(server.await.unwrap().len(), 2, "payment failures must not use transient retries");
+        crate::secrets::set(crate::secrets::JEV, "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_billing_failure_fails_the_run_without_a_report() {
+        let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(), byte_length: 18, modified_unix_ms: None }];
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_mode("Rust systems", &snapshots, &BTreeMap::new(), None, receiver,
+            |_| {}, Some("payment_required".into())).await;
+        assert_eq!(result.lifecycle, "failed");
+        assert_eq!(result.outcome, "payment_required");
+        assert!(result.report.is_none());
+    }
+
+    #[tokio::test]
     async fn custom_transport_hits_the_configured_endpoint() {
         let ready = json!({"model": "custom-1", "answers": {"check": {
             "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
@@ -956,6 +1168,7 @@ mod tests {
             (vec![429, 529, 200], None),
             (vec![429; 4], Some("unavailable")),
             (vec![401], Some("invalid_key")),
+            (vec![402], Some("payment_required")),
             (vec![400], Some("invalid_request")),
             (vec![422], Some("invalid_request")),
             (vec![500], Some("unavailable")),
