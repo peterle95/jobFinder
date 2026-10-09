@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a real Julia-1 SystemOne server; see docs/local-sidecar.md"]
+    #[ignore = "requires a real local SystemOne server; see docs/local-sidecar.md"]
     async fn real_local_sidecar_accepts_evaluation() {
         let endpoint = std::env::var("JOBFINDER_LOCAL_TEST_ENDPOINT").unwrap();
         let transport = Transport::from_config(&local_config(&endpoint));
@@ -1905,8 +1905,10 @@ mod tests {
         assert!(!blocked.message.contains("192.168"));
     }
 
-    /// Loopback HTTP contract fixture, not real Julia inference.
-    async fn local_contract_fixture() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    /// Loopback HTTP contract fixture, not real model inference.
+    async fn local_contract_fixture(
+        model: &'static str,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -1972,7 +1974,7 @@ mod tests {
                     })
                     .collect();
                 requests.push(text);
-                let response = json!({"model": "Julia-1-local", "answers": answers,
+                let response = json!({"model": model, "answers": answers,
                     "usage": {"input_tokens": 12, "output_tokens": 4}})
                 .to_string();
                 let header = format!(
@@ -1984,11 +1986,17 @@ mod tests {
             }
             requests
         });
-        (format!("http://{address}"), task)
+        (format!("http://{address}/v1/systemone"), task)
     }
 
     #[tokio::test]
     async fn local_contract_fixture_stamps_returned_identity_and_never_leaves_loopback() {
+        for model in ["Julia-1-local", "Kev-0.8B-Q8_0"] {
+            check_local_contract_fixture(model).await;
+        }
+    }
+
+    async fn check_local_contract_fixture(model: &'static str) {
         let snapshots = [Snapshot {
             position: 0,
             source_path: "cv.md".into(),
@@ -1996,7 +2004,9 @@ mod tests {
             byte_length: 18,
             modified_unix_ms: None,
         }];
-        let (url, server) = local_contract_fixture().await;
+        let (url, server) = local_contract_fixture(model).await;
+        let transport = Transport::from_config(&local_config(&url));
+        assert_eq!(diagnostic_for(&transport).await.status, "ready");
         let (_sender, receiver) = watch::channel(false);
         let result = evaluate_with_transport(
             &Transport {
@@ -2013,7 +2023,8 @@ mod tests {
         )
         .await;
         assert_eq!(result.lifecycle, "completed");
-        assert_eq!(result.resolved_model.as_deref(), Some("Julia-1-local"));
+        assert!(result.report.is_some());
+        assert_eq!(result.resolved_model.as_deref(), Some(model));
         let streams = result
             .diagnostics
             .iter()
@@ -2030,6 +2041,7 @@ mod tests {
         );
         let requests = server.await.unwrap();
         assert!(!requests.is_empty(), "sidecar received no batches");
+        assert!(requests.iter().all(|request| request.starts_with("POST /v1/systemone ")));
         // An off-device endpoint fails before any batch is sent.
         let (_sender, receiver) = watch::channel(false);
         let blocked = evaluate_with_transport(
