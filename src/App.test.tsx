@@ -970,6 +970,58 @@ test('run history shows decision-engine identity with Jev fallbacks for legacy r
   expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
 });
 
+test('mixed provider history is newest-first and an older Run can be retried without sending edited inputs', async () => {
+  const identities: [string, string, string][] = [
+    ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-1.13.0'],
+    ['clef-flash', config.decisionEndpoint!, 'clef-flash-1'],
+    ['laya', 'https://api.laya.community/v1/systemone', 'laya-1'],
+    ['local', 'http://127.0.0.1:8080/v1/systemone', 'Julia-1'],
+  ];
+  const runs = identities.map(([provider, endpoint, model], index) => ({
+    id: String(index + 1), priorRunId: null, lifecycle: 'completed', provider, endpoint, model,
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision',
+    diagnostics: [{ position: 0, kind: provider, content: Array.from(new TextEncoder().encode(JSON.stringify({ model, answers: {} }))), recordedAt: 'now' }],
+  }));
+  const evaluation = { id: 'old-evaluation', posting: 'Frozen Rust posting', lifecycle: 'accepted', acceptedReport: null, createdAt: 'then',
+    snapshots: [{ sourcePath: 'old-cv.md', content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], documents: [], runs };
+  const retried = { ...evaluation, runs: [...runs, { ...runs[1], id: '5', priorRunId: '1' }] };
+  let finishRetry!: (value: typeof retried) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'retry_evaluation') return new Promise(resolve => { finishRetry = resolve; });
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain(evaluation.id);
+  await screen.findByText('Run 4');
+  const cards = () => Array.from(document.querySelectorAll<HTMLElement>('.run-card'));
+  expect(cards().map(card => within(card).getByRole('heading').textContent)).toEqual(['Run 4', 'Run 3', 'Run 2', 'Run 1']);
+  expect(screen.queryByLabelText('jev diagnostic')).toBeNull();
+  for (const card of cards()) {
+    fireEvent.click(within(card).getByText('Technical details'));
+    const index = Number(within(card).getByRole('heading').textContent!.split(' ')[1]) - 1;
+    const [provider, endpoint, model] = identities[index];
+    expect(await within(card).findByText(endpoint)).toBeTruthy();
+    expect(within(card).getAllByText(provider).length).toBeGreaterThan(0);
+    expect(within(card).getByText(model)).toBeTruthy();
+    expect(within(card).getByLabelText(`${provider} diagnostic`).textContent).toBe(JSON.stringify({ model, answers: {} }));
+  }
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Edited posting must not be retried' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Retry Run 1' }));
+  expect((screen.getByRole('button', { name: 'Retry Run 1' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Retry Run 4' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => finishRetry(retried));
+  await screen.findByText('retries Run 1');
+  expect(invoke).toHaveBeenCalledWith('retry_evaluation', { evaluation_id: 'old-evaluation', prior_run_id: '1', timeout_ms: null, on_event: {} });
+  expect(cards().map(card => within(card).getByRole('heading').textContent)).toEqual(['Run 5', 'Run 4', 'Run 3', 'Run 2', 'Run 1']);
+  fireEvent.click(within(cards()[0]).getByText('Technical details'));
+  expect(await within(cards()[0]).findByText(config.decisionEndpoint!)).toBeTruthy();
+  expect(within(cards()[0]).getByLabelText('clef-flash diagnostic').textContent).toBe(JSON.stringify({ model: 'clef-flash-1', answers: {} }));
+});
+
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };

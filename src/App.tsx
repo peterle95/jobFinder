@@ -763,8 +763,7 @@ function EvaluationApp() {
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
-  async function retryEvaluation() {
-    const priorRun = evaluation?.runs.at(-1);
+  async function retryEvaluation(priorRun = evaluation?.runs.at(-1)) {
     if (!evaluation || !priorRun) return;
     await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
   }
@@ -944,6 +943,7 @@ function EvaluationApp() {
          {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
          {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
          <RunTechnicalDetails run={run} />
+         <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>
       </li>)}</ul></details> : null}</div>;
 
   const workspace = <div className="legacy-content">
