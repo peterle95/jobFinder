@@ -1379,7 +1379,7 @@ mod tests {
             // with the switched Provider.
             let mut switched = config.clone();
             switched["decisionProvider"] = json!("clef-flash");
-            switched["decisionEndpoint"] = json!("https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone");
+            switched["decisionEndpoint"] = json!(setup::DECISION_ENDPOINT_CLEF);
             assert_eq!(
                 call("save_config", json!({ "config": switched })).unwrap()["status"],
                 "ready"
