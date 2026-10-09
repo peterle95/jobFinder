@@ -1089,8 +1089,8 @@ mod tests {
         let snapshots = [Snapshot {
             position: 0,
             source_path: "cv.md".into(),
-            content: b"Rust systems".to_vec(),
-            sha256: "hash".into(),
+            content: b"Built Rust systems".to_vec(),
+            byte_length: 18,
             modified_unix_ms: None,
         }];
         let (_sender, receiver) = watch::channel(false);
@@ -1101,7 +1101,7 @@ mod tests {
             },
             "Rust systems",
             &snapshots,
-            &[],
+            &BTreeMap::new(),
             None,
             receiver,
             |_| {},
