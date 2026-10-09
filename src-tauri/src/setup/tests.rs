@@ -17,6 +17,7 @@ pub(crate) fn fixture(root: &Path) -> Config {
         password_env: String::new(),
         decision_provider: super::default_decision_provider(),
         decision_endpoint: super::default_decision_endpoint(),
+        community_consent_endpoint: None,
     }
 }
 
@@ -83,10 +84,26 @@ fn community_endpoint_discloses_storage_and_saves() {
     let mut config = fixture(temp.path());
     config.decision_provider = super::DECISION_PROVIDER_LAYA.into();
     config.decision_endpoint = super::DECISION_ENDPOINT_LAYA.into();
+    assert_eq!(store.save(&config).status, "invalid");
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(store.load().config.is_none(), "manually seeded legacy community config must fail closed");
+    config.community_consent_endpoint = Some(config.decision_endpoint.clone());
     assert_eq!(store.save(&config).status, "ready");
     let saved = store.load().config.unwrap();
     assert_eq!(saved.decision_provider, super::DECISION_PROVIDER_LAYA);
     assert_eq!(saved.decision_endpoint, super::DECISION_ENDPOINT_LAYA);
+    assert_eq!(saved.community_consent_endpoint, config.community_consent_endpoint);
+    let saved_bytes = fs::read(store.directory.join("config.json")).unwrap();
+    config.decision_endpoint = "https://another-community.example/v1/systemone".into();
+    assert_eq!(store.save(&config).status, "invalid", "consent must bind to the recipient");
+    assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), saved_bytes);
+    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(store.load().config.is_none(), "load must reject a changed recipient too");
+    config.decision_provider = "jev".into();
+    config.decision_endpoint = "https://API.LAYA.COMMUNITY:443/v1/systemone".into();
+    config.community_consent_endpoint = None;
+    assert_eq!(store.save(&config).status, "invalid", "URL spelling/provider label cannot bypass community consent");
 }
 
 #[test]

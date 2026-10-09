@@ -109,8 +109,9 @@ test('new users start on the free-tier hosted Provider and persist the selection
   expect(document.body.textContent).not.toContain('SECRET');
   fireEvent.change(provider, { target: { value: 'jev' } });
   expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev' }) }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' }) }));
 });
 
 test('community option shows stored-data warning; declining keeps current Provider with no side effects', async () => {
@@ -158,6 +159,73 @@ test('accepting the community warning selects laya and retains the warning on it
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(layaEndpoint);
   expect(screen.getByText(/may be stored/i)).toBeTruthy();
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+});
+
+test('hosted switching binds a newly entered Jev secret to Jev and restores only its saved custom recipient', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' };
+  const baseInvoke = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === 'save_decision_key'
+    ? { id: 'jev', status: 'ready', message: 'Key saved.' } : baseInvoke(command, args));
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider');
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(provider, { target: { value: 'clef-flash' } });
+  expect(endpoint.value).toBe(config.decisionEndpoint);
+  fireEvent.change(endpoint, { target: { value: 'https://clef.example/v1/systemone' } });
+  fireEvent.change(provider, { target: { value: 'jev' } });
+  expect(endpoint.value).toBe('https://jev.example/v1/systemone');
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'NEW-JEV-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'jev', key: 'NEW-JEV-SECRET' }));
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' }) });
+});
+
+test('community acceptance persists its recipient and a changed endpoint needs new consent before save', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config };
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'laya' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(persisted).toEqual(expect.objectContaining({
+    decisionProvider: 'laya', communityConsentEndpoint: 'https://api.laya.community/v1/systemone',
+  })));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
+  vi.mocked(invoke).mockClear();
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(endpoint, { target: { value: 'https://community.example/v1/systemone' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
+  expect(warning.textContent).toContain('https://community.example/v1/systemone');
+  fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
+  expect(endpoint.value).toBe('https://community.example/v1/systemone');
+  expect(persisted?.decisionEndpoint).toBe('https://api.laya.community/v1/systemone');
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(persisted?.communityConsentEndpoint).toBe('https://community.example/v1/systemone'));
+});
+
+test('a relabeled community recipient cannot save or submit a key without acceptance', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'jev' };
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(endpoint, { target: { value: 'https://API.LAYA.COMMUNITY.:443/v1/systemone' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'UNSENT-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
+  fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
+  expect(endpoint.value).toBe('https://API.LAYA.COMMUNITY.:443/v1/systemone');
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('UNSENT-SECRET');
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
 });
 
 test('laya run exposes its raw response and stored-data warning under Technical details', async () => {

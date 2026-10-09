@@ -113,6 +113,9 @@ fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() 
     ] {
         config.decision_provider = provider.into();
         config.decision_endpoint = endpoint.into();
+        config.community_consent_endpoint = if provider == setup::DECISION_PROVIDER_LAYA {
+            Some(endpoint.into())
+        } else { None };
         if provider == setup::DECISION_PROVIDER_LOCAL {
             let replacement = source.with_file_name("replacement-cv.md");
             std::fs::write(&replacement, "No relevant experience in current Career Materials").unwrap();

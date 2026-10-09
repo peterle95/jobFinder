@@ -290,6 +290,46 @@ fn status_counts(report: &Value) -> Value {
     json!(counts)
 }
 
+fn replay_request(evaluation_id: String, original_id: &str, run: &storage::Run,
+    transport: &jev::Transport, model: String, diagnostics: Vec<opencode::RunDiagnostic>) -> storage::PersistRunRequest {
+    storage::PersistRunRequest { evaluation_id, prior_run_id: None,
+        prompt: format!("{}: replay frozen inputs from Evaluation {original_id} Run {}; full-profile discovery, binary applicability verification and verified-positive composition; Rust scores and binds provenance.", evaluation::PROMPT_VERSION, run.id),
+        prompt_version: evaluation::PROMPT_VERSION.into(), contract_version: evaluation::CONTRACT_VERSION.into(),
+        model, provider: transport.provider.clone(), endpoint: transport.endpoint.clone(),
+        effort: "structured-decision".into(), lifecycle: "completed".into(),
+        diagnostics: diagnostics.into_iter().map(|d| storage::DiagnosticInput { kind: d.stream.into(), content: d.content }).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(crate) static ENGINE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[tokio::test]
+    async fn replay_records_executed_transport_not_historical_provider_or_custom_endpoint() {
+        for (provider, endpoint) in [("local", "http://127.0.0.1:8080/v1/systemone"),
+            ("laya", "https://community.example/v1/systemone"), ("jev", "https://custom.example/v1/systemone")] {
+            let original = storage::Run { id: "old-run".into(), prior_run_id: None, prompt: String::new(),
+                prompt_version: String::new(), contract_version: String::new(), model: "old-model".into(),
+                provider: provider.into(), endpoint: endpoint.into(), effort: "structured-decision".into(),
+                lifecycle: "completed".into(), created_at: String::new(), started_at: None, finished_at: None, diagnostics: vec![] };
+            let transport = jev::Transport::jev();
+            let (_sender, receiver) = tokio::sync::watch::channel(false);
+            let output = jev::evaluate_with_transport(&transport, "Rust experience", &[], &BTreeMap::new(),
+                None, receiver, |_| {}, Some("success".into())).await;
+            assert_eq!(output.lifecycle, "completed");
+            let request = replay_request("new-eval".into(), "old-eval", &original, &transport,
+                output.resolved_model.unwrap(), output.diagnostics);
+            assert_eq!(request.provider, "jev");
+            assert_eq!(request.endpoint, "https://api.typesafe.ai/v1/systemone");
+            assert_ne!(request.model, "old-model");
+            assert!(request.diagnostics.iter().any(|d| d.kind == "jev"));
+            assert!(!request.diagnostics.iter().any(|d| d.kind == "local" || d.kind == "laya"));
+        }
+    }
+}
+
 async fn replay(id: &str, persist: bool) {
     assert!(std::env::var_os("JOBFINDER_FAKE_JEV").is_none());
     let (store, session) = boundary().await;
@@ -303,7 +343,9 @@ async fn replay(id: &str, persist: bool) {
         .map(|q| (q.normalized_statement, q.verdict)).collect::<BTreeMap<_,_>>();
     let (_sender, receiver) = tokio::sync::watch::channel(false);
     let start = std::time::Instant::now();
-    let output = jev::evaluate(&original.posting, &original.snapshots, &remembered, None, receiver, |_| {}).await;
+    let transport = jev::Transport::jev();
+    let output = jev::evaluate_with_transport(&transport, &original.posting, &original.snapshots,
+        &remembered, None, receiver, |_| {}, None).await;
     println!("REPLAY eval={id} prior_run={} version={} profile={} profile_basis={} lifecycle={} outcome={} elapsed_ms={}", run.id,
         evaluation::PROMPT_VERSION, remembered.len(), if persist { "full_current" } else { "unchanged_saved_before_original_run" }, output.lifecycle, output.outcome, start.elapsed().as_millis());
     let report = output.report.expect("replay failed operationally");
@@ -336,13 +378,8 @@ async fn replay(id: &str, persist: bool) {
         // Start Evaluation from history with the same frozen bytes; sealed reports stay immutable.
         let created = backend.create(storage::CreateEvaluationRequest { posting: original.posting.clone(),
             snapshots: original.snapshots.iter().map(|s| storage::SnapshotInput { source_path: s.source_path.clone(), content: s.content.clone(), modified_unix_ms: s.modified_unix_ms.map(|n| n as u64) }).collect() }).await.unwrap();
-        let new_run = backend.append(storage::PersistRunRequest { evaluation_id: created.id.clone(), prior_run_id: None,
-            prompt: format!("{}: replay frozen inputs from Evaluation {id} Run {}; full-profile discovery, binary applicability verification and verified-positive composition; Rust scores and binds provenance.", evaluation::PROMPT_VERSION, run.id),
-            prompt_version: evaluation::PROMPT_VERSION.into(), contract_version: evaluation::CONTRACT_VERSION.into(),
-            model: output.resolved_model.unwrap(), provider: run.provider.clone(), endpoint: run.endpoint.clone(),
-            effort: "structured-decision".into(), lifecycle: "completed".into(),
-            diagnostics: output.diagnostics.into_iter().map(|d| storage::DiagnosticInput { kind: d.stream.into(), content: d.content }).collect(),
-        }, Some(("accepted", Some(report.clone())))).await.unwrap();
+        let new_run = backend.append(replay_request(created.id.clone(), id, run, &transport,
+            output.resolved_model.unwrap(), output.diagnostics), Some(("accepted", Some(report.clone())))).await.unwrap();
         let reloaded = backend.load(&created.id).await.unwrap();
         assert_eq!(reloaded.accepted_report.as_ref(), Some(&report));
         assert_eq!(reloaded.report_run_id.as_deref(), Some(new_run.id.as_str()));

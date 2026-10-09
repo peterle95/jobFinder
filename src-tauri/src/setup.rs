@@ -32,6 +32,8 @@ pub struct Config {
     pub decision_provider: String,
     #[serde(default = "default_decision_endpoint")]
     pub decision_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_consent_endpoint: Option<String>,
 }
 
 /// Paid legacy provider. Saved Jev configurations keep working unchanged.
@@ -62,6 +64,15 @@ fn default_decision_provider() -> String {
 
 fn default_decision_endpoint() -> String {
     DECISION_ENDPOINT_JEV.into()
+}
+
+pub(crate) const COMMUNITY_CONSENT_MESSAGE: &str = "Accept the community stored-data warning in Settings for this exact endpoint before checking or evaluating.";
+
+pub(crate) fn community_consent_valid(provider: &str, endpoint: &str, consent: Option<&str>) -> bool {
+    let community_recipient = url::Url::parse(endpoint).is_ok_and(|url|
+        url.host_str().is_some_and(|host| host.trim_end_matches('.') == "api.laya.community"));
+    (provider != DECISION_PROVIDER_LAYA && !community_recipient)
+        || (!endpoint.trim().is_empty() && consent == Some(endpoint))
 }
 
 /// Privacy line shown before a Provider is picked and alongside its Runs.
@@ -257,6 +268,10 @@ fn normalize(
         };
     }
     normalized.repository = display_path(&repository);
+    if !community_consent_valid(&normalized.decision_provider, &normalized.decision_endpoint,
+        normalized.community_consent_endpoint.as_deref()) {
+        return Err(config_error("invalid", COMMUNITY_CONSENT_MESSAGE));
+    }
     normalized.working_directory = display_path(&working);
     normalized.career_material_paths = sources
         .into_iter()
@@ -375,6 +390,7 @@ impl Store {
             password_env: String::new(),
             decision_provider: DECISION_PROVIDER_CLEF.into(),
             decision_endpoint: DECISION_ENDPOINT_CLEF.into(),
+            community_consent_endpoint: None,
         }
     }
     pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {

@@ -23,6 +23,7 @@ export type Config = {
   passwordEnv?: string;
   decisionProvider?: string;
   decisionEndpoint?: string;
+  communityConsentEndpoint?: string | null;
 };
 export type Diagnostic = {
   id: string;
@@ -78,9 +79,8 @@ const providerPrivacy: Record<string, string> = {
 };
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
-const isLocalEndpoint = (endpoint?: string) => {
-  if (endpoint === 'local') return true;
-  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(endpoint ?? '').hostname); }
+const isCommunityEndpoint = (endpoint?: string) => {
+  try { return new URL(endpoint ?? '').hostname.replace(/\.$/, '') === 'api.laya.community'; }
   catch { return false; }
 };
 
@@ -306,20 +306,22 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [snapshots, setSnapshots] = useState<SourceSnapshot[]>([]);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
-  const [layaWarning, setLayaWarning] = useState(false);
+  const [layaWarning, setLayaWarning] = useState<string | null>(null);
   const [localEngine, setLocalEngine] = useState('Julia-1');
   const desktop = isTauri();
 
   function pickProvider(value: string) {
     // The community endpoint needs explicit stored-data consent before first
     // use; declining leaves the current Provider and endpoint untouched.
-    if (value === 'laya' && config.decisionProvider !== 'laya') setLayaWarning(true);
+    if (value === 'laya' && config.decisionProvider !== 'laya')
+      setLayaWarning(savedConfig?.decisionProvider === 'laya' ? savedConfig.decisionEndpoint || layaEndpoint : layaEndpoint);
     else {
       setDecisionKey('');
       setConfig(previous => ({ ...previous, decisionProvider: value,
-        decisionEndpoint: value === 'local' && !isLocalEndpoint(previous.decisionEndpoint) ? localEndpointDefault
-          : value !== 'local' && previous.decisionProvider === 'local' ? (value === 'jev' ? 'https://api.typesafe.ai/v1/systemone' : defaults.decisionEndpoint)
-          : previous.decisionEndpoint }));
+        decisionEndpoint: value === previous.decisionProvider ? previous.decisionEndpoint
+          : savedConfig?.decisionProvider === value ? savedConfig.decisionEndpoint
+          : value === 'local' ? localEndpointDefault
+          : value === 'jev' ? 'https://api.typesafe.ai/v1/systemone' : defaults.decisionEndpoint }));
     }
   }
 
@@ -357,6 +359,11 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   async function save(event: FormEvent) {
     event.preventDefault();
     if (workBusy) return;
+    if ((config.decisionProvider === 'laya' || isCommunityEndpoint(config.decisionEndpoint))
+      && config.communityConsentEndpoint !== config.decisionEndpoint) {
+      setLayaWarning(config.decisionEndpoint || layaEndpoint);
+      return;
+    }
     setBusy(true);
     try {
       if (decisionKey && config.decisionProvider !== 'local') {
@@ -419,7 +426,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     } finally { setBusy(false); }
   }
 
-  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv'>, label: string, placeholder?: string) {
+  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv' | 'communityConsentEndpoint'>, label: string, placeholder?: string) {
     return <label>{label}<input required={key !== 'workingDirectory'} value={config[key]} placeholder={placeholder}
       autoComplete="off" spellCheck={false}
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
@@ -455,8 +462,9 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
               {layaWarning && <div className="history-confirm" role="alertdialog" aria-label="Community endpoint warning">
                 <p>Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials. Use the community endpoint?</p>
-                <div className="actions"><button type="button" className="primary" onClick={() => { setLayaWarning(false); setDecisionKey(''); setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaEndpoint }); }}>Accept and use community</button>
-                  <button type="button" onClick={() => setLayaWarning(false)}>Not now</button></div>
+                <p>Recipient: {layaWarning}</p>
+                <div className="actions"><button type="button" className="primary" onClick={() => { setLayaWarning(null); setDecisionKey(''); setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaWarning, communityConsentEndpoint: layaWarning }); }}>Accept and use community</button>
+                  <button type="button" onClick={() => setLayaWarning(null)}>Not now</button></div>
               </div>}
               {config.decisionProvider === 'local' && <>
                 <label>Local engine setup<select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
@@ -466,7 +474,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               </>}
               <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash'}
                 autoComplete="off" spellCheck={false}
-                onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
+                onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
               <label>Decision-engine key<input type="password" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
               <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
             </fieldset>
