@@ -1935,6 +1935,74 @@ test('retrying an expired session during a pending History check clears the repo
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
+test('local sidecar Provider shows local-only privacy, setup hint, and persists localhost defaults', async () => {
+  window.location.hash = '#/settings';
+  const localEndpoint = 'http://127.0.0.1:8080/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  fireEvent.change(provider, { target: { value: 'local' } });
+  expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
+  expect(screen.getByText(/^llama-server -m/)).toBeTruthy();
+  expect(screen.getByText(/native SystemOne API/)).toBeTruthy();
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(localEndpoint);
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'local', decisionEndpoint: localEndpoint }) });
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('a ready local sidecar unlocks Evaluation start without any hosted key', async () => {
+  const ready: Diagnostic[] = [{ ...missing, status: 'ready' },
+    { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
+    { id: 'local', status: 'ready', message: 'Local sidecar is ready. Career Materials stay on this device.' },
+    { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
+    { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
+  ];
+  const localConfig: Config = { ...config, decisionProvider: 'local', decisionEndpoint: 'http://127.0.0.1:8080/v1/systemone' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: localConfig, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return ready;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test('local run shows Julia-1 identity with local-only privacy under Technical details', async () => {
+  const raw = JSON.stringify({ model: 'Julia-1-local', answers: {} });
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'Julia-1-local',
+      provider: 'local', endpoint: 'http://127.0.0.1:8080/v1/systemone', effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'local', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  await screen.findByText('Technical details');
+  expect(screen.queryByText(raw)).toBeNull();
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('local diagnostic')).textContent).toBe(raw);
+  expect(screen.getByText('Julia-1-local')).toBeTruthy();
+  expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
+});
+
 test('shows a distinct daily-reset message for spent clef-flash allocation and keeps automatic recheck', async () => {
   vi.useFakeTimers();
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');

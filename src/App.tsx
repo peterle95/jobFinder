@@ -68,12 +68,19 @@ const defaults: Config = {
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
+const localEndpointDefault = 'http://127.0.0.1:8080/v1/systemone';
 const providerPrivacy: Record<string, string> = {
   jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
+  local: 'Local-only: Career Materials stay on this device; no career text leaves the machine.',
 };
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
+const isLocalEndpoint = (endpoint?: string) => {
+  if (endpoint === 'local') return true;
+  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(endpoint ?? '').hostname); }
+  catch { return false; }
+};
 
 const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
 const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
@@ -335,7 +342,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     if (workBusy) return;
     setBusy(true);
     try {
-      if (decisionKey) {
+      if (decisionKey && config.decisionProvider !== 'local') {
         const secret = decisionKey;
         setDecisionKey('');
         const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'clef-flash', key: secret });
@@ -422,15 +429,24 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
               <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'clef-flash'}
-                onChange={event => setConfig({ ...config, decisionProvider: event.target.value })}>
+                onChange={event => {
+                  const next = event.target.value;
+                  setDecisionKey('');
+                  setConfig(previous => ({ ...previous, decisionProvider: next,
+                    decisionEndpoint: next === 'local' && !isLocalEndpoint(previous.decisionEndpoint) ? localEndpointDefault
+                      : next !== 'local' && previous.decisionProvider === 'local' ? (next === 'jev' ? 'https://api.typesafe.ai/v1/systemone' : defaults.decisionEndpoint)
+                      : previous.decisionEndpoint }));
+                }}>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="jev">jev (paid legacy)</option>
+                <option value="local">Julia-1 (local sidecar, offline)</option>
               </select></label>
               <p className="helper">{privacyFor(config.decisionProvider)}</p>
-              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder="https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash"
+              {config.decisionProvider === 'local' && <p className="helper">Download llama.cpp b11513 and ggml-org/Julia-1-GGUF, Julia-1-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>llama-server -m Julia-1-Q8_0.gguf --alias Julia-1-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline</code>. Keep the endpoint at {localEndpointDefault}. Downloads and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>}
+              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash'}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value })} /></label>
-              <label>Decision-engine key<input type="password" autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder="Leave blank to keep the saved key" /></label>
+              <label>Decision-engine key<input type="password" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
               <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
             </fieldset>
             <details><summary>Advanced local settings</summary>
@@ -470,7 +486,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', local: 'Local sidecar (Julia-1)', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -667,7 +683,7 @@ function EvaluationApp() {
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
     };
-    const retry = diagnostics.some(item => (item.id === 'jev' || item.id === 'clef-flash' || item.id === 'decision-engine') && item.status === 'unavailable')
+    const retry = diagnostics.some(item => (item.id === 'jev' || item.id === 'clef-flash' || item.id === 'local' || item.id === 'decision-engine') && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -871,7 +887,7 @@ function EvaluationApp() {
     }
   }
 
-   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'ready');
+   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
    const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const postgresReady = storageReady(diagnostics);

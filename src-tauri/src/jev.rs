@@ -34,12 +34,38 @@ impl Transport {
         } else {
             config.decision_provider.clone()
         };
-        let endpoint = if config.decision_endpoint.trim().is_empty() {
-            crate::setup::DECISION_ENDPOINT_JEV.into()
+        let endpoint = if config.decision_endpoint.trim().is_empty()
+            || (provider == crate::setup::DECISION_PROVIDER_LOCAL
+                && config.decision_endpoint.trim() == "local")
+        {
+            // The "local" shorthand and an empty endpoint resolve to the
+            // localhost sidecar default, never the hosted Jev path.
+            if provider == crate::setup::DECISION_PROVIDER_LOCAL {
+                crate::setup::DECISION_ENDPOINT_LOCAL.into()
+            } else {
+                crate::setup::DECISION_ENDPOINT_JEV.into()
+            }
         } else {
             config.decision_endpoint.clone()
         };
         Self { provider, endpoint }
+    }
+}
+
+/// Resolves the URL the local sidecar is actually contacted at. Only
+/// loopback endpoints are accepted so no career text can leave the device on
+/// this Provider; anything else fails closed before any byte is sent.
+fn local_endpoint(transport: &Transport) -> Result<String, &'static str> {
+    let configured = transport.endpoint.trim();
+    let url = if configured.is_empty() || configured == "local" {
+        crate::setup::DECISION_ENDPOINT_LOCAL
+    } else {
+        configured
+    };
+    if crate::setup::is_local_endpoint(url) {
+        Ok(url.into())
+    } else {
+        Err("unavailable")
     }
 }
 
@@ -61,12 +87,15 @@ fn resolve_key(provider: &str) -> Result<String, &'static str> {
 }
 
 /// Diagnostic slot per Provider. Jev keeps its `jev` slot; the free-tier
-/// hosted Provider reports as `clef-flash`; anything else is `decision-engine`.
+/// hosted Provider reports as `clef-flash`; the localhost sidecar reports as
+/// `local`; anything else is `decision-engine`.
 fn provider_id(provider: &str) -> &'static str {
     if provider == crate::setup::DECISION_PROVIDER_JEV {
         "jev"
     } else if provider == crate::setup::DECISION_PROVIDER_CLEF {
         "clef-flash"
+    } else if provider == crate::setup::DECISION_PROVIDER_LOCAL {
+        "local"
     } else {
         "decision-engine"
     }
@@ -296,6 +325,21 @@ async fn request(
 
 fn client() -> Result<reqwest::Client, &'static str> {
     reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "unavailable")
+}
+
+fn transport_client(transport: &Transport) -> Result<reqwest::Client, &'static str> {
+    if transport.provider != crate::setup::DECISION_PROVIDER_LOCAL {
+        return client();
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        // Pin localhost as well as accepting literal loopback IPs. Never use
+        // environment proxies or external DNS for local Career Materials.
+        .resolve("localhost", "127.0.0.1:0".parse().unwrap())
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -573,7 +617,14 @@ where
         } else {
             resolve_key(&transport.provider)?
         };
-        let client = client()?;
+        // The local sidecar only ever talks to localhost; off-device
+        // endpoints fail before any batch is sent.
+        let endpoint = if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL {
+            local_endpoint(transport)?
+        } else {
+            transport.endpoint.clone()
+        };
+        let client = transport_client(transport)?;
         let (chunks, unsupported) = evaluation::chunks(snapshots);
         let mut classes = BTreeMap::new();
         let mut matches = BTreeMap::new();
@@ -581,7 +632,7 @@ where
         if !requirements.is_empty() {
             let response = match decide_batched(
                 &client,
-                &transport.endpoint,
+                &endpoint,
                 &key,
                 &evaluation::classification(&requirements),
                 mode.as_deref(),
@@ -616,7 +667,7 @@ where
                 diagnostics.push(RunDiagnostic { stream: "qualification_profile", content: serde_json::to_vec(&batch.state["saved_qualifications"]).unwrap() });
             }
             if !batch.questions.is_empty() {
-                let response = match decide_batched(&client, &transport.endpoint, &key, &batch, mode.as_deref()).await
+                let response = match decide_batched(&client, &endpoint, &key, &batch, mode.as_deref()).await
                 {
                     Ok(response) => response,
                     Err((reason, raw)) => {
@@ -649,7 +700,7 @@ where
                     evaluation::qualification_verification(&requirements, &classes, remembered, &matches)
                 };
                 if batch.questions.is_empty() { continue; }
-                let response = decide_batched(&client, &transport.endpoint, &key, &batch, mode.as_deref()).await
+                let response = decide_batched(&client, &endpoint, &key, &batch, mode.as_deref()).await
                     .map_err(|(reason, raw)| {
                         if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: provider_id(&transport.provider), content: bytes }); }
                         reason
@@ -703,6 +754,16 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
     } else {
         String::new()
     };
+    // The local sidecar carries no key and only ever talks to localhost; an
+    // off-device endpoint fails before the connection check is sent.
+    let endpoint = if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL {
+        match local_endpoint(transport) {
+            Ok(url) => url,
+            Err(_) => return Diagnostic { id, status: "invalid", message: "The local sidecar endpoint must stay on this device: use a localhost URL (127.0.0.1, ::1, localhost) or \"local\"." },
+        }
+    } else {
+        transport.endpoint.clone()
+    };
     let batch = Batch {
         state: json!("connection check"),
         model: "jev-latest".into(),
@@ -711,21 +772,24 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
             Question::new(json!("Choose ready."), &[("ready", "Connection check")]),
         )]),
     };
-    let result = match client() {
-        Ok(client) => request(&client, &transport.endpoint, &key, &batch).await,
+    let result = match transport_client(transport) {
+        Ok(client) => request(&client, &endpoint, &key, &batch).await,
         Err(e) => Err((e, None)),
     };
     match result {
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
+        Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "ready", message: "Local sidecar is ready. Career Materials stay on this device; no career text leaves the machine." },
         Ok(_) => Diagnostic { id, status: "ready", message: "clef-flash authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_key", _)) => Diagnostic { id, status: "invalid", message: "clef-flash rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
+        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "invalid", message: "The local sidecar returned an incompatible structured contract. Use a sidecar exposing the SystemOne shape before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("quota_exhausted", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF => Diagnostic { id, status: "unavailable", message: "clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
         Err(("payment_required", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
+        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start it from the Settings hint and retry; jobFinder rechecks automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
     }
 }
@@ -1656,5 +1720,257 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real Julia-1 SystemOne server; see docs/local-sidecar.md"]
+    async fn real_local_sidecar_accepts_evaluation() {
+        let endpoint = std::env::var("JOBFINDER_LOCAL_TEST_ENDPOINT").unwrap();
+        let transport = Transport::from_config(&local_config(&endpoint));
+        let readiness = diagnostic_for(&transport).await;
+        assert_eq!(readiness.status, "ready", "{}", readiness.message);
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_transport(
+            &transport, "Required: Rust programming experience.",
+            &[Snapshot { position: 0, source_path: "cv.md".into(),
+                content: b"I have five years of Rust programming experience.".to_vec(),
+                byte_length: 49, modified_unix_ms: None }],
+            &BTreeMap::new(), None, receiver, |_| {}, None,
+        ).await;
+        assert_eq!(result.lifecycle, "completed", "{:?}", result.outcome);
+        assert!(result.report.is_some());
+        let expected_model = std::env::var("JOBFINDER_LOCAL_TEST_MODEL").unwrap();
+        assert_eq!(result.resolved_model.as_deref(), Some(expected_model.as_str()));
+        assert!(result.diagnostics.iter().any(|d| d.stream == "local"));
+        println!("real local Evaluation: model={:?}, lifecycle={}, report={:?}", result.resolved_model, result.lifecycle, result.report);
+    }
+
+    fn local_config(endpoint: &str) -> crate::setup::Config {
+        crate::setup::Config {
+            schema_version: 2,
+            repository: String::new(),
+            working_directory: String::new(),
+            career_material_paths: Vec::new(),
+            db_host: "127.0.0.1".into(),
+            db_port: 5432,
+            db_name: String::new(),
+            db_user: String::new(),
+            password_env: String::new(),
+            decision_provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+            decision_endpoint: endpoint.into(),
+        }
+    }
+
+    #[test]
+    fn local_transport_resolves_localhost_default_and_rejects_off_device_endpoints() {
+        for endpoint in ["local", ""] {
+            let transport = Transport::from_config(&local_config(endpoint));
+            assert_eq!(
+                transport.endpoint,
+                crate::setup::DECISION_ENDPOINT_LOCAL,
+                "local shorthand must resolve to the localhost sidecar default, not the hosted path"
+            );
+            assert!(local_endpoint(&transport).is_ok());
+        }
+        for endpoint in [
+            "http://127.0.0.1:8080/v1/systemone",
+            "http://localhost:8080/v1/systemone",
+            "http://[::1]:8080/v1/systemone",
+        ] {
+            let transport = Transport::from_config(&local_config(endpoint));
+            assert_eq!(transport.endpoint, endpoint);
+            assert!(local_endpoint(&transport).is_ok(), "loopback rejected: {endpoint}");
+        }
+        for endpoint in [
+            "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone",
+            "http://192.168.1.5:8080/v1/systemone",
+            "http://example.com/v1/systemone",
+        ] {
+            let transport = Transport {
+                provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+                endpoint: endpoint.into(),
+            };
+            assert!(local_endpoint(&transport).is_err(), "off-device accepted: {endpoint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_readiness_reports_local_privacy_after_connection_check_only() {
+        let ready = json!({"model": "Julia-1-local", "answers": {"check": {
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+        }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
+        let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+            endpoint: url,
+        })
+        .await;
+        assert_eq!((check.id, check.status), ("local", "ready"));
+        assert!(
+            check.message.contains("stay on this device") || check.message.contains("leaves the machine"),
+            "local-only privacy hidden: {}",
+            check.message
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.contains("connection check"), "readiness sent no check string: {body}");
+        assert!(!body.contains("career") && !body.contains("snapshot"), "readiness leaked career text: {body}");
+        // Off-device endpoints fail closed before any byte is sent.
+        let blocked = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+            endpoint: "http://192.168.1.5:8080/v1/systemone".into(),
+        })
+        .await;
+        assert_ne!(blocked.status, "ready");
+        assert!(!blocked.message.contains("192.168"));
+    }
+
+    /// Loopback HTTP contract fixture, not real Julia inference.
+    async fn local_contract_fixture() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            loop {
+                let accepted =
+                    tokio::time::timeout(Duration::from_secs(1), listener.accept()).await;
+                let (mut socket, _) = match accepted {
+                    Ok(Ok(pair)) => pair,
+                    _ => break,
+                };
+                let mut bytes = Vec::new();
+                loop {
+                    let mut buffer = [0; 8192];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if bytes.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8(bytes).unwrap();
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let batch: Value = serde_json::from_str(body).unwrap();
+                let answers: serde_json::Map<String, Value> = batch["questions"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, question)| {
+                        let criteria: Vec<String> = question["criteria"]
+                            .as_object()
+                            .unwrap()
+                            .keys()
+                            .cloned()
+                            .collect();
+                        let choice = ["must_have", "meets", "covered", "applies", "equivalent", "unknown"]
+                            .into_iter()
+                            .find(|want| criteria.contains(&want.to_string()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| criteria.iter().min().unwrap().clone());
+                        let probabilities: serde_json::Map<String, Value> = criteria
+                            .iter()
+                            .map(|key| {
+                                (key.clone(), json!(if key == &choice { 1.0 } else { 0.0 }))
+                            })
+                            .collect();
+                        (
+                            id.clone(),
+                            json!({"type": "choice", "choice": choice,
+                                "probabilities": probabilities, "confidence": 1.0}),
+                        )
+                    })
+                    .collect();
+                requests.push(text);
+                let response = json!({"model": "Julia-1-local", "answers": answers,
+                    "usage": {"input_tokens": 12, "output_tokens": 4}})
+                .to_string();
+                let header = format!(
+                    "HTTP/1.1 200 Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            requests
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn local_contract_fixture_stamps_returned_identity_and_never_leaves_loopback() {
+        let snapshots = [Snapshot {
+            position: 0,
+            source_path: "cv.md".into(),
+            content: b"Built Rust systems".to_vec(),
+            byte_length: 18,
+            modified_unix_ms: None,
+        }];
+        let (url, server) = local_contract_fixture().await;
+        let (_sender, receiver) = watch::channel(false);
+        let result = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+                endpoint: url,
+            },
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            None,
+        )
+        .await;
+        assert_eq!(result.lifecycle, "completed");
+        assert_eq!(result.resolved_model.as_deref(), Some("Julia-1-local"));
+        let streams = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.stream != "requirement_filter"
+                    && diagnostic.stream != "qualification_profile"
+            })
+            .map(|diagnostic| diagnostic.stream)
+            .collect::<Vec<_>>();
+        assert!(!streams.is_empty());
+        assert!(
+            streams.iter().all(|stream| *stream == "local"),
+            "local streams mislabeled: {streams:?}"
+        );
+        let requests = server.await.unwrap();
+        assert!(!requests.is_empty(), "sidecar received no batches");
+        // An off-device endpoint fails before any batch is sent.
+        let (_sender, receiver) = watch::channel(false);
+        let blocked = evaluate_with_transport(
+            &Transport {
+                provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
+                endpoint: "http://192.168.1.5:8080/v1/systemone".into(),
+            },
+            "Rust systems",
+            &snapshots,
+            &BTreeMap::new(),
+            None,
+            receiver,
+            |_| {},
+            None,
+        )
+        .await;
+        assert_eq!(blocked.lifecycle, "failed");
+        assert!(
+            blocked.diagnostics.iter().all(|diagnostic| diagnostic.stream == "requirement_filter"),
+            "off-device endpoint sent batches before failing"
+        );
     }
 }
