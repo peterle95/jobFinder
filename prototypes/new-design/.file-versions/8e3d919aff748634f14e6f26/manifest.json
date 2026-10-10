@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 2,
+  "fileName": "evaluation-start.html",
+  "currentVersionId": "a6083040-44f0-4e93-adc8-3b53a028df49",
+  "entries": [
+    {
+      "id": "ec32ca8c-cb57-4fa9-87cd-618fc8fae24b",
+      "fileName": "evaluation-start.html",
+      "version": 1,
+      "label": "Version 1",
+      "createdAt": 1791184262524,
+      "source": "ai",
+      "prompt": "Continue from the stopped or incomplete turn. Read the conversation, current project files, and any visible errors, then take the next concrete step. If a primary artifact already exists, update it in place; otherwise create the missing primary artifact and summarize what changed.",
+      "size": 8978,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0001-ec32ca8c-cb57-4fa9-87cd-618fc8fae24b.html",
+      "promptSource": "message",
+      "contentDigest": "070453f5989f1c502df6814521d5117e3def2d3248cc0302528bd0322777c5a3"
+    },
+    {
+      "id": "0f7dc0e7-0945-47d0-bd88-94dfc2d53d7a",
+      "fileName": "evaluation-start.html",
+      "version": 2,
+      "label": "Apply Content",
+      "createdAt": 1791186428315,
+      "source": "manual",
+      "prompt": null,
+      "size": 8959,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0002-0f7dc0e7-0945-47d0-bd88-94dfc2d53d7a.html",
+      "promptSource": "manual",
+      "contentDigest": "755ca701c63e06317e3d12d6044269055f0653dbfd90ea9452a46e05a6d8b25e"
+    },
+    {
+      "id": "1adf1e85-5b34-417e-a08c-4de76500f7e7",
+      "fileName": "evaluation-start.html",
+      "version": 3,
+      "label": "Apply Content",
+      "createdAt": 1791186443124,
+      "source": "manual",
+      "prompt": null,
+      "size": 8882,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0003-1adf1e85-5b34-417e-a08c-4de76500f7e7.html",
+      "promptSource": "manual",
+      "contentDigest": "1265880d5d4753df762826a63dbe2906fedafd57f91b8d6479b232d442d53e80"
+    },
+    {
+      "id": "a6083040-44f0-4e93-adc8-3b53a028df49",
+      "fileName": "evaluation-start.html",
+      "version": 4,
+      "label": "Delete element",
+      "createdAt": 1791186455803,
+      "source": "manual",
+      "prompt": null,
+      "size": 8838,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0004-a6083040-44f0-4e93-adc8-3b53a028df49.html",
+      "contentDigest": "f9ca981eb90c8c62e410f3e8c3d84a4c307fa896c6542bf7b972f2659090f84b",
+      "promptSource": "manual"
+    }
+  ]
+}

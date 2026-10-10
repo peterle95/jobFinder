@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "kind": "html",
+  "title": "evaluation-start.html",
+  "entry": "evaluation-start.html",
+  "renderer": "html",
+  "status": "complete",
+  "exports": [
+    "html",
+    "pdf",
+    "zip"
+  ],
+  "createdAt": "2026-10-05T07:10:20.836Z",
+  "updatedAt": "2026-10-05T07:47:35.605Z",
+  "metadata": {
+    "inferred": true,
+    "reconciled": true
+  }
+}

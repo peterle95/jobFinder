@@ -204,7 +204,8 @@ impl<'a> CommandStore<'a> {
             evaluation_id: id.into(), prior_run_id: Some(prior_id.into()),
             prompt: format!("Recalculate Run {prior_id} from user confirmations; retain weights and use the existing score aggregation."),
             prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
-            model: "jobfinder.local".into(), effort: "user-confirmation".into(), lifecycle: "completed".into(),
+            model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
+            effort: "user-confirmation".into(), lifecycle: "completed".into(),
             diagnostics: vec![DiagnosticInput { kind: "confirmations".into(), content: serde_json::to_vec(confirmations).unwrap() }],
         };
         append_session(&mut data, request, Some(("accepted", Some(report))))?;
@@ -237,6 +238,16 @@ fn append_session(
         ));
     }
     let now = timestamp();
+    let provider = if request.provider.trim().is_empty() {
+        "jev".into()
+    } else {
+        request.provider.clone()
+    };
+    let endpoint = if request.endpoint.trim().is_empty() {
+        "https://api.typesafe.ai/v1/systemone".into()
+    } else {
+        request.endpoint.clone()
+    };
     let run = Run {
         id: session_id()?,
         prior_run_id: request.prior_run_id,
@@ -244,6 +255,8 @@ fn append_session(
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,
         model: request.model,
+        provider,
+        endpoint,
         effort: request.effort,
         started_at: (request.lifecycle != "queued").then(|| now.clone()),
         finished_at: matches!(

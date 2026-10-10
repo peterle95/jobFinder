@@ -15,6 +15,9 @@ pub(crate) fn fixture(root: &Path) -> Config {
         db_name: "disposable".into(),
         db_user: "test_user".into(),
         password_env: String::new(),
+        decision_provider: super::default_decision_provider(),
+        decision_endpoint: super::default_decision_endpoint(),
+        community_consent_endpoint: None,
     }
 }
 
@@ -30,6 +33,135 @@ pub(crate) fn junction(link: &Path, target: &Path) {
         status.success(),
         "Creating disposable local junction failed"
     );
+}
+
+#[test]
+fn new_users_start_on_jev_without_an_account_placeholder() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let defaults = store.defaults();
+    assert_eq!(defaults.decision_provider, super::DECISION_PROVIDER_JEV);
+    assert_eq!(defaults.decision_endpoint, super::DECISION_ENDPOINT_JEV);
+    assert!(!defaults.decision_endpoint.contains("ACCOUNT_ID"));
+    assert!(super::provider_privacy(&defaults.decision_provider).contains("leave the device"));
+    // Saved Jev configurations keep working unchanged.
+    assert_eq!(super::default_decision_provider(), "jev");
+}
+
+#[test]
+fn remote_plaintext_endpoints_cannot_be_saved_or_loaded() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = fs::read(store.directory.join("config.json")).unwrap();
+    for provider in [DECISION_PROVIDER_JEV, DECISION_PROVIDER_CLEF, DECISION_PROVIDER_LAYA, "custom"] {
+        for endpoint in ["http://example.com/v1/systemone", "http://192.168.1.5:8080/v1/systemone", "http://localhost.example/v1/systemone"] {
+            config.decision_provider = provider.into();
+            config.decision_endpoint = endpoint.into();
+            config.community_consent_endpoint = Some(endpoint.into());
+            assert_eq!(store.save(&config).status, "invalid", "accepted {provider}: {endpoint}");
+            assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), saved);
+        }
+    }
+    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(store.load().config.is_none(), "manually edited plaintext settings must fail closed");
+}
+
+#[test]
+fn https_and_loopback_http_endpoints_remain_supported() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    for endpoint in ["https://example.com/v1/systemone", "http://127.0.0.1:8080/v1/systemone", "http://[::1]:8080/v1/systemone", "http://localhost:8080/v1/systemone"] {
+        config.decision_endpoint = endpoint.into();
+        assert_eq!(store.save(&config).status, "ready", "rejected {endpoint}");
+        assert_eq!(store.load().config.unwrap().decision_endpoint, endpoint);
+    }
+}
+
+#[test]
+fn decision_engine_transport_defaults_to_jev_alongside_the_hardcoded_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let config = fixture(temp.path());
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = serde_json::to_value(store.load().config.unwrap()).unwrap();
+    assert_eq!(saved["decisionProvider"], serde_json::json!("jev"));
+    assert_eq!(
+        saved["decisionEndpoint"],
+        serde_json::json!("https://api.typesafe.ai/v1/systemone")
+    );
+}
+
+#[test]
+fn local_decision_endpoint_saves_for_on_device_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.decision_provider = "local".into();
+    config.decision_endpoint = "local".into();
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = store.load().config.unwrap();
+    assert_eq!(saved.decision_provider, "local");
+    assert_eq!(saved.decision_endpoint, "local");
+}
+
+#[test]
+fn community_endpoint_discloses_storage_and_saves() {
+    let privacy = super::provider_privacy(super::DECISION_PROVIDER_LAYA);
+    assert!(privacy.contains("stor"), "community privacy must disclose storage: {privacy}");
+    assert!(privacy.contains("rate-limit"), "community privacy must disclose per-IP rate limiting: {privacy}");
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    config.decision_provider = super::DECISION_PROVIDER_LAYA.into();
+    config.decision_endpoint = super::DECISION_ENDPOINT_LAYA.into();
+    assert_eq!(store.save(&config).status, "invalid");
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(store.load().config.is_none(), "manually seeded legacy community config must fail closed");
+    config.community_consent_endpoint = Some(config.decision_endpoint.clone());
+    assert_eq!(store.save(&config).status, "ready");
+    let saved = store.load().config.unwrap();
+    assert_eq!(saved.decision_provider, super::DECISION_PROVIDER_LAYA);
+    assert_eq!(saved.decision_endpoint, super::DECISION_ENDPOINT_LAYA);
+    assert_eq!(saved.community_consent_endpoint, config.community_consent_endpoint);
+    let saved_bytes = fs::read(store.directory.join("config.json")).unwrap();
+    config.decision_endpoint = "https://another-community.example/v1/systemone".into();
+    assert_eq!(store.save(&config).status, "invalid", "consent must bind to the recipient");
+    assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), saved_bytes);
+    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(store.load().config.is_none(), "load must reject a changed recipient too");
+    config.decision_provider = "jev".into();
+    config.decision_endpoint = "https://API.LAYA.COMMUNITY:443/v1/systemone".into();
+    config.community_consent_endpoint = None;
+    assert_eq!(store.save(&config).status, "invalid", "URL spelling/provider label cannot bypass community consent");
+}
+
+#[test]
+fn local_provider_defaults_to_localhost_and_rejects_off_device_endpoints() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    // An empty endpoint backfills to the localhost sidecar default, never the hosted path.
+    let mut config = fixture(temp.path());
+    config.decision_provider = super::DECISION_PROVIDER_LOCAL.into();
+    config.decision_endpoint.clear();
+    assert_eq!(store.save(&config).status, "ready");
+    assert_eq!(store.load().config.unwrap().decision_endpoint, super::DECISION_ENDPOINT_LOCAL);
+    // Off-device endpoints fail closed so career text cannot leave the machine.
+    for endpoint in [
+        "https://example.com/v1/systemone",
+        "http://192.168.1.5:8080/v1/systemone",
+    ] {
+        let mut off_device = config.clone();
+        off_device.decision_endpoint = endpoint.into();
+        assert_eq!(store.save(&off_device).status, "invalid", "accepted {endpoint}");
+    }
+    // Loopback URLs still save.
+    let mut loopback = config.clone();
+    loopback.decision_endpoint = "http://localhost:8080/v1/systemone".into();
+    assert_eq!(store.save(&loopback).status, "ready");
 }
 
 #[test]

@@ -6,7 +6,7 @@ import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
-const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user' };
+const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', decisionProvider: 'clef-flash', decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash' };
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
@@ -17,6 +17,7 @@ const checks: Diagnostic[] = [missing,
 let persisted: Config | null;
 
 beforeEach(() => {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   persisted = null;
   vi.mocked(isTauri).mockReturnValue(true);
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -27,7 +28,7 @@ beforeEach(() => {
     throw new Error('Unexpected command');
   });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); window.location.hash = ''; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); window.location.hash = ''; });
 
 async function openEvaluationInMain(evaluationId: string) {
   const call = await waitFor(() => {
@@ -38,12 +39,24 @@ async function openEvaluationInMain(evaluationId: string) {
   call[1]({ payload: { evaluation_id: evaluationId } });
 }
 
+async function openEvidence(title: string) {
+  const back = screen.queryByRole('link', { name: '← All requirements' });
+  if (back) fireEvent.click(back);
+  const overview = await screen.findByRole('main', { name: 'Accepted report' });
+  const breakdown = within(overview).queryByRole('link', { name: /Requirements & why they match/ });
+  if (breakdown) fireEvent.click(breakdown);
+  const row = (await screen.findByText(title, { selector: '.title' })).closest('details')!;
+  if (!row.open) fireEvent.click(row.querySelector('summary')!);
+  fireEvent.click(within(row).getByRole('link', { name: /Review .*evidence/ }));
+  return (await screen.findByRole('heading', { name: title })).closest('section')!;
+}
+
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
   window.location.hash = '#/settings';
   let provisioned = false;
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
-    if (command === 'save_jev_key') return { id: 'jev', status: 'ready', message: 'Key saved.' };
+    if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Key saved.' };
     if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
     if (command === 'run_diagnostics') return checks.map(check => check.id === 'postgres' && provisioned ? { ...check, status: 'ready' } : check);
     if (command === 'provision_database') { provisioned = true; return { id: 'migrations', status: 'ready', message: 'Database ready.' }; }
@@ -54,12 +67,12 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
-  fireEvent.change(screen.getByLabelText('Jev API key'), { target: { value: 'JEV-SECRET' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'JEV-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('One-time PostgreSQL setup');
-  expect(invoke).toHaveBeenCalledWith('save_jev_key', { key: 'JEV-SECRET' });
+  expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'JEV-SECRET' });
   expect(invoke).toHaveBeenCalledWith('save_config', { config });
-  expect((screen.getByLabelText('Jev API key') as HTMLInputElement).value).toBe('');
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
   fireEvent.change(screen.getByLabelText('Administrator password'), { target: { value: 'ADMIN-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create local database' }));
   await screen.findByText('Database ready.');
@@ -67,6 +80,201 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   await waitFor(() => expect(screen.queryByLabelText('Administrator password')).toBeNull());
   expect(JSON.stringify(persisted)).not.toContain('SECRET');
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('new users start on Jev and can explicitly configure the free-tier Provider', async () => {
+  window.location.hash = '#/settings';
+  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/clef-flash';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    // Omit backend defaults to exercise the frontend first-run fallback too.
+    if (command === 'load_config') return { config: persisted, diagnostic: missing };
+    if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Decision-engine key saved in the OS credential manager.' };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  expect(provider.value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  fireEvent.change(provider, { target: { value: 'clef-flash' } });
+  expect(provider.value).toBe('clef-flash');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('ACCOUNT_ID');
+  expect(screen.getByText(/Replace ACCOUNT_ID/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: clefEndpoint } });
+  expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'CLEF-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'CLEF-SECRET' });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'clef-flash', decisionEndpoint: clefEndpoint }) });
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
+  expect(document.body.textContent).not.toContain('SECRET');
+  fireEvent.change(provider, { target: { value: 'jev' } });
+  expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' }) }));
+});
+
+test('community option shows stored-data warning; declining keeps current Provider with no side effects', async () => {
+  window.location.hash = '#/settings';
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  expect(provider.value).toBe('clef-flash');
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  expect(await screen.findByText(/may be stored/i)).toBeTruthy();
+  expect(provider.value).toBe('clef-flash');
+  expect(endpoint.value).not.toBe(layaEndpoint);
+  fireEvent.click(screen.getByRole('button', { name: /not now|decline/i }));
+  await waitFor(() => expect(screen.queryByText(/may be stored/i)).toBeNull());
+  expect(provider.value).toBe('clef-flash');
+  expect(endpoint.value).not.toBe(layaEndpoint);
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('accepting the community warning selects laya and retains the warning on its Run', async () => {
+  window.location.hash = '#/settings';
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  await screen.findByText(/may be stored/i);
+  fireEvent.click(screen.getByRole('button', { name: /accept|use community/i }));
+  await waitFor(() => expect(provider.value).toBe('laya'));
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(layaEndpoint);
+  expect(screen.getByText(/may be stored/i)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+});
+
+test('hosted switching binds a newly entered Jev secret to Jev and restores only its saved custom recipient', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' };
+  const baseInvoke = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => command === 'save_decision_key'
+    ? { id: 'jev', status: 'ready', message: 'Key saved.' } : baseInvoke(command, args));
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider');
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(provider, { target: { value: 'clef-flash' } });
+  expect(endpoint.value).toBe(config.decisionEndpoint);
+  fireEvent.change(endpoint, { target: { value: 'https://clef.example/v1/systemone' } });
+  fireEvent.change(provider, { target: { value: 'jev' } });
+  expect(endpoint.value).toBe('https://jev.example/v1/systemone');
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'NEW-JEV-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'jev', key: 'NEW-JEV-SECRET' }));
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' }) });
+});
+
+test('community acceptance persists its recipient and a changed endpoint needs new consent before save', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config };
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'laya' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(persisted).toEqual(expect.objectContaining({
+    decisionProvider: 'laya', communityConsentEndpoint: 'https://api.laya.community/v1/systemone',
+  })));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
+  vi.mocked(invoke).mockClear();
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(endpoint, { target: { value: 'https://community.example/v1/systemone' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
+  expect(warning.textContent).toContain('https://community.example/v1/systemone');
+  fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
+  expect(endpoint.value).toBe('https://community.example/v1/systemone');
+  expect(persisted?.decisionEndpoint).toBe('https://api.laya.community/v1/systemone');
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(persisted?.communityConsentEndpoint).toBe('https://community.example/v1/systemone'));
+});
+
+test('a relabeled community recipient cannot save or submit a key without acceptance', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'jev' };
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  fireEvent.change(endpoint, { target: { value: 'https://API.LAYA.COMMUNITY.:443/v1/systemone' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'UNSENT-SECRET' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
+  fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
+  expect(endpoint.value).toBe('https://API.LAYA.COMMUNITY.:443/v1/systemone');
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('UNSENT-SECRET');
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('laya run exposes its raw response and stored-data warning under Technical details', async () => {
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  const raw = JSON.stringify({ model: 'laya-1', answers: {} });
+  const evaluation = { id: '9', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '9', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'laya-1',
+      provider: 'laya', endpoint: layaEndpoint, effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'laya', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('9');
+  await screen.findByText('Technical details');
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('laya diagnostic')).textContent).toBe(raw);
+  expect(screen.getByText(layaEndpoint)).toBeTruthy();
+  expect(screen.getByText(/may be stored/i)).toBeTruthy();
+});
+
+test('a ready free-tier Provider unlocks Evaluation start without Jev', async () => {
+  const ready: Diagnostic[] = [{ ...missing, status: 'ready' },
+    { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
+    { id: 'jev', status: 'missing', message: 'Enter your Jev API key in setup.' },
+    { id: 'clef-flash', status: 'ready', message: 'clef-flash authenticated successfully.' },
+    { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
+    { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
+  ];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return ready;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
@@ -82,6 +290,7 @@ test('launches the production setup shell and shows actionable first-run diagnos
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
+  const expectedSaved = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
@@ -91,16 +300,18 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   fireEvent.change(screen.getByLabelText('User'), { target: { value: config.dbUser } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
-  expect(invoke).toHaveBeenCalledWith('save_config', { config });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expectedSaved });
   view.unmount();
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
     if (command === 'list_remembered_qualifications') return [];
     return checks;
   });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
   await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
@@ -283,9 +494,10 @@ test.each([
   });
   render(<App />);
   await openEvaluationInMain('1');
+  await openEvidence(title);
   await screen.findByText('suggested from memory — confirm');
-  expect(screen.getByText('german b2')).toBeTruthy();
-  expect(screen.getByText('unknown', { exact: true })).toBeTruthy();
+  expect(screen.getByText(/Remembered statement: german b2/)).toBeTruthy();
+  expect(screen.getByText('Unknown', { exact: true })).toBeTruthy();
   expect(screen.queryByText('remembered', { exact: true })).toBeNull();
   const suggestion = within(screen.getByRole('group', { name: `Suggested from memory: ${title}` }));
   fireEvent.click(suggestion.getByRole('button', { name: `Confirm: ${label}` }));
@@ -294,7 +506,7 @@ test.each([
   expect(invoke).not.toHaveBeenCalledWith('remember_qualification', expect.anything());
   fireEvent.click(suggestion.getByRole('button', { name: 'Undo' }));
   expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
-  const uncertainty = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const uncertainty = within(screen.getByRole('group', { name: `Review saved match: ${title}` }));
   fireEvent.click(uncertainty.getByRole('button', { name: label }));
   expect(suggestion.getByRole('button', { name: `Confirm: ${label}` }).getAttribute('aria-pressed')).toBe('true');
   expect(uncertainty.getByRole('button', { name: label }).getAttribute('aria-pressed')).toBe('true');
@@ -362,9 +574,10 @@ test('confirmations share pending choices, undo, survive save failure, and recal
     { criterionIndex: 0, verdict: 'have' }, { criterionIndex: 1, verdict: 'have_not' },
   ] });
   expect(screen.getByText('Partial match')).toBeTruthy();
-  expect(screen.getAllByText('confirmed by you')).toHaveLength(2);
   expect(within(screen.getByRole('heading', { name: /Run 2/ }).closest('li')!).getByText('recalculates Run 1')).toBeTruthy();
   expect(screen.queryByText(/Pending:/)).toBeNull();
+  expect(within(await openEvidence('German B2')).getByText('confirmed by you')).toBeTruthy();
+  expect(within(await openEvidence('Rust systems')).getByText('confirmed by you')).toBeTruthy();
   expect(report.criteria[0].status).toBe('unknown');
 });
 
@@ -382,10 +595,18 @@ test('pending confirmations reset when another Evaluation is selected', async ()
   await openEvaluationInMain('1');
   fireEvent.click(await screen.findByRole('button', { name: 'I have this' }));
   expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  const evidence = within(await openEvidence('German B2'));
+  expect(evidence.getByRole('button', { name: 'I have this' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(screen.getByRole('link', { name: '← All requirements' }));
+  fireEvent.click(screen.getByRole('link', { name: '← Evaluation overview' }));
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
   await openEvaluationInMain('2');
   await screen.findByText(/Evaluation accepted. Its frozen inputs/);
   expect(screen.queryByText('Pending: I have this')).toBeNull();
   expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('link', { name: 'New evaluation' }));
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
+  expect((screen.getByRole('textbox', { name: 'Job posting' }) as HTMLTextAreaElement).value).toBe('');
 });
 
 test('a stale Evaluation load never overwrites a newer selection', async () => {
@@ -440,24 +661,28 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
   expect(screen.queryByText('Job posting')).toBeNull();
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   expect(screen.queryByText(/Uses the saved source boundary only/)).toBeNull();
   const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
   expect(start.disabled).toBe(true);
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Senior engineer posting' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
   expect(start.disabled).toBe(false);
   fireEvent.click(start);
   expect(await screen.findByText('Strong match')).toBeTruthy();
+  await openEvidence('Relevant experience');
   expect(screen.getByRole('heading', { name: 'Relevant experience' })).toBeTruthy();
-  expect(screen.getByText('100%').parentElement?.textContent).toBe('100% of overall score');
+  expect(screen.getByText(/Requirement 01 · 100% of overall score/)).toBeTruthy();
   expect(screen.getByText(/frozen source supports/)).toBeTruthy();
   expect(screen.getAllByText('Frozen excerpt.').length).toBe(2);
   expect(screen.getByText('Read-only copies held in memory for this session only.')).toBeTruthy();
   expect(screen.getByText(/Session work is discarded on restart\./)).toBeTruthy();
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('link', { name: '← All requirements' }));
+  fireEvent.click(screen.getByRole('link', { name: '← Evaluation overview' }));
+  expect(screen.getByText('Evaluation · Run session-run-1')).toBeTruthy();
+  expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('start_evaluation', {
       posting: 'Senior engineer posting', paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
@@ -467,7 +692,8 @@ test('submits a full session report without Postgres, keeps provenance on retry,
       evaluation_id: 'session-evaluation', prior_run_id: 'session-run-1', timeout_ms: null, on_event: {},
     }));
     expect(await screen.findByText(/retries Run session-run-1/)).toBeTruthy();
-    expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-1 completed - fake-jev/)).toBeTruthy();
+    expect(screen.getByText('Evaluation · Run session-run-1')).toBeTruthy();
+    expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
     expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByRole('button', { name: 'Generate CV' }).title).toBe('Connect OpenCode to generate documents');
@@ -480,12 +706,13 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
     expect(screen.getByText('Strong match')).toBeTruthy();
+    await openEvidence('Relevant experience');
     expect(screen.getAllByText('Frozen excerpt.')).toHaveLength(2);
 
     view.unmount();
     render(<App />);
     await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
-    expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+    expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
     expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('');
     fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
     await screen.findByText(/No Evaluations saved yet/);
@@ -513,14 +740,18 @@ test('explains requirement weights and verdicts with readable previews and intac
   });
   render(<App />);
   await openEvaluationInMain('1');
-  await screen.findByText(/Requirements & why they match/);
-  const row = (title: string) => screen.getByRole('heading', { name: title }).closest('li')!;
-  const meets = row(titles[0]);
-  expect(within(meets).getByText('19%').parentElement?.textContent).toBe('19% of overall score');
-  const outer = meets.querySelector(':scope > details') as HTMLDetailsElement;
-  expect(outer.open).toBe(false);
-  fireEvent.click(meets.querySelector(':scope > details > summary') as HTMLElement);
-  expect(outer.open).toBe(true);
+  fireEvent.click(await screen.findByRole('link', { name: /Requirements & why they match/ }));
+  const filters = within(screen.getByRole('group', { name: 'Filter requirement results' }));
+  for (const name of ['All · 6', 'Partial · 2', 'Meets · 1', 'Unknown · 1', 'Misses · 1', 'Conflicts · 1']) expect(filters.getByRole('button', { name })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Expand all shown' }));
+  expect(document.querySelectorAll('.row[open]')).toHaveLength(6);
+  fireEvent.click(filters.getByRole('button', { name: 'Unknown · 1' }));
+  expect(document.querySelectorAll('.row:not([hidden])')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Collapse all shown' }));
+  expect(document.querySelectorAll('.row[open]')).toHaveLength(5);
+  fireEvent.click(filters.getByRole('button', { name: 'All · 6' }));
+  const meets = await openEvidence(titles[0]);
+  expect(within(meets).getByText('Requirement 01 · 19% of overall score')).toBeTruthy();
   expect(within(meets).getByText('19 / 19 possible points')).toBeTruthy();
   expect(within(meets).getByText(/meet the whole requirement/)).toBeTruthy();
   expect(meets.querySelector('blockquote')?.textContent).toBe('Built TypeScript and React interfaces.');
@@ -532,17 +763,19 @@ test('explains requirement weights and verdicts with readable previews and intac
   expect(details.open).toBe(true);
   expect(details.querySelector('blockquote')?.textContent).toBe(excerpt);
   expect(within(details).getByText(config.careerMaterialPaths[0])).toBeTruthy();
-  const partial = row(titles[1]);
+  const partial = await openEvidence(titles[1]);
   expect(within(partial).getByText('9.5 / 19 possible points')).toBeTruthy();
   expect(within(partial).getByText(/insufficient to confirm the whole requirement/)).toBeTruthy();
   expect(partial.querySelector('blockquote')?.textContent).toBe('Integrated RESTful APIs with Node.js.No distributed systems experience.');
-  expect(within(row(titles[2])).getByText(/Missing information alone does not count as a failure/)).toBeTruthy();
-  expect(row(titles[2]).querySelector('blockquote')?.textContent).toBe('No distributed systems experience.');
-  expect(within(row(titles[3])).getByText(/This does not mean you lack the qualification/)).toBeTruthy();
-  expect(row(titles[3]).querySelector('blockquote')).toBeNull();
-  expect(within(row(titles[4])).getByText(/contradictory evidence/)).toBeTruthy();
-  for (const title of titles.slice(2)) expect(within(row(title)).getByText('0 / 20 possible points')).toBeTruthy();
-  const external = row('Accessible interfaces');
+  const misses = await openEvidence(titles[2]);
+  expect(within(misses).getByText(/Missing information alone does not count as a failure/)).toBeTruthy();
+  expect(misses.querySelector('blockquote')?.textContent).toBe('No distributed systems experience.');
+  const unknown = await openEvidence(titles[3]);
+  expect(within(unknown).getByText(/This does not mean you lack the qualification/)).toBeTruthy();
+  expect(unknown.querySelector('blockquote')).toBeNull();
+  expect(within(await openEvidence(titles[4])).getByText(/contradictory evidence/)).toBeTruthy();
+  for (const title of titles.slice(2)) expect(within(await openEvidence(title)).getByText('0 / 20 possible points')).toBeTruthy();
+  const external = await openEvidence('Accessible interfaces');
   expect(within(external).getByText(/Source passage preview/)).toBeTruthy();
   expect(within(external).getByText(/The portfolio shows related work/)).toBeTruthy();
   expect(within(external).getByRole('link').getAttribute('href')).toBe('https://example.com');
@@ -561,11 +794,12 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('27');
+  await openEvidence('German B2');
   expect(await screen.findByText('Saved correction')).toBeTruthy();
   expect(screen.queryByText(/V1|V2/)).toBeNull();
-  expect(screen.getByText('meets')).toBeTruthy();
+  expect(screen.getByText('Meets')).toBeTruthy();
   expect(screen.queryByText(/Unknown: no supporting excerpt/)).toBeNull();
 });
 
@@ -595,10 +829,8 @@ test.each([
   });
   render(<App />);
   await openEvaluationInMain('27');
-  fireEvent.click(await screen.findByText(/Requirements & why they match/));
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
-  fireEvent.click(row.querySelector('summary')!);
-  const controls = within(screen.getByRole('group', { name: `Uncertainty: ${title}` }));
+  const row = await openEvidence(title);
+  const controls = within(screen.getByRole('group', { name: `Review saved match: ${title}` }));
   const confirm = controls.getByRole('button', { name: "I don't have this" });
   await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(confirm);
@@ -614,7 +846,7 @@ test.each([
   expect(panel.getByText('german b2')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
-  expect(within(screen.getByRole('group', { name: `Uncertainty: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
+  expect(within(screen.getByRole('group', { name: `Review saved match: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
   expect(JSON.stringify(evaluation)).toBe(original);
   expect(invoke).not.toHaveBeenCalledWith('delete_remembered_qualification', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
@@ -637,16 +869,16 @@ test('shows the original saved correction behind a semantic match and allows a p
   });
   render(<App />);
   await openEvaluationInMain('27');
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  const row = await openEvidence(title);
   expect(within(row).getByText('Saved correction')).toBeTruthy();
-  expect(within(row).getByText(statement)).toBeTruthy();
+  expect(within(row).getByRole('button', { name: `“${statement}”` })).toBeTruthy();
   expect(within(row).getByText(/wording differs/)).toBeTruthy();
   expect(within(row).getByText(/Equivalent meaning/)).toBeTruthy();
   expect(within(row).queryByText('CV / career materials')).toBeNull();
   const controls = within(row).getByRole('group', { name: `Review saved match: ${title}` });
   fireEvent.click(within(controls).getByRole('button', { name: "I don't have this" }));
   expect(within(controls).getByText("Pending: I don't have this")).toBeTruthy();
-  expect(within(row).getByText('meets')).toBeTruthy();
+  expect(within(row).getByText('Meets')).toBeTruthy();
   fireEvent.click(within(controls).getByRole('button', { name: 'Undo' }));
   expect(within(controls).queryByText(/Pending:/)).toBeNull();
 });
@@ -668,7 +900,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
@@ -749,7 +981,7 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('2');
   await screen.findByText('The saved requirement filter could not be displayed.');
   expect(screen.queryByText(raw)).toBeNull();
@@ -763,6 +995,110 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
   await waitFor(() => expect(screen.queryByText(raw)).toBeNull());
 });
 
+test('clef run exposes its raw response under Technical details', async () => {
+  const raw = JSON.stringify({ model: 'clef-flash-1', answers: {} });
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'clef-flash-1',
+      provider: 'clef-flash', endpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone', effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'clef-flash', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  await screen.findByText('Technical details');
+  expect(screen.queryByText(raw)).toBeNull();
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('clef-flash diagnostic')).textContent).toBe(raw);
+});
+
+test('run history shows decision-engine identity with Jev fallbacks for legacy runs', async () => {
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'failed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [
+      { id: '3', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'clef-flash-1',
+        provider: 'clef-flash', endpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/v1/systemone', effort: 'structured-decision', diagnostics: [] },
+      { id: '2', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev-1.13.0',
+        provider: 'custom', endpoint: 'http://127.0.0.1:9/v1/systemone', effort: 'structured-decision', diagnostics: [] },
+      { id: '1', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'jev',
+        effort: 'structured-decision', diagnostics: [] },
+    ] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  const toggles = await screen.findAllByText('Technical details');
+  expect(toggles).toHaveLength(3);
+  toggles.forEach(toggle => fireEvent.click(toggle));
+  expect(await screen.findByText('http://127.0.0.1:9/v1/systemone')).toBeTruthy();
+  expect(screen.getByText('custom')).toBeTruthy();
+  expect(await screen.findByText('https://api.typesafe.ai/v1/systemone')).toBeTruthy();
+  expect(screen.getByText('jev-1.13.0')).toBeTruthy();
+  expect(screen.getByText('clef-flash-1')).toBeTruthy();
+  expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
+  expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
+});
+
+test('mixed provider history is newest-first and an older Run can be retried without sending edited inputs', async () => {
+  const identities: [string, string, string][] = [
+    ['jev', 'https://api.typesafe.ai/v1/systemone', 'jev-1.13.0'],
+    ['clef-flash', config.decisionEndpoint!, 'clef-flash-1'],
+    ['laya', 'https://api.laya.community/v1/systemone', 'laya-1'],
+    ['local', 'http://127.0.0.1:8080/v1/systemone', 'Julia-1'],
+  ];
+  const runs = identities.map(([provider, endpoint, model], index) => ({
+    id: String(index + 1), priorRunId: null, lifecycle: 'completed', provider, endpoint, model,
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision',
+    diagnostics: [{ position: 0, kind: provider, content: Array.from(new TextEncoder().encode(JSON.stringify({ model, answers: {} }))), recordedAt: 'now' }],
+  }));
+  const evaluation = { id: 'old-evaluation', posting: 'Frozen Rust posting', lifecycle: 'accepted', acceptedReport: null, createdAt: 'then',
+    snapshots: [{ sourcePath: 'old-cv.md', content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }], documents: [], runs };
+  const retried = { ...evaluation, runs: [...runs, { ...runs[1], id: '5', priorRunId: '1' }] };
+  let finishRetry!: (value: typeof retried) => void;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'retry_evaluation') return new Promise(resolve => { finishRetry = resolve; });
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain(evaluation.id);
+  await screen.findByText('Run 4');
+  const cards = () => Array.from(document.querySelectorAll<HTMLElement>('.run-card'));
+  expect(cards().map(card => within(card).getByRole('heading').textContent)).toEqual(['Run 4', 'Run 3', 'Run 2', 'Run 1']);
+  expect(screen.queryByLabelText('jev diagnostic')).toBeNull();
+  for (const card of cards()) {
+    fireEvent.click(within(card).getByText('Technical details'));
+    const index = Number(within(card).getByRole('heading').textContent!.split(' ')[1]) - 1;
+    const [provider, endpoint, model] = identities[index];
+    expect(await within(card).findByText(endpoint)).toBeTruthy();
+    expect(within(card).getAllByText(provider).length).toBeGreaterThan(0);
+    expect(within(card).getByText(model)).toBeTruthy();
+    expect(within(card).getByLabelText(`${provider} diagnostic`).textContent).toBe(JSON.stringify({ model, answers: {} }));
+  }
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Edited posting must not be retried' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Retry Run 1' }));
+  expect((screen.getByRole('button', { name: 'Retry Run 1' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Retry Run 4' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => finishRetry(retried));
+  await screen.findByText('retries Run 1');
+  expect(invoke).toHaveBeenCalledWith('retry_evaluation', { evaluation_id: 'old-evaluation', prior_run_id: '1', timeout_ms: null, on_event: {} });
+  expect(cards().map(card => within(card).getByRole('heading').textContent)).toEqual(['Run 5', 'Run 4', 'Run 3', 'Run 2', 'Run 1']);
+  fireEvent.click(within(cards()[0]).getByText('Technical details'));
+  expect(await within(cards()[0]).findByText(config.decisionEndpoint!)).toBeTruthy();
+  expect(within(cards()[0]).getByLabelText('clef-flash diagnostic').textContent).toBe(JSON.stringify({ model: 'clef-flash-1', answers: {} }));
+});
+
 test('keeps a failed Evaluation visible without rendering raw bridge errors', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
@@ -771,8 +1107,8 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByText(/could not complete/);
   expect(document.body.textContent).not.toContain('SECRET');
@@ -787,8 +1123,8 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'Posting' } });
+  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
@@ -810,7 +1146,7 @@ test('exposes cancellation while Generated Documents are active', async () => {
   });
   render(<App />);
   await screen.findByRole('button', { name: 'History on • OpenCode connected' });
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: evaluation.posting } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByRole('button', { name: 'Generate CV' });
   fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
@@ -857,7 +1193,7 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   }
   fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
@@ -926,10 +1262,10 @@ test.each(['meets', 'partially_meets'])('shows original Have sources for a %s co
   });
   render(<App />);
   await openEvaluationInMain('27');
-  const row = (await screen.findByRole('heading', { name: title })).closest('li')!;
+  const row = await openEvidence(title);
   expect(within(row).getByText(/original saved verdicts have not changed/)).toBeTruthy();
-  expect(within(row).getAllByText(/— Have/)).toHaveLength(2);
-  expect(within(row).queryByText(/— Partially have/)).toBeNull();
+  expect(within(row).getAllByText('Have', { exact: true })).toHaveLength(2);
+  expect(within(row).queryByText('Partially have', { exact: true })).toBeNull();
   fireEvent.click(within(row).getByRole('button', { name: /python experience/ }));
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
   await panel.findByText('python experience');
@@ -1087,10 +1423,11 @@ test('main window loads the Evaluation requested from the history window', async
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
+  await openEvidence('Evidence');
   expect(screen.getAllByText('Accepted excerpt.').length).toBe(2);
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
   expect(screen.getByLabelText('Evaluation source snapshots').textContent).toContain('cv.md - 2 bytes');
@@ -1111,9 +1448,9 @@ test.each([
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
   fireEvent.click(screen.getByRole('button', { name: page }));
   expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
-  expect(screen.queryByRole('heading', { name: 'Evaluate one posting' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'From posting to perspective' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
   expect(screen.queryByRole('button', { name: /V1|V2/ })).toBeNull();
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
@@ -1125,7 +1462,7 @@ test('main window shows only the Evaluation desk without the settings sections',
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
@@ -1191,7 +1528,7 @@ test('history errors can be refreshed and Back works while page data is still lo
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'Evaluate one posting' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
 });
 
 test('saving in-app settings updates the Evaluation source boundary without an event bridge', async () => {
@@ -1261,8 +1598,9 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
   }
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
-  expect(screen.getByText(/Run 41 completed - fake-jev/)).toBeTruthy();
+  expect(within(screen.getByRole('main', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+  expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
 });
 
 test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
@@ -1298,12 +1636,12 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'Evaluate one posting' });
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByPlaceholderText('Paste the job posting text here'), { target: { value: 'New posting' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
   expect(print).toHaveBeenCalledTimes(1);
@@ -1320,7 +1658,7 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
     fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
     expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
     expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('New posting');
-    expect(screen.getByRole('article', { name: 'Accepted report' })).toBeTruthy();
+    expect(screen.getByRole('main', { name: 'Accepted report' })).toBeTruthy();
   }
   fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
@@ -1411,6 +1749,172 @@ test('keeps history off until migrations are ready and refreshes add-on status a
   expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
 });
 
+test('shares one startup readiness check between Settings and the document controls', async () => {
+  window.location.hash = '#/settings';
+  let finishCheck!: (value: Diagnostic[]) => void;
+  const pending = new Promise<Diagnostic[]>(resolve => { finishCheck = resolve; });
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return pending;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText('Saved settings loaded. Checks use saved settings only.');
+  await act(async () => {});
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'run_diagnostics')).toHaveLength(1);
+  await act(async () => finishCheck(checks.map(check => ({ ...check, status: 'ready', message: `${check.id} is ready.` }))));
+  await screen.findByText('opencode is ready.');
+  expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
+});
+
+test.each(['focus', 'visibility', 'settings'])('recovers document generation after a transient OpenCode outage through %s without restarting', async recovery => {
+  let opencode: Diagnostic['status'] = 'ready';
+  const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const savedCv = { id: '11', kind: 'cv', content: '# Saved CV', generatedContent: '# Saved CV', updatedAt: 'now' };
+  const evaluation = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '2', createdAt: 'now',
+    snapshots: [], runs: [{ id: '2', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' }], documents: [savedCv] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'generate_documents') {
+      if (opencode !== 'ready') throw { code: 'opencode_unavailable', message: 'SECRET provider details' };
+      return [{ ...savedCv, id: '12', kind: 'cover_letter', content: '# Recovered letter' }];
+    }
+    throw new Error('Unexpected command');
+  });
+  const view = render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Saved CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved CV edit' } });
+  opencode = 'unavailable';
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByText(/Install it and retry/)).toBeNull();
+  expect(document.body.textContent).not.toContain('SECRET');
+
+  opencode = 'ready';
+  if (recovery === 'focus') fireEvent.focus(window);
+  else if (recovery === 'visibility') {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    fireEvent(document, new Event('visibilitychange'));
+    visibility.mockRestore();
+  }
+  else fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  if (recovery === 'settings') fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
+  expect(screen.getByDisplayValue('# Unsaved CV edit')).toBeTruthy();
+  expect(screen.getByRole('main', { name: 'Accepted report' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByDisplayValue('# Recovered letter');
+  view.unmount();
+  vi.mocked(listen).mockClear();
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Saved CV');
+  expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
+});
+
+test.each([
+  ['evaluation', 'jev'],
+  ['settings', 'clef-flash'],
+] as const)('rechecks unavailable %s decision engine automatically on the %s page and stops after recovery', async (page, id) => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  window.location.hash = page === 'evaluation' ? '' : `#/${page}`;
+  let engine: Diagnostic['status'] = 'unavailable';
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      const base = checks.map(check => check.id === 'jev' ? { ...check, status: id === 'jev' ? engine : 'missing' as const,
+        message: id === 'jev' && engine !== 'ready' ? 'clef-flash is unavailable or its bounded check failed. Check connectivity.' : check.message } : check);
+      if (id === 'clef-flash') return [...base, { id, status: engine, message: engine === 'ready' ? 'clef-flash authenticated successfully.' : 'clef-flash is unavailable or its bounded check failed. Check connectivity.' }];
+      return base;
+    }
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  await act(async () => { render(<App />); });
+  const initialChecks = checksCount;
+  expect(initialChecks).toBeGreaterThan(0);
+  if (page === 'settings') {
+    expect(screen.getByText(/Check connectivity/)).toBeTruthy();
+    expect(screen.getByText(/recheck automatically|retry every minute/i)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: 'Unsaved source edit' } });
+  }
+  if (page === 'evaluation') {
+    fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+    expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(checksCount).toBe(initialChecks + 1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(59_999); });
+  expect(checksCount).toBe(initialChecks + 1);
+  engine = 'ready';
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(checksCount).toBe(initialChecks + 2);
+  if (page === 'settings') {
+    expect(screen.getByText('clef-flash authenticated successfully.')).toBeTruthy();
+    expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe('Unsaved source edit');
+  }
+  if (page === 'evaluation') expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+  expect(checksCount).toBe(initialChecks + 2);
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test('pauses decision-engine recovery while hidden, shares foreground/connectivity checks, and cleans up on unmount', async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  window.location.hash = '#/settings';
+  let pending: Promise<Diagnostic[]> | undefined;
+  let finishCheck!: (checks: Diagnostic[]) => void;
+  let checksCount = 0;
+  const unavailable: Diagnostic[] = [...checks.map(check => check.id === 'jev' ? { ...check, status: 'missing' as const } : check),
+    { id: 'clef-flash', status: 'unavailable' as const, message: 'clef-flash is unavailable or its bounded check failed. Check connectivity.' }];
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') { checksCount++; return pending ?? unavailable; }
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  let view!: ReturnType<typeof render>;
+  await act(async () => { view = render(<App />); });
+  const initialChecks = checksCount;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+    fireEvent(window, new Event('online'));
+    fireEvent.focus(window);
+  });
+  expect(checksCount).toBe(initialChecks);
+  pending = new Promise(resolve => { finishCheck = resolve; });
+  visibility.mockReturnValue('visible');
+  await act(async () => {
+    fireEvent(document, new Event('visibilitychange'));
+    fireEvent.focus(window);
+    fireEvent(window, new Event('online'));
+  });
+  expect(checksCount).toBe(initialChecks + 1);
+  await act(async () => { finishCheck(unavailable); });
+  view.unmount();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+    fireEvent.focus(window);
+    fireEvent(window, new Event('online'));
+  });
+  expect(checksCount).toBe(initialChecks + 1);
+});
+
 test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(postgres =>
   [false, true].map(opencode => ({ status, postgres, opencode })),
 )))('blocks Evaluation with a Jev setup prompt ($status, Postgres $postgres, OpenCode $opencode)', async ({ status, postgres, opencode }) => {
@@ -1427,7 +1931,7 @@ test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(pos
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Set up or check Jev' }));
   await screen.findByRole('heading', { name: 'Make yourself at home' });
 });
@@ -1455,7 +1959,7 @@ test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ pos
   await screen.findByText(/Run failed. No report was accepted; check Jev in Settings/);
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect(screen.getByRole('heading', { name: `Run ${id}` })).toBeTruthy();
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByText(/possible points/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Generate both' })).toBeNull();
   for (const name of ['Start Evaluation', 'Retry latest Run']) {
@@ -1492,14 +1996,16 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: label }));
   expect(screen.getByText(`Pending: ${label}`)).toBeTruthy();
-  expect(screen.getByText('0 / 100 possible points')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 0 out of 100' })).toBeTruthy();
   expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
   await screen.findByText('Recalculated in Run session-run-2. Session only; qualifications are not remembered.');
   expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: evaluation.id, prior_run_id: run.id,
     confirmations: [{ criterionIndex: 0, verdict }] });
+  expect(screen.getByText('Evaluation · Run session-run-2')).toBeTruthy();
+  expect(screen.getByText('Accepted · jobfinder.local · user-confirmation')).toBeTruthy();
+  await openEvidence('German B2');
   expect(screen.getByText(`${score} / 100 possible points`)).toBeTruthy();
-  expect(within(screen.getByRole('article', { name: 'Accepted report' })).getByText(/Run session-run-2 completed - jobfinder.local/)).toBeTruthy();
   expect(screen.getByRole('heading', { name: 'Run session-run-1' })).toBeTruthy();
   expect(screen.getByText('recalculates Run session-run-1')).toBeTruthy();
   expect(screen.queryByText(/Pending:/)).toBeNull();
@@ -1509,7 +2015,7 @@ test.each([
   view.unmount();
   render(<App />);
   await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
   expect(screen.queryByText(/Pending:/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
@@ -1556,7 +2062,7 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
   fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check saved settings' : 'Refresh' }));
   await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Recalculate' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
@@ -1625,6 +2131,202 @@ test('retrying an expired session during a pending History check clears the repo
   await screen.findByText(/This Evaluation is no longer available/);
   await screen.findByRole('button', { name: 'History on • OpenCode connected' });
   await act(async () => { finishHistoryCheck(readyChecks); });
-  expect(screen.queryByRole('article', { name: 'Accepted report' })).toBeNull();
+  expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('local sidecar Provider shows local-only privacy, setup hint, and persists localhost defaults', async () => {
+  window.location.hash = '#/settings';
+  const localEndpoint = 'http://127.0.0.1:8080/v1/systemone';
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  fireEvent.change(provider, { target: { value: 'local' } });
+  expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
+  expect(screen.getByText(/^llama-server -m/)).toBeTruthy();
+  expect(screen.getByText(/native SystemOne API/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Local engine setup'), { target: { value: 'Kev-0.8B' } });
+  expect(screen.getByText(/^llama-server -m Kev-0.8B-Q8_0.gguf --alias Kev-0.8B-Q8_0/)).toBeTruthy();
+  expect(screen.getByText(/Restart the sidecar/)).toBeTruthy();
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(localEndpoint);
+  fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
+  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'local', decisionEndpoint: localEndpoint }) });
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('a ready local sidecar unlocks Evaluation start without any hosted key', async () => {
+  const ready: Diagnostic[] = [{ ...missing, status: 'ready' },
+    { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
+    { id: 'local', status: 'ready', message: 'Local sidecar is ready. Career Materials stay on this device.' },
+    { id: 'postgres', status: 'unavailable', message: 'Start the local PostgreSQL service.' },
+    { id: 'migrations', status: 'missing', message: 'Save valid local settings before verifying Evaluation storage; migrations apply automatically.' },
+  ];
+  const localConfig: Config = { ...config, decisionProvider: 'local', decisionEndpoint: 'http://127.0.0.1:8080/v1/systemone' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: localConfig, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return ready;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test('unavailable local sidecar blocks Evaluation until a foreground recheck recovers', async () => {
+  let recovered = false;
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: { ...config, decisionProvider: 'local', decisionEndpoint: 'http://127.0.0.1:8080/v1/systemone' }, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      return checks.filter(item => item.id !== 'jev').concat({ id: 'local', status: recovered ? 'ready' : 'unavailable', message: recovered ? 'Local sidecar is ready.' : 'Start llama-server at http://127.0.0.1:8080/v1/systemone.' });
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await waitFor(() => expect(checksCount).toBeGreaterThan(0));
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
+  const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
+  expect(start.disabled).toBe(true);
+  fireEvent.click(start);
+  fireEvent.submit(start.closest('form')!);
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'start_evaluation')).toBe(false);
+  recovered = true;
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(start.disabled).toBe(false));
+  expect(checksCount).toBeGreaterThan(1);
+});
+
+test.each(['Julia-1-local', 'Kev-0.8B-Q8_0'])('local run shows returned %s identity with local-only privacy under Technical details', async model => {
+  const raw = JSON.stringify({ model, answers: {} });
+  const evaluation = { id: '2', posting: 'Rust experience', lifecycle: 'completed', acceptedReport: null, createdAt: 'now', snapshots: [], documents: [],
+    runs: [{ id: '2', priorRunId: null, lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model,
+      provider: 'local', endpoint: 'http://127.0.0.1:8080/v1/systemone', effort: 'structured-decision',
+      diagnostics: [
+        { position: 0, kind: 'local', content: Array.from(new TextEncoder().encode(raw)), recordedAt: 'now' },
+      ] }] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('2');
+  await screen.findByText('Technical details');
+  expect(screen.queryByText(raw)).toBeNull();
+  fireEvent.click(screen.getByText('Technical details'));
+  expect((await screen.findByLabelText('local diagnostic')).textContent).toBe(raw);
+  expect(screen.getByText(model)).toBeTruthy();
+  expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
+});
+
+test('shows a distinct daily-reset message for spent clef-flash allocation and keeps automatic recheck', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  window.location.hash = '#/settings';
+  const quota = 'clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs.';
+  let engine: Diagnostic['status'] = 'unavailable';
+  let checksCount = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      checksCount++;
+      return [...checks, { id: 'clef-flash', status: engine, message: engine === 'ready' ? 'clef-flash authenticated successfully.' : quota }];
+    }
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  await act(async () => { render(<App />); });
+  const initialChecks = checksCount;
+  expect(initialChecks).toBeGreaterThan(0);
+  expect(screen.getByText(/daily free allocation is spent/)).toBeTruthy();
+  expect(screen.queryByText(/Replace it in setup/)).toBeNull();
+  expect(screen.queryByText(/Check connectivity/)).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(checksCount).toBe(initialChecks + 1);
+  engine = 'ready';
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(screen.getByText('clef-flash authenticated successfully.')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+  expect(checksCount).toBe(initialChecks + 2);
+});
+
+test('a quota-spent Evaluation stays retryable with frozen inputs after the daily reset', async () => {
+  const quota: Diagnostic = { id: 'clef-flash', status: 'unavailable',
+    message: 'clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC.' };
+  const failedRun = { id: '7', priorRunId: null, lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1',
+    model: 'unresolved', provider: 'clef-flash', endpoint: config.decisionEndpoint, effort: 'structured-decision', diagnostics: [] };
+  const failed = { id: '7', posting: 'Rust required', lifecycle: 'failed', acceptedReport: null, reportRunId: null,
+    createdAt: 'now', snapshots: [], documents: [], runs: [failedRun] };
+  let reset = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') {
+      const base = checks.map(check => check.id === 'jev' ? { ...check, status: 'missing' as const } : check);
+      return reset ? [...base, { id: 'clef-flash', status: 'ready' as const, message: 'clef-flash authenticated successfully.' }] : [...base, quota];
+    }
+    if (command === 'load_evaluation') return failed;
+    if (command === 'retry_evaluation') return { ...failed, runs: [...failed.runs, { ...failedRun, id: '8', priorRunId: '7' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('7');
+  await waitFor(() => expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust required'));
+  expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
+  reset = true;
+  fireEvent.focus(window);
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '7', prior_run_id: '7', timeout_ms: null, on_event: {},
+  }));
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust required');
+  expect(await screen.findByText(/retries Run 7/)).toBeTruthy();
+});
+
+test('Settings shows Jev 402 billing copy with a manual switch suggestion', async () => {
+  const billing: Diagnostic = { id: 'jev', status: 'unavailable', message: 'TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key\u2019s account, or switch the decision-engine Provider to the free-tier hosted option in Settings.' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return [...checks.filter(check => check.id !== 'jev'), billing];
+    if (command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  window.location.hash = '#/settings';
+  render(<App />);
+  await screen.findByText(/HTTP 402/);
+  expect(screen.getByText(/billing/i)).toBeTruthy();
+  expect(screen.getByText(/switch/i)).toBeTruthy();
+});
+
+test('Evaluation suggests a manual provider switch on Jev 402 and never switches automatically', async () => {
+  const billing: Diagnostic = { id: 'jev', status: 'unavailable', message: 'TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key\u2019s account, or switch the decision-engine Provider to the free-tier hosted option in Settings.' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return [...checks.filter(check => check.id !== 'jev'), billing];
+    if (command === 'list_evaluations' || command === 'list_remembered_qualifications') return [];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
+  await screen.findByText(/HTTP 402/);
+  expect(screen.getByText(/billing/i)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /switch provider/i }));
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
 });

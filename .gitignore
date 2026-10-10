@@ -5,3 +5,4 @@
 /src-tauri/icons/
 *.log
 .env
+/test-results/

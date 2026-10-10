@@ -33,7 +33,7 @@ fn mix<'a>(verdicts: impl Iterator<Item = &'a QualificationVerdict>) -> Value {
 fn decisions(run: &storage::Run) -> (BTreeMap<String, jev::Answer>, BTreeMap<String, jev::Answer>) {
     let mut classes = BTreeMap::new();
     let mut matches = BTreeMap::new();
-    for diagnostic in run.diagnostics.iter().filter(|d| d.kind == "jev") {
+    for diagnostic in run.diagnostics.iter().filter(|d| matches!(d.kind.as_str(), "jev" | "clef-flash" | "local" | "laya")) {
         if let Ok(response) = serde_json::from_slice::<jev::Response>(&diagnostic.content) {
             for (id, answer) in response.answers {
                 if id.contains('_') { matches.insert(id, answer); }
@@ -116,7 +116,7 @@ async fn audit() {
             let r = &item.requirement;
             let matching = answers.iter().filter(|(id, _)| id.starts_with(&format!("{}_", r.id))).collect::<Vec<_>>();
             let memories = matching.iter().filter(|(id, _)| id.contains("_m")).collect::<Vec<_>>();
-            let verified_matching = run.prompt_version == evaluation::PROMPT_VERSION;
+            let verified_matching = matches!(run.prompt_version.as_str(), "evaluation.jev.v4" | "evaluation.jev.v5");
             let category = if !item.included || classes.get(&r.id).is_none_or(|a| !matches!(a.choice.as_str(), "must_have" | "nice_to_have")) {
                 "classification-excluded"
             } else if if verified_matching { criterion["rationale"].as_str().unwrap().contains("Saved corrections disagree") }
@@ -152,10 +152,10 @@ async fn audit() {
                 json!({"id": format!("m{i}"), "statement": signal(&q.normalized_statement), "verdict": q.verdict, "updatedAfterRun": q.updated_at > run.created_at})).collect::<Vec<_>>());
             sample["selectedMapping"] = json!(memories.iter().filter(|(_,a)| a.choice.strip_prefix('m').is_some_and(|s| s.parse::<usize>().is_ok()))
                 .filter_map(|(_,a)| profile.and_then(|p| p.get(&a.choice)).map(|q| json!({"id": a.choice, "statement": signal(q["statement"].as_str().unwrap()), "verdict": q["verdict"]}))).collect::<Vec<_>>());
-            sample["groupVerdictMix"] = profile.map(|p| json!((0..p.as_object().unwrap().len().div_ceil(32)).map(|page| {
+            sample["groupVerdictMix"] = profile.map(|p| json!(answers.iter().filter(|(id, _)| id.starts_with(&format!("{}_memory", r.id)) && !id[id.find("_memory").unwrap() + 7..].contains('_')).map(|(id, answer)| {
                 let mut counts = BTreeMap::new();
-                for i in page*32..(page+1)*32 { if let Some(q) = p.get(format!("m{i}")) { count(&mut counts, q["verdict"].as_str().unwrap()); } }
-                (format!("memory{page}"), counts)
+                for memory_id in answer.probabilities.keys() { if let Some(q) = p.get(memory_id) { count(&mut counts, q["verdict"].as_str().unwrap()); } }
+                (id.clone(), counts)
             }).collect::<BTreeMap<_,_>>())).unwrap_or(Value::Null);
             samples.push(sample);
         }
@@ -290,6 +290,46 @@ fn status_counts(report: &Value) -> Value {
     json!(counts)
 }
 
+fn replay_request(evaluation_id: String, original_id: &str, run: &storage::Run,
+    transport: &jev::Transport, model: String, diagnostics: Vec<opencode::RunDiagnostic>) -> storage::PersistRunRequest {
+    storage::PersistRunRequest { evaluation_id, prior_run_id: None,
+        prompt: format!("{}: replay frozen inputs from Evaluation {original_id} Run {}; full-profile discovery, binary applicability verification and verified-positive composition; Rust scores and binds provenance.", evaluation::PROMPT_VERSION, run.id),
+        prompt_version: evaluation::PROMPT_VERSION.into(), contract_version: evaluation::CONTRACT_VERSION.into(),
+        model, provider: transport.provider.clone(), endpoint: transport.endpoint.clone(),
+        effort: "structured-decision".into(), lifecycle: "completed".into(),
+        diagnostics: diagnostics.into_iter().map(|d| storage::DiagnosticInput { kind: d.stream.into(), content: d.content }).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(crate) static ENGINE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[tokio::test]
+    async fn replay_records_executed_transport_not_historical_provider_or_custom_endpoint() {
+        for (provider, endpoint) in [("local", "http://127.0.0.1:8080/v1/systemone"),
+            ("laya", "https://community.example/v1/systemone"), ("jev", "https://custom.example/v1/systemone")] {
+            let original = storage::Run { id: "old-run".into(), prior_run_id: None, prompt: String::new(),
+                prompt_version: String::new(), contract_version: String::new(), model: "old-model".into(),
+                provider: provider.into(), endpoint: endpoint.into(), effort: "structured-decision".into(),
+                lifecycle: "completed".into(), created_at: String::new(), started_at: None, finished_at: None, diagnostics: vec![] };
+            let transport = jev::Transport::jev();
+            let (_sender, receiver) = tokio::sync::watch::channel(false);
+            let output = jev::evaluate_with_transport(&transport, "Rust experience", &[], &BTreeMap::new(),
+                None, receiver, |_| {}, Some("success".into())).await;
+            assert_eq!(output.lifecycle, "completed");
+            let request = replay_request("new-eval".into(), "old-eval", &original, &transport,
+                output.resolved_model.unwrap(), output.diagnostics);
+            assert_eq!(request.provider, "jev");
+            assert_eq!(request.endpoint, "https://api.typesafe.ai/v1/systemone");
+            assert_ne!(request.model, "old-model");
+            assert!(request.diagnostics.iter().any(|d| d.kind == "jev"));
+            assert!(!request.diagnostics.iter().any(|d| d.kind == "local" || d.kind == "laya"));
+        }
+    }
+}
+
 async fn replay(id: &str, persist: bool) {
     assert!(std::env::var_os("JOBFINDER_FAKE_JEV").is_none());
     let (store, session) = boundary().await;
@@ -303,7 +343,9 @@ async fn replay(id: &str, persist: bool) {
         .map(|q| (q.normalized_statement, q.verdict)).collect::<BTreeMap<_,_>>();
     let (_sender, receiver) = tokio::sync::watch::channel(false);
     let start = std::time::Instant::now();
-    let output = jev::evaluate(&original.posting, &original.snapshots, &remembered, None, receiver, |_| {}).await;
+    let transport = jev::Transport::jev();
+    let output = jev::evaluate_with_transport(&transport, &original.posting, &original.snapshots,
+        &remembered, None, receiver, |_| {}, None).await;
     println!("REPLAY eval={id} prior_run={} version={} profile={} profile_basis={} lifecycle={} outcome={} elapsed_ms={}", run.id,
         evaluation::PROMPT_VERSION, remembered.len(), if persist { "full_current" } else { "unchanged_saved_before_original_run" }, output.lifecycle, output.outcome, start.elapsed().as_millis());
     let report = output.report.expect("replay failed operationally");
@@ -336,12 +378,8 @@ async fn replay(id: &str, persist: bool) {
         // Start Evaluation from history with the same frozen bytes; sealed reports stay immutable.
         let created = backend.create(storage::CreateEvaluationRequest { posting: original.posting.clone(),
             snapshots: original.snapshots.iter().map(|s| storage::SnapshotInput { source_path: s.source_path.clone(), content: s.content.clone(), modified_unix_ms: s.modified_unix_ms.map(|n| n as u64) }).collect() }).await.unwrap();
-        let new_run = backend.append(storage::PersistRunRequest { evaluation_id: created.id.clone(), prior_run_id: None,
-            prompt: format!("{}: replay frozen inputs from Evaluation {id} Run {}; full-profile discovery, binary applicability verification and verified-positive composition; Rust scores and binds provenance.", evaluation::PROMPT_VERSION, run.id),
-            prompt_version: evaluation::PROMPT_VERSION.into(), contract_version: evaluation::CONTRACT_VERSION.into(),
-            model: output.resolved_model.unwrap(), effort: "structured-decision".into(), lifecycle: "completed".into(),
-            diagnostics: output.diagnostics.into_iter().map(|d| storage::DiagnosticInput { kind: d.stream.into(), content: d.content }).collect(),
-        }, Some(("accepted", Some(report.clone())))).await.unwrap();
+        let new_run = backend.append(replay_request(created.id.clone(), id, run, &transport,
+            output.resolved_model.unwrap(), output.diagnostics), Some(("accepted", Some(report.clone())))).await.unwrap();
         let reloaded = backend.load(&created.id).await.unwrap();
         assert_eq!(reloaded.accepted_report.as_ref(), Some(&report));
         assert_eq!(reloaded.report_run_id.as_deref(), Some(new_run.id.as_str()));

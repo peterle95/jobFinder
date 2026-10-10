@@ -99,12 +99,26 @@ fn save_config(config: Config, store: tauri::State<'_, Store>) -> Diagnostic {
 
 #[tauri::command]
 fn save_jev_key(key: String) -> Diagnostic {
+    save_decision_key("jev".into(), key)
+}
+
+#[tauri::command]
+fn save_decision_key(provider: String, key: String) -> Diagnostic {
+    let (id, account) = if provider == setup::DECISION_PROVIDER_JEV {
+        ("jev", secrets::JEV)
+    } else if provider == setup::DECISION_PROVIDER_CLEF {
+        ("clef-flash", secrets::CLEF)
+    } else if provider == setup::DECISION_PROVIDER_LAYA {
+        return Diagnostic { id: "laya", status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." };
+    } else {
+        return Diagnostic { id: "decision-engine", status: "invalid", message: "Choose a supported decision-engine Provider before saving its key." };
+    };
     if key.trim().is_empty() || key.encode_utf16().count() > 1280 || key.chars().any(char::is_control) {
-        return Diagnostic { id: "jev", status: "invalid", message: "Enter a nonempty Jev API key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
+        return Diagnostic { id, status: "invalid", message: "Enter a nonempty decision-engine key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
     }
-    match secrets::set(secrets::JEV, &key) {
-        Ok(()) => Diagnostic { id: "jev", status: "ready", message: "Jev key saved in the OS credential manager." },
-        Err(()) => Diagnostic { id: "jev", status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
+    match secrets::set(account, &key) {
+        Ok(()) => Diagnostic { id, status: "ready", message: "Decision-engine key saved in the OS credential manager." },
+        Err(()) => Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
     }
 }
 
@@ -121,18 +135,22 @@ async fn provision_database(user: String, password: String, store: tauri::State<
 #[tauri::command]
 async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    let (opencode, postgres, migrations, jev) = tokio::join!(
+    // Readiness reflects the selected Provider; new users start with Jev
+    // until they explicitly configure another Provider.
+    let transport = loaded.config.as_ref().map(jev::Transport::from_config)
+        .unwrap_or_else(|| jev::Transport::from_config(&store.defaults()));
+    let (opencode, postgres, migrations, engine) = tokio::join!(
         opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
         async {
             let migrations = setup::migrations(loaded.config.as_ref()).await;
-            // Discard at the connection check, not after a potentially slow Jev check.
+            // Discard at the connection check, not after a potentially slow engine check.
             if migrations.status == "ready" { session.discard(); }
             migrations
         },
-        jev::diagnostic()
+        jev::diagnostic_for(&transport)
     );
-    Ok(vec![loaded.diagnostic, opencode, postgres, migrations, jev])
+    Ok(vec![loaded.diagnostic, opencode, postgres, migrations, engine])
 }
 
 #[tauri::command]
@@ -286,7 +304,7 @@ fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError
 
 async fn execute_evaluation(
     backend: &CommandStore<'_>,
-    _config: &Config,
+    config: &Config,
     evaluation: storage::Evaluation,
     prior_run_id: Option<String>,
     timeout_ms: Option<u64>,
@@ -294,7 +312,7 @@ async fn execute_evaluation(
     cancellation: watch::Receiver<bool>,
     active_runs: &ActiveRuns,
 ) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 32, independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
+    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 18 (at most 20 options), independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
     let identities = evaluation
         .snapshots
         .iter()
@@ -308,7 +326,9 @@ async fn execute_evaluation(
                 return Err(error);
             }
         };
-        let output = jev::evaluate(
+        let transport = jev::Transport::from_config(config);
+        let output = jev::evaluate_with_transport(
+            &transport,
             &evaluation.posting,
             &evaluation.snapshots,
             &remembered,
@@ -319,6 +339,7 @@ async fn execute_evaluation(
                     let _ = on_event.send(event);
                 }
             },
+            std::env::var("JOBFINDER_FAKE_JEV").ok(),
         )
         .await;
         // This atomic handoff makes cancellation and acceptance mutually
@@ -358,6 +379,8 @@ async fn execute_evaluation(
                 prompt_version: evaluation::PROMPT_VERSION.into(),
                 contract_version: evaluation::CONTRACT_VERSION.into(),
                 model: output.resolved_model.unwrap_or("unresolved".into()),
+                provider: transport.provider.clone(),
+                endpoint: transport.endpoint.clone(),
                 effort: output.effort.unwrap_or("unresolved".into()),
                 lifecycle: run_lifecycle,
                 diagnostics: output
@@ -538,8 +561,9 @@ async fn generate_documents(
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveRuns>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    if opencode::diagnostic().await.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: "Connect OpenCode to generate documents" });
+    let opencode = opencode::diagnostic().await;
+    if opencode.status != "ready" {
+        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
     }
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
@@ -621,7 +645,7 @@ async fn generate_documents(
         if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
             return Err(storage::StorageError {
                 code: "opencode_unavailable",
-                message: "Document generation requires OpenCode on PATH. Install it and retry; Jev Evaluation does not require OpenCode.",
+                message: "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
             });
         }
         let documents = output.documents.ok_or(storage::StorageError {
@@ -747,6 +771,7 @@ fn main() {
             load_config,
             save_config,
             save_jev_key,
+            save_decision_key,
             provision_database,
             run_diagnostics,
             run_opencode,
@@ -887,7 +912,8 @@ mod tests {
             "schemaVersion": 2,
             "repository": sources, "workingDirectory": working, "dbHost": "127.0.0.1",
             "careerMaterialPaths": [sources.join("cv.md")], "dbPort": 5432, "dbName": "disposable",
-            "dbUser": "test_user"
+            "dbUser": "test_user", "decisionProvider": "jev",
+            "decisionEndpoint": "https://api.typesafe.ai/v1/systemone"
         });
         std::fs::write(sources.join("cv.md"), b"frozen cv").unwrap();
         let mut permissions = std::fs::metadata(sources.join("cv.md"))
@@ -1347,6 +1373,35 @@ mod tests {
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());
+            }
+            // Switching Provider keeps the frozen posting and snapshots: the
+            // retry runs under the current transport and stamps the newRun
+            // with the switched Provider.
+            let mut switched = config.clone();
+            switched["decisionProvider"] = json!("clef-flash");
+            switched["decisionEndpoint"] = json!(setup::DECISION_ENDPOINT_CLEF);
+            assert_eq!(
+                call("save_config", json!({ "config": switched })).unwrap()["status"],
+                "ready"
+            );
+            std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+            let switched_retry = call(
+                "retry_evaluation",
+                json!({
+                    "evaluation_id": evaluation["id"],
+                    "prior_run_id": failed_retry["runs"][2]["id"],
+                    "timeout_ms": null,
+                    "on_event": "__CHANNEL__:14",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            std::env::remove_var("JOBFINDER_FAKE_JEV");
+            if switched_retry["posting"] != evaluation["posting"]
+                || switched_retry["snapshots"] != evaluation["snapshots"]
+                || switched_retry["runs"][3]["provider"] != "clef-flash"
+                || switched_retry["runs"][3]["priorRunId"] != failed_retry["runs"][2]["id"]
+            {
+                return Err("switching Provider did not preserve frozen inputs for retry".into());
             }
             let older = call("create_evaluation", json!({
                 "posting": "Requirements:\nRust systems\nBenefits:\nFree lunch",

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 2,
+  "fileName": "match-breakdown.html",
+  "currentVersionId": "8ed7260d-f1d6-4c7b-89a4-0848dbd25092",
+  "entries": [
+    {
+      "id": "8ed7260d-f1d6-4c7b-89a4-0848dbd25092",
+      "fileName": "match-breakdown.html",
+      "version": 1,
+      "label": "Version 1",
+      "createdAt": 1791184262526,
+      "source": "ai",
+      "prompt": "Continue from the stopped or incomplete turn. Read the conversation, current project files, and any visible errors, then take the next concrete step. If a primary artifact already exists, update it in place; otherwise create the missing primary artifact and summarize what changed.",
+      "size": 12968,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0001-8ed7260d-f1d6-4c7b-89a4-0848dbd25092.html",
+      "contentDigest": "e798144fabc1fbb6803fefe2bdd252c95f55aa39eedf8ee87050550bfa621ea1",
+      "promptSource": "message"
+    }
+  ]
+}

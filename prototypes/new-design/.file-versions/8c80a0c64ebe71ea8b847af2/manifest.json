@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 2,
+  "fileName": "match-evidence.html",
+  "currentVersionId": "fc2b7489-8332-43bf-ba16-014ff48d18a3",
+  "entries": [
+    {
+      "id": "0824f6a8-2fd7-4474-900e-ce290adbbeaf",
+      "fileName": "match-evidence.html",
+      "version": 1,
+      "label": "Version 1",
+      "createdAt": 1791184262509,
+      "source": "ai",
+      "prompt": "Continue from the stopped or incomplete turn. Read the conversation, current project files, and any visible errors, then take the next concrete step. If a primary artifact already exists, update it in place; otherwise create the missing primary artifact and summarize what changed.",
+      "size": 11555,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0001-0824f6a8-2fd7-4474-900e-ce290adbbeaf.html",
+      "promptSource": "message",
+      "contentDigest": "bd154a9a4e86b448d86196b3c5c58d6f94750fa9f34acaac3f5fe77f1375bd83"
+    },
+    {
+      "id": "07e450fb-492b-4634-a5b0-77bca66071f3",
+      "fileName": "match-evidence.html",
+      "version": 2,
+      "label": "Delete element",
+      "createdAt": 1791188204909,
+      "source": "manual",
+      "prompt": null,
+      "size": 10717,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0002-07e450fb-492b-4634-a5b0-77bca66071f3.html",
+      "promptSource": "manual",
+      "contentDigest": "88ca65457f2f5a702f56738dbac37d1b05088f241ba9e3f44fa179a7da7e3990"
+    },
+    {
+      "id": "e162968d-5a02-495a-8619-b3d8daca57a7",
+      "fileName": "match-evidence.html",
+      "version": 3,
+      "label": "Style: Requirement 01 · 13% of overall scoreParti",
+      "createdAt": 1791188291744,
+      "source": "manual",
+      "prompt": null,
+      "size": 10739,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0003-e162968d-5a02-495a-8619-b3d8daca57a7.html",
+      "promptSource": "manual",
+      "contentDigest": "0166d13859dc97b79e72f50376feef73921e42d464ec0f2c33a9f4a143744123"
+    },
+    {
+      "id": "f2d80dc6-2d91-404e-9007-9d436a8bc5e1",
+      "fileName": "match-evidence.html",
+      "version": 4,
+      "label": "Delete element",
+      "createdAt": 1791188307477,
+      "source": "manual",
+      "prompt": null,
+      "size": 10680,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0004-f2d80dc6-2d91-404e-9007-9d436a8bc5e1.html",
+      "promptSource": "manual",
+      "contentDigest": "36ab827adb9ded1ded2b73c26e00ee685be2af3e08baf1d922673cdb8b05789c"
+    },
+    {
+      "id": "fc2b7489-8332-43bf-ba16-014ff48d18a3",
+      "fileName": "match-evidence.html",
+      "version": 5,
+      "label": "Delete element",
+      "createdAt": 1791188315405,
+      "source": "manual",
+      "prompt": null,
+      "size": 10581,
+      "mime": "text/html; charset=utf-8",
+      "kind": "html",
+      "contentPath": "0005-fc2b7489-8332-43bf-ba16-014ff48d18a3.html",
+      "contentDigest": "03ffb019715536dd834f392e21fdfa249c48806a0a394440b256ebb0a529d42e",
+      "promptSource": "manual"
+    }
+  ]
+}
