@@ -40,7 +40,7 @@ pub struct Config {
 pub const DECISION_PROVIDER_JEV: &str = "jev";
 /// Endpoint used when no provider is switched. Matches the hardcoded Jev path.
 pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
-/// Free-tier hosted provider preselected for new users.
+/// Free-tier hosted provider available after configuring an account endpoint.
 pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 /// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
 /// holding the free-tier allocation; live checks stay opt-in, never in CI.
@@ -311,6 +311,14 @@ pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
     })
 }
 
+pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
+    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
+        parsed.host_str().is_some()
+            && (parsed.scheme() == "https"
+                || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
+    })
+}
+
 fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
     // Empty values backfill to the provider default in normalize; only non-empty values are validated here.
     if !config.decision_provider.is_empty()
@@ -334,14 +342,8 @@ fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
         return Ok(());
     }
     if !config.decision_endpoint.is_empty() && config.decision_endpoint != "local" {
-        if config.decision_endpoint.len() > 2048 {
-            return Err(config_error("invalid", "Choose a valid decision-engine endpoint URL."));
-        }
-        let parsed = url::Url::parse(&config.decision_endpoint).map_err(|_| {
-            config_error("invalid", "Choose a valid decision-engine endpoint URL.")
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(config_error("invalid", "Choose a valid decision-engine endpoint URL."));
+        if !is_safe_decision_endpoint(&config.decision_endpoint) {
+            return Err(config_error("invalid", "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost)."));
         }
     }
     Ok(())
@@ -378,8 +380,8 @@ fn validate_database(config: &Config) -> Result<(), Diagnostic> {
 
 impl Store {
     pub fn defaults(&self) -> Config {
-        // New users start on the free-tier hosted Provider; saved Jev
-        // configurations keep their explicit values and load unchanged.
+        // Use the configured Jev service until the user explicitly sets up
+        // another Provider. Clef's account-specific URL is only a template.
         Config {
             schema_version: 2,
             repository: String::new(),
@@ -388,8 +390,8 @@ impl Store {
             db_host: "127.0.0.1".into(), db_port: 5432,
             db_name: "jobfinder".into(), db_user: "jobfinder".into(),
             password_env: String::new(),
-            decision_provider: DECISION_PROVIDER_CLEF.into(),
-            decision_endpoint: DECISION_ENDPOINT_CLEF.into(),
+            decision_provider: default_decision_provider(),
+            decision_endpoint: default_decision_endpoint(),
             community_consent_endpoint: None,
         }
     }

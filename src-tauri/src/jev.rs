@@ -250,6 +250,9 @@ async fn request(
     key: &str,
     batch: &Batch,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
+    if !crate::setup::is_safe_decision_endpoint(endpoint) {
+        return Err(("invalid_request", None));
+    }
     // Only the native Workers AI route uses its model selector and REST envelope.
     // Jev-compatible custom endpoints retain their existing wire contract.
     let cloudflare = reqwest::Url::parse(endpoint).is_ok_and(|url|
@@ -355,7 +358,9 @@ fn client() -> Result<reqwest::Client, &'static str> {
 }
 
 fn transport_client(transport: &Transport) -> Result<reqwest::Client, &'static str> {
-    if transport.provider != crate::setup::DECISION_PROVIDER_LOCAL {
+    if transport.provider != crate::setup::DECISION_PROVIDER_LOCAL
+        && !crate::setup::is_local_endpoint(&transport.endpoint)
+    {
         return client();
     }
     reqwest::Client::builder()
@@ -890,6 +895,21 @@ mod tests {
                 ),
             )]),
         }
+    }
+
+    #[tokio::test]
+    async fn remote_plaintext_request_is_rejected_before_connecting() {
+        // Map a remote hostname to a disposable listener: accepting the URL
+        // would expose the key and batch to it even without external network.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = reqwest::Client::builder().no_proxy()
+            .resolve("remote.example", address)
+            .timeout(Duration::from_millis(100)).build().unwrap();
+        let endpoint = format!("http://remote.example:{}/v1/systemone", address.port());
+        let result = request(&client, &endpoint, "private-key", &batch()).await;
+        assert!(matches!(result, Err(("invalid_request", None))));
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
     fn response() -> Value {

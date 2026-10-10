@@ -82,11 +82,12 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
-test('new users start on the free-tier hosted Provider and persist the selection', async () => {
+test('new users start on Jev and can explicitly configure the free-tier Provider', async () => {
   window.location.hash = '#/settings';
-  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
+  const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/clef-flash';
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config: persisted, defaults: { ...config, repository: '', careerMaterialPaths: [] }, diagnostic: missing };
+    // Omit backend defaults to exercise the frontend first-run fallback too.
+    if (command === 'load_config') return { config: persisted, diagnostic: missing };
     if (command === 'save_decision_key') return { id: 'clef-flash', status: 'ready', message: 'Decision-engine key saved in the OS credential manager.' };
     if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
     if (command === 'run_diagnostics') return checks;
@@ -95,8 +96,13 @@ test('new users start on the free-tier hosted Provider and persist the selection
   render(<App />);
   await screen.findByText(checks[4].message);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  expect(provider.value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  fireEvent.change(provider, { target: { value: 'clef-flash' } });
   expect(provider.value).toBe('clef-flash');
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(clefEndpoint);
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('ACCOUNT_ID');
+  expect(screen.getByText(/Replace ACCOUNT_ID/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: clefEndpoint } });
   expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
@@ -284,6 +290,7 @@ test('launches the production setup shell and shows actionable first-run diagnos
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
+  const expectedSaved = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
@@ -293,16 +300,18 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   fireEvent.change(screen.getByLabelText('User'), { target: { value: config.dbUser } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
-  expect(invoke).toHaveBeenCalledWith('save_config', { config });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expectedSaved });
   view.unmount();
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
     if (command === 'list_remembered_qualifications') return [];
     return checks;
   });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
   await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
   await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');

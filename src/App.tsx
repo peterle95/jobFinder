@@ -64,13 +64,14 @@ type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { 
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
-  decisionProvider: 'clef-flash',
-  decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash',
+  decisionProvider: 'jev',
+  decisionEndpoint: 'https://api.typesafe.ai/v1/systemone',
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
 const layaEndpoint = 'https://api.laya.community/v1/systemone';
 const localEndpointDefault = 'http://127.0.0.1:8080/v1/systemone';
+const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
 const providerPrivacy: Record<string, string> = {
   jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
@@ -321,7 +322,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         decisionEndpoint: value === previous.decisionProvider ? previous.decisionEndpoint
           : savedConfig?.decisionProvider === value ? savedConfig.decisionEndpoint
           : value === 'local' ? localEndpointDefault
-          : value === 'jev' ? 'https://api.typesafe.ai/v1/systemone' : defaults.decisionEndpoint }));
+          : value === 'clef-flash' ? clefEndpointTemplate : defaults.decisionEndpoint }));
     }
   }
 
@@ -369,7 +370,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       if (decisionKey && config.decisionProvider !== 'local') {
         const secret = decisionKey;
         setDecisionKey('');
-        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'clef-flash', key: secret });
+        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'jev', key: secret });
         if (result.status !== 'ready') { setNotice(result.message); return; }
       }
       const result = await invoke<Diagnostic>('save_config', { config });
@@ -452,7 +453,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-              <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'clef-flash'}
+              <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'jev'}
                 onChange={event => pickProvider(event.target.value)}>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="jev">jev (paid legacy)</option>
@@ -472,7 +473,8 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 </select></label>
                 <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
               </>}
-              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash'}
+              {config.decisionProvider === 'clef-flash' && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
+              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : config.decisionProvider === 'clef-flash' ? clefEndpointTemplate : defaults.decisionEndpoint}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
               <label>Decision-engine key<input type="password" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>

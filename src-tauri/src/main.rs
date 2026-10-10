@@ -135,8 +135,8 @@ async fn provision_database(user: String, password: String, store: tauri::State<
 #[tauri::command]
 async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    // Readiness reflects the selected Provider (free-tier default for new
-    // users); saved Jev configurations keep their paid-legacy check.
+    // Readiness reflects the selected Provider; new users start with Jev
+    // until they explicitly configure another Provider.
     let transport = loaded.config.as_ref().map(jev::Transport::from_config)
         .unwrap_or_else(|| jev::Transport::from_config(&store.defaults()));
     let (opencode, postgres, migrations, engine) = tokio::join!(
