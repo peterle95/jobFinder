@@ -523,6 +523,7 @@ fn native_executable(path: &Path) -> bool {
 fn npm_executable(bin: &Path) -> Option<PathBuf> {
     let package = if cfg!(target_arch = "aarch64") { "opencode-windows-arm64" } else { "opencode-windows-x64" };
     [bin.join("opencode.exe"),
+     bin.join("node_modules/@opencode/cli/bin/opencode.exe"),
      bin.join("node_modules/opencode-ai/bin/opencode.exe"),
      bin.join("node_modules").join(package).join("bin/opencode.exe"),
      bin.join("node_modules/opencode-ai/node_modules").join(package).join("bin/opencode.exe")]
@@ -546,6 +547,11 @@ fn npm_discovery_finds_native_package_without_executing_shell_wrappers() {
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
     std::fs::write(&installed, b"selected native binary").unwrap();
     assert_eq!(npm_executable(temp.path()), Some(installed));
+    // Current package rename: @opencode/cli (opencode-ai is legacy).
+    let current = temp.path().join("node_modules/@opencode/cli/bin/opencode.exe");
+    std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+    std::fs::write(&current, b"current native binary").unwrap();
+    assert!(native_executable(&current));
     assert!(!native_executable(Path::new("opencode.exe")));
 }
 

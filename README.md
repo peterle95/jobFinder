@@ -23,13 +23,13 @@ npm run tauri -- build --debug --no-bundle
 & .\src-tauri\target\debug\jobfinder.exe
 ```
 
-`npm run dev` opens only a browser preview at `http://127.0.0.1:1420`; saving and diagnostics are disabled there, not simulated.
+`npm run dev` opens the desktop app (same as the pet app's `tauri dev`); `npm run dev:web` opens only a browser preview at `http://127.0.0.1:1420` where saving and diagnostics are disabled, not simulated.
 
 ### Glass redesign
 
 The Evaluation desk implements the start, review, requirement breakdown, and evidence screens from `prototypes/new-design/`. Open **Requirements & why they match** from a report, filter results, then expand a requirement and select **Review evidence**. Confirmations stay pending until **Recalculate**. **Evaluation workspace · sources, activity & documents** contains retries, source snapshots, diagnostics, and document controls.
 
-With `npm run dev` running, open `http://127.0.0.1:1420/?design=index` for the five-screen comparison gallery. It uses the production view components with the supplied sample data; its answers are stored separately in browser storage and never run the evaluator. This gallery is development-only.
+With `npm run dev:web` running, open `http://127.0.0.1:1420/?design=index` for the five-screen comparison gallery. It uses the production view components with the supplied sample data; its answers are stored separately in browser storage and never run the evaluator. This gallery is development-only.
 
 ```powershell
 npx playwright install chromium  # once, for visual checks

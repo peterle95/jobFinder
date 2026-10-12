@@ -1,5 +1,5 @@
 // THROWAWAY prototype for issue #36: WINNER = variant B (stepped wizard). Losers A/C dropped per reviewer pick.
-// Run: npm run dev, open http://127.0.0.1:1420/?prototype=tutorial. DEV-only, in-memory stubs, no mutations.
+// Run: npm run dev:web, open http://127.0.0.1:1420/?prototype=tutorial. DEV-only, in-memory stubs, no mutations.
 // Assumptions (issues #34/#35 still open): PDF = WebView print-to-PDF, CV-only, plain v1 styling, action beside editor (variant A of #34).
 // Degraded mode = Jev mandatory fail-closed; Postgres optional with local fallback + banner; OpenCode optional, docs-only prompt.
 import { useState } from 'react';

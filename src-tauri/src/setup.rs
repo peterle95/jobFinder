@@ -44,12 +44,14 @@ pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
 pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 /// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
 /// holding the free-tier allocation; live checks stay opt-in, never in CI.
+#[allow(dead_code)]
 pub const DECISION_ENDPOINT_CLEF: &str =
     "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
 /// Community provider selected only behind an explicit stored-data warning.
 pub const DECISION_PROVIDER_LAYA: &str = "laya";
 /// Community endpoint. Rate-limited per IP; requests may be stored.
 /// Live checks stay opt-in, never in CI.
+#[allow(dead_code)]
 pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemone";
 /// Offline fallback provider. Requires a decision-capable llama-server build
 /// (see docs/local-sidecar.md), not an older chat-only server.
@@ -77,6 +79,7 @@ pub(crate) fn community_consent_valid(provider: &str, endpoint: &str, consent: O
 
 /// Privacy line shown before a Provider is picked and alongside its Runs.
 /// Hosted Providers receive selected career text; local-only keeps it on device.
+#[allow(dead_code)]
 pub fn provider_privacy(provider: &str) -> &'static str {
     if provider == DECISION_PROVIDER_JEV {
         "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."

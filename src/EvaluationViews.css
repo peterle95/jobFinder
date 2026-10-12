@@ -70,6 +70,7 @@ body:has(.design-shell) {
 :scope.design-start {
   font-size: 15px;
   & header { gap: 24px; }
+  & main { margin-top: 28px; }
   & .mark { letter-spacing: -1px; }
   & nav { display: flex; gap: 8px; align-items: center; }
   & .btn { gap: 8px; padding: 10px 16px; background: oklch(100% 0 0 / .4); font-size: 13px; }

@@ -773,10 +773,6 @@ where
     result
 }
 
-pub async fn diagnostic() -> Diagnostic {
-    diagnostic_for(&Transport::jev()).await
-}
-
 pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
     // The readiness check always sends the fixed connection-check string only;
     // Career Materials and snapshots never leave the device on this path.
