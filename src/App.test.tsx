@@ -118,6 +118,10 @@ test('new users start on Jev and can explicitly configure the free-tier Provider
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' }) }));
+  fireEvent.change(provider, { target: { value: 'clef-omni' } });
+  expect(provider.value).toBe('clef-omni');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('clef-omni');
+  expect(screen.getByText(/Free-tier hosted \(larger model\)/)).toBeTruthy();
 });
 
 test('community option shows stored-data warning; declining keeps current Provider with no side effects', async () => {
@@ -288,6 +292,27 @@ test('launches the production setup shell and shows actionable first-run diagnos
   expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
 });
 
+test('Foundation separates sources from the engine and associates guidance with its controls', async () => {
+  window.location.hash = '#/settings';
+  render(<App />);
+  await screen.findByText(checks[4].message);
+  const foundation = screen.getByRole('region', { name: 'Make yourself at home' });
+  const sources = within(foundation).getByRole('group', { name: 'Local directories' });
+  const engine = within(foundation).getByRole('group', { name: 'Decision engine' });
+  const repository = within(sources).getByLabelText('General information repository') as HTMLInputElement;
+  expect(repository.labels?.[0].htmlFor).toBe(repository.id);
+  expect(repository.getAttribute('aria-describedby')).toBe('repository-help');
+  expect(within(sources).getByLabelText('Career-material files').getAttribute('aria-describedby')).toBe('career-material-help');
+  expect(within(sources).queryByRole('combobox')).toBeNull();
+  const provider = within(engine).getByRole('combobox', { name: 'Decision-engine provider' });
+  expect(provider.getAttribute('aria-describedby')).toBe('decision-privacy');
+  expect(document.getElementById('decision-privacy')?.textContent).toContain('leave the device');
+  expect(within(engine).getByLabelText('Decision-engine key').getAttribute('aria-describedby')).toBe('setup-security');
+  const advanced = within(foundation).getByText('Advanced local settings').closest('details')!;
+  expect(advanced.open).toBe(false);
+  expect(within(advanced).getByLabelText('OpenCode working directory')).toBeTruthy();
+});
+
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
   const expectedSaved = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
@@ -356,6 +381,9 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   render(<App />);
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  for (const name of ['Local directories', 'Decision engine', 'Local PostgreSQL']) {
+    expect((screen.getByRole('group', { name, hidden: true }) as HTMLFieldSetElement).disabled).toBe(true);
+  }
   expect(invoke).not.toHaveBeenCalled();
 });
 
@@ -908,7 +936,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
     posting: evaluation.posting, paths: config.careerMaterialPaths, timeout_ms: null, on_event: {},
   });
   act(() => { vi.mocked(Channel).mock.calls.at(-1)?.[0]?.({ type: 'requirementsFiltered', contractVersion: 'jobfinder.jev.v1', filter }); });
-  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect(await screen.findByText('1 retained · 1 excluded')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'View filter details' })).toBeTruthy();
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   expect(screen.queryByText('Employer benefit, not a qualification.')).toBeNull();
@@ -935,7 +963,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
   });
   render(<App />);
   await openEvaluationInMain('2');
-  expect(await screen.findByText('1 retained for Jev · 1 excluded')).toBeTruthy();
+  expect(await screen.findByText('1 retained · 1 excluded')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'View filter details' })).toBeTruthy();
   expect(screen.queryByText('Retained for comparison.')).toBeNull();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(evaluation.posting);
@@ -1956,7 +1984,7 @@ test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ pos
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
-  await screen.findByText(/Run failed. No report was accepted; check Jev in Settings/);
+  await screen.findByText(/Run failed. No report was accepted; check the decision engine in Settings/);
   await screen.findByRole('button', { name: 'Set up or check Jev' });
   expect(screen.getByRole('heading', { name: `Run ${id}` })).toBeTruthy();
   expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
@@ -2329,4 +2357,26 @@ test('Evaluation suggests a manual provider switch on Jev 402 and never switches
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
   expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+});
+
+test('start screen tailors a CV without any evaluation', async () => {
+  const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
+    if (command === 'run_diagnostics') return ready;
+    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Tailored CV' }];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  const tailor = await screen.findByRole('button', { name: 'Generate tailored CV' });
+  expect((tailor as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText('Paste the job posting above first.')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
+  expect((screen.getByRole('button', { name: 'Generate tailored CV' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  const draft = await screen.findByLabelText('Tailored CV');
+  expect((draft as HTMLTextAreaElement).value).toBe('# Tailored CV');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds: ['cv'] } });
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+  expect(screen.getByText(/drafts are not stored/i)).toBeTruthy();
 });

@@ -78,7 +78,7 @@ fn resolve_key(provider: &str) -> Result<String, &'static str> {
             .filter(|key| !key.trim().is_empty())
             .ok_or("missing_key");
     }
-    if provider == crate::setup::DECISION_PROVIDER_CLEF {
+    if native_cloudflare_model(provider).is_some() {
         return crate::secrets::clef()
             .map_err(|_| "unavailable")?
             .filter(|key| !key.trim().is_empty())
@@ -93,12 +93,14 @@ fn resolve_key(provider: &str) -> Result<String, &'static str> {
 }
 
 /// Diagnostic slot per Provider. Jev keeps its `jev` slot; the free-tier
-/// hosted Provider reports as `clef-flash`, community as `laya`, local as `local`.
+/// hosted Providers report as `clef-flash` / `clef-omni`, community as `laya`, local as `local`.
 fn provider_id(provider: &str) -> &'static str {
     if provider == crate::setup::DECISION_PROVIDER_JEV {
         "jev"
     } else if provider == crate::setup::DECISION_PROVIDER_CLEF {
         "clef-flash"
+    } else if provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI {
+        "clef-omni"
     } else if provider == crate::setup::DECISION_PROVIDER_LAYA {
         "laya"
     } else if provider == crate::setup::DECISION_PROVIDER_LOCAL {
@@ -108,12 +110,23 @@ fn provider_id(provider: &str) -> &'static str {
     }
 }
 
+/// Providers riding the native Workers AI route (REST envelope + per-model
+/// selector) rather than the Jev-compatible contract.
+fn native_cloudflare_model(provider: &str) -> Option<&'static str> {
+    if provider == crate::setup::DECISION_PROVIDER_CLEF {
+        Some("clef-flash")
+    } else if provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI {
+        Some("clef-omni")
+    } else {
+        None
+    }
+}
 /// Conservative scoring policy, NOT measured calibration. Upstream confidence
 /// is probability-derived, not necessarily the selected probability. Require
 /// both at existing gates; tied choices supply no scoring evidence. Apply only
 /// after recording raw responses, and never change legacy Jev semantics.
 fn scoring_answers(provider: &str, mut answers: BTreeMap<String, Answer>) -> BTreeMap<String, Answer> {
-    if matches!(provider, crate::setup::DECISION_PROVIDER_CLEF | crate::setup::DECISION_PROVIDER_LAYA | crate::setup::DECISION_PROVIDER_LOCAL) {
+    if matches!(provider, crate::setup::DECISION_PROVIDER_CLEF | crate::setup::DECISION_PROVIDER_CLEF_OMNI | crate::setup::DECISION_PROVIDER_LAYA | crate::setup::DECISION_PROVIDER_LOCAL) {
         for answer in answers.values_mut() {
             let selected = answer.probabilities[&answer.choice];
             let tied = answer.probabilities.iter().any(|(choice, probability)|
@@ -255,10 +268,14 @@ async fn request(
     }
     // Only the native Workers AI route uses its model selector and REST envelope.
     // Jev-compatible custom endpoints retain their existing wire contract.
-    let cloudflare = reqwest::Url::parse(endpoint).is_ok_and(|url|
-        url.path().ends_with("/ai/run/@cf/cloudflare/clef-flash"));
+    // The model selector follows the endpoint path so each hosted Provider
+    // selects its own model; unknown paths stay on the Jev contract.
+    let cloudflare_model = reqwest::Url::parse(endpoint).ok().and_then(|url|
+        ["clef-flash", "clef-omni"].into_iter().find(|model|
+            url.path().ends_with(&format!("/ai/run/@cf/cloudflare/{model}"))));
+    let cloudflare = cloudflare_model.is_some();
     let mut payload = serde_json::to_value(batch).map_err(|_| ("invalid", None))?;
-    if cloudflare { payload["model"] = json!("clef-flash"); }
+    if let Some(model) = cloudflare_model { payload["model"] = json!(model); }
     let body = serde_json::to_vec(&payload).map_err(|_| ("invalid", None))?;
     // Bounded serialized payload, including repeated per-question retrieval.
     if body.len() > MAX_REQUEST {
@@ -305,6 +322,11 @@ async fn request(
                 return Err(("unavailable", None));
             }
             200 | 400 => {}
+            // Cloudflare documents HTTP 413 / 3006 as "Request too large":
+            // https://developers.cloudflare.com/workers-ai/platform/errors/
+            // Halving the batch and retrying is the correct response, the
+            // same as a token-limit rejection.
+            413 => return Err(("request_overflow", None)),
             _ => return Err(("unavailable", None)),
         }
         if response
@@ -327,7 +349,24 @@ async fn request(
         if status == 400 {
             let token_limit = serde_json::from_slice::<Value>(&bytes)
                 .is_ok_and(|error| error["detail"]["error_type"] == "max_tokens_exceeded");
-            return Err((if token_limit { "request_overflow" } else { "invalid_request" }, None));
+            // Cloudflare reports an over-context native request with its own
+            // envelope (errors array, e.g. context/token/length messages) rather
+            // than the token-limit shape above. Splitting the batch and retrying
+            // is the correct response there too; anything else stays invalid.
+            // Code 5007 ("No such model") is a configuration error, never overflow.
+            let cloudflare_overflow = !token_limit && cloudflare
+                && serde_json::from_slice::<Value>(&bytes).is_ok_and(|error| {
+                    error["errors"].as_array().is_some_and(|errors| {
+                        errors.iter().any(|error| {
+                            error["code"] != 5007 && error["message"].as_str().is_some_and(|message| {
+                                let message = message.to_lowercase();
+                                ["context", "token", "too large", "too long", "maximum", "max_tokens", "length"]
+                                    .iter().any(|marker| message.contains(marker))
+                            })
+                        })
+                    })
+                });
+            return Err((if token_limit || cloudflare_overflow { "request_overflow" } else { "invalid_request" }, None));
         }
         let decision = if cloudflare {
             let envelope: Value = serde_json::from_slice(&bytes)
@@ -503,26 +542,49 @@ async fn decide_batched(
     batch: &Batch,
     mode: Option<&str>,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
+    // Bounded parallelism across batches: at most MAX_CONCURRENT_REQUESTS in
+    // flight. Merging is order-free (answers keyed by ID, usage summed, model
+    // identical), so completion order changes nothing. A terminal error aborts
+    // the rest and propagates exactly as the serial loop did: quota stops the
+    // Run, overflow halves requeue, and nothing retries behind a spent quota.
+    const MAX_CONCURRENT_REQUESTS: usize = 4;
     let mut answers = BTreeMap::new();
     let mut usage: BTreeMap<String, u64> = BTreeMap::new();
     let mut model: Option<String> = None;
     let mut pending = request_batches(batch).map_err(|reason| (reason, None))?
         .into_iter().rev().collect::<Vec<_>>();
-    while let Some(sub) = pending.pop() {
-        let response = match decide(client, endpoint, key, &sub, mode).await {
+    let mut in_flight = tokio::task::JoinSet::new();
+    while !pending.is_empty() || !in_flight.is_empty() {
+        while !pending.is_empty() && in_flight.len() < MAX_CONCURRENT_REQUESTS {
+            let sub = pending.pop().unwrap();
+            let (owned_client, owned_endpoint, owned_key, owned_mode) =
+                (client.clone(), endpoint.to_owned(), key.to_owned(), mode.map(str::to_owned));
+            in_flight.spawn(async move {
+                let result = decide(&owned_client, &owned_endpoint, &owned_key, &sub, owned_mode.as_deref()).await;
+                (sub, result)
+            });
+        }
+        let (sub, result) = in_flight.join_next().await
+            .expect("join_next on a non-empty set")
+            .map_err(|_| ("unavailable", None))?;
+        match result {
             Err(("request_overflow", _)) if sub.questions.len() > 1 => {
                 let ids = sub.questions.keys().cloned().collect::<Vec<_>>();
                 let (first, second) = ids.split_at(ids.len() / 2);
                 pending.push(scoped_batch(&sub, second));
                 pending.push(scoped_batch(&sub, first));
-                continue;
             }
-            result => result?,
-        };
-        model.get_or_insert(response.model);
-        answers.extend(response.answers);
-        for (k, v) in response.usage {
-            *usage.entry(k).or_insert(0) += v;
+            Err((reason, raw)) => {
+                in_flight.abort_all();
+                return Err((reason, raw));
+            }
+            Ok(response) => {
+                model.get_or_insert(response.model);
+                answers.extend(response.answers);
+                for (k, v) in response.usage {
+                    *usage.entry(k).or_insert(0) += v;
+                }
+            }
         }
     }
     Ok(Response {
@@ -787,11 +849,20 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
             Ok(_) => return Diagnostic { id, status: "missing", message: "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents." },
             Err(()) => return Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry the Jev check." },
         }
-    } else if transport.provider == crate::setup::DECISION_PROVIDER_CLEF {
+    } else if let Some(model) = native_cloudflare_model(&transport.provider) {
+        // Both hosted Providers share the Cloudflare API token; messages name
+        // the selected model so readiness stays provider-specific.
+        let (missing, unavailable) = if model == "clef-omni" {
+            ("Enter your clef-omni key in setup (same Cloudflare API token as clef-flash). It is saved in the OS credential manager; the free tier needs no card.",
+             "Unlock the OS credential manager and retry the clef-omni check.")
+        } else {
+            ("Enter your clef-flash key in setup. It is saved in the OS credential manager; the free tier needs no card.",
+             "Unlock the OS credential manager and retry the clef-flash check.")
+        };
         match crate::secrets::clef() {
             Ok(Some(key)) if !key.trim().is_empty() => key,
-            Ok(_) => return Diagnostic { id, status: "missing", message: "Enter your clef-flash key in setup. It is saved in the OS credential manager; the free tier needs no card." },
-            Err(()) => return Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry the clef-flash check." },
+            Ok(_) => return Diagnostic { id, status: "missing", message: missing },
+            Err(()) => return Diagnostic { id, status: "unavailable", message: unavailable },
         }
     } else {
         String::new()
@@ -811,7 +882,9 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         model: "jev-latest".into(),
         questions: BTreeMap::from([(
             "check".into(),
-            Question::new(json!("Choose ready."), &[("ready", "Connection check")]),
+            // Cloudflare choice questions require 2-255 options; a single
+            // option is rejected with 400 before validation can succeed.
+            Question::new(json!("Choose ready."), &[("ready", "Connection check"), ("not_ready", "Connection failed")]),
         )]),
     };
     let result = match transport_client(transport) {
@@ -822,20 +895,24 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "ready", message: "laya community endpoint answered the connection check. Community endpoint: selected career text and retrieved saved statements leave the device; requests may be stored and are rate-limited per IP." },
         Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "ready", message: "Local sidecar is ready. Career Materials stay on this device; no career text leaves the machine." },
+        Ok(_) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI => Diagnostic { id, status: "ready", message: "clef-omni authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         Ok(_) => Diagnostic { id, status: "ready", message: "clef-flash authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "invalid", message: "laya community endpoint rejected the connection check. Verify the community endpoint URL; requests are rate-limited per IP." },
+        Err(("invalid_key", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI => Diagnostic { id, status: "invalid", message: "clef-omni rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_key", _)) => Diagnostic { id, status: "invalid", message: "clef-flash rejected the saved key. Replace it in setup; the key and server response are withheld." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "invalid", message: "laya returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "invalid", message: "The local sidecar returned an incompatible structured contract. Use a sidecar exposing the SystemOne shape before retrying." },
+        Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI => Diagnostic { id, status: "invalid", message: "clef-omni returned an incompatible structured contract. Check the supported API contract before retrying." },
         Err(("invalid_request" | "malformed_output" | "incomplete_output", _)) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
-        Err(("quota_exhausted", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF => Diagnostic { id, status: "unavailable", message: "clef-flash daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
+        Err(("quota_exhausted", _)) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF || transport.provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI => Diagnostic { id, status: "unavailable", message: "clef daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
         Err(("payment_required", _)) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(("payment_required", _)) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_JEV => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LAYA => Diagnostic { id, status: "unavailable", message: "laya is unavailable or its bounded check failed. Check connectivity; community requests are rate-limited per IP and jobFinder will recheck automatically while the window is visible." },
         Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_LOCAL => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start llama-server with Julia-1 using the download and launch instructions in Settings, and keep it running. Expected default endpoint: http://127.0.0.1:8080/v1/systemone; if you changed the port, verify the saved localhost endpoint. Select Check saved settings after startup; Evaluation start stays blocked until readiness recovers. jobFinder rechecks automatically while the window is visible." },
+        Err(_) if transport.provider == crate::setup::DECISION_PROVIDER_CLEF_OMNI => Diagnostic { id, status: "unavailable", message: "clef-omni is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
         Err(_) => Diagnostic { id, status: "unavailable", message: "clef-flash is unavailable or its bounded check failed. Check connectivity; jobFinder will recheck automatically while the window is visible." },
     }
 }
@@ -962,8 +1039,7 @@ mod tests {
     async fn server_replies(
         replies: Vec<(u16, String)>,
         declared_length: Option<usize>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
@@ -994,6 +1070,59 @@ mod tests {
                 let header = format!(
                     "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     declared_length.unwrap_or(body.len())
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+            requests
+        });
+        (format!("http://{address}"), task)
+    }
+
+    /// Order-independent mock: the reply is computed from the request body, so
+    /// concurrently in-flight batches cannot receive each other's scripted
+    /// replies. Strictly-sequenced `server_replies` scripts go stale as soon
+    /// as more than one batch is in flight.
+    async fn server_dynamic(
+        handler: impl Fn(Value) -> (u16, String) + Send + Sync + 'static,
+        max_requests: usize,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..max_requests {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    let mut buffer = [0; 8192];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if bytes.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                let sent: Value = serde_json::from_str(
+                    requests.last().unwrap().split("\r\n\r\n").nth(1).unwrap(),
+                )
+                .unwrap();
+                let (status, body) = handler(sent);
+                let header = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
                 );
                 socket.write_all(header.as_bytes()).await.unwrap();
                 let _ = socket.write_all(body.as_bytes()).await;
@@ -1044,7 +1173,7 @@ mod tests {
         assert_eq!(missing.status, "missing");
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
         let ready = json!({"model": "clef-flash-1", "answers": {"check": {
-            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
         let check = diagnostic_for(&Transport {
@@ -1096,7 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn laya_readiness_uses_connection_check_only_and_reports_storage_warning() {
         let ready = json!({"model": "laya-1", "answers": {"check": {
-            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
         let check = diagnostic_for(&Transport {
@@ -1225,6 +1354,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloudflare_oversize_splits_and_retries_without_raw() {
+        let client = client().unwrap();
+        // HTTP 413 (documented code 3006 "Request too large") is splittable.
+        let (url, task) = server(vec![413], json!({"success": false, "errors": [{"code": 3006, "message": "Request is too large"}]}).to_string(), None).await;
+        let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+        assert_eq!(reason, "request_overflow");
+        assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
+        task.await.unwrap();
+        // A Cloudflare context/token/length 400 is splittable too ...
+        for body in [
+            json!({"success": false, "errors": [{"message": "Input exceeds the maximum context window"}]}).to_string(),
+            json!({"success": false, "errors": [{"code": 5004, "message": "Query too long"}]}).to_string(),
+        ] {
+            let (url, task) = server(vec![400], body, None).await;
+            let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            assert_eq!(reason, "request_overflow");
+            assert!(raw.is_none());
+            task.await.unwrap();
+        }
+        // ... while other Cloudflare 400s stay invalid, including code 5007.
+        for body in [
+            json!({"success": false, "errors": [{"code": 5007, "message": "No such model clef-flash or task"}]}).to_string(),
+            json!({"success": false, "errors": [{"code": 3003, "message": "Request is missing headers"}]}).to_string(),
+        ] {
+            let (url, task) = server(vec![400], body, None).await;
+            let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            assert_eq!(reason, "invalid_request");
+            assert!(raw.is_none());
+            task.await.unwrap();
+        }
+        // Splitting recovers: a 413 on the full batch halves the questions.
+        // The mock answers from the request content so concurrent halves
+        // cannot receive each other's scripted replies.
+        let mut two = batch();
+        two.questions.insert("r1".into(), Question::new(
+            json!("Match?"),
+            &[("meets", "Evidence"), ("unknown", "No evidence")],
+        ));
+        let (url, task) = server_dynamic(|sent: Value| {
+            let ids = sent["questions"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            if ids.len() > 1 {
+                (413, json!({"success": false, "errors": [{"code": 3006, "message": "Request is too large"}]}).to_string())
+            } else {
+                (200, json!({"success": true, "result": {"model": "clef-flash",
+                    "answers": {&ids[0]: {"type": "choice", "choice": "meets",
+                        "probabilities": {"meets": 0.9, "unknown": 0.1}, "confidence": 0.8}},
+                    "usage": {}}}).to_string())
+            }
+        }, 3).await;
+        let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
+        let merged = decide_batched(&client, &endpoint, "test-key", &two, None).await.unwrap();
+        assert_eq!(merged.answers.len(), 2);
+        assert!(merged.answers.contains_key("r0") && merged.answers.contains_key("r1"));
+        assert_eq!(task.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn quota_exhausted_run_fails_without_report_and_stays_retryable() {
         let snapshots = [Snapshot {
             position: 0,
@@ -1278,10 +1467,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloudflare_native_transport_selects_clef_omni_model_per_endpoint() {
+        let client = client().unwrap();
+        let mut decision = response();
+        decision["model"] = json!("clef-omni");
+        let (url, task) = server(vec![200], json!({"success": true, "errors": [], "result": decision}).to_string(), None).await;
+        let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-omni");
+        let result = request(&client, &endpoint, "test-key", &batch()).await.unwrap();
+        assert_eq!(result.model, "clef-omni");
+        let requests = task.await.unwrap();
+        let sent: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(sent["model"], "clef-omni");
+    }
+
+    #[tokio::test]
     async fn jev_billing_failure_suggests_a_manual_switch_without_transient_retries() {
         let _guard = clef_key_lock().lock().unwrap();
         let ready = json!({"model": "jev-1.13.0", "answers": {"check": {
-            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![
             (402, "SECRET account and billing details".into()),
@@ -1319,7 +1522,7 @@ mod tests {
     #[tokio::test]
     async fn custom_transport_hits_the_configured_endpoint() {
         let ready = json!({"model": "custom-1", "answers": {"check": {
-            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
         let transport = Transport { provider: "custom".into(), endpoint: url, ..Transport::jev() };
@@ -1406,7 +1609,7 @@ mod tests {
         crate::secrets::set(crate::secrets::JEV, "test-jev-key").unwrap();
         // Contract/policy controls, not empirical model calibration.
         for provider in [crate::setup::DECISION_PROVIDER_LOCAL, crate::setup::DECISION_PROVIDER_LAYA,
-            crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_JEV] {
+            crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_CLEF_OMNI, crate::setup::DECISION_PROVIDER_JEV] {
             for (choice, probability, confidence, free_status, jev_status) in [
                 ("meets", 0.699, 0.95, "unknown", "meets"),
                 ("meets", 0.70, 0.70, "meets", "meets"),
@@ -1432,11 +1635,11 @@ mod tests {
                 let matching = json!({"model":"boundary-fixture", "answers": {
                     "r0_c0":{"type":"choice","choice":choice,"confidence":confidence,"probabilities":probabilities}
                 },"usage":{}});
-                let wire = |response: Value| if provider == crate::setup::DECISION_PROVIDER_CLEF {
+                let wire = |response: Value| if native_cloudflare_model(provider).is_some() {
                     json!({"success":true,"result":response}).to_string()
                 } else { response.to_string() };
                 let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching.clone()))], None).await;
-                let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
+                let route = if let Some(model) = native_cloudflare_model(provider) { format!("/ai/run/@cf/cloudflare/{model}") } else { "/v1/systemone".into() };
                 let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}"), community_consent_endpoint: Some(format!("{url}{route}")) };
                 let snapshots = [Snapshot { position:0, source_path:"cv.md".into(), content:b"Python development".to_vec(), byte_length:18, modified_unix_ms:None }];
                 let (_sender, receiver) = watch::channel(false);
@@ -1510,7 +1713,7 @@ mod tests {
         // Scripted contract fixtures, NOT measurements of a model's linguistic accuracy.
         for posting in ["Dein Profil:\nErfahrung mit Python\nEnglisch auf muttersprachlichem Niveau",
             "Requisiti:\nEsperienza con Python\nInglese a livello madrelingua"] {
-            for provider in [crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_LOCAL] {
+            for provider in [crate::setup::DECISION_PROVIDER_CLEF, crate::setup::DECISION_PROVIDER_CLEF_OMNI, crate::setup::DECISION_PROVIDER_LOCAL] {
                 let snapshots = [Snapshot { position: 0, source_path: "cv.md".into(),
                     content: b"Python development. Professional working proficiency in English.".to_vec(),
                     byte_length: 66, modified_unix_ms: None }];
@@ -1522,11 +1725,11 @@ mod tests {
                     "r0_c0":{"type":"choice","choice":"meets","confidence":0.70,"probabilities":{"meets":0.70,"partially_meets":0.10,"misses":0.0,"unknown":0.20,"conflicts":0.0}},
                     "r1_c0":{"type":"choice","choice":"unknown","confidence":0.95,"probabilities":{"meets":0.0,"partially_meets":0.0,"misses":0.0,"unknown":1.0,"conflicts":0.0}}
                 },"usage":{}});
-                let wire = |response: Value| if provider == crate::setup::DECISION_PROVIDER_CLEF {
+                let wire = |response: Value| if native_cloudflare_model(provider).is_some() {
                     json!({"success": true, "result": response}).to_string()
                 } else { response.to_string() };
                 let (url, server) = server_replies(vec![(200, wire(classification)), (200, wire(matching))], None).await;
-                let route = if provider == crate::setup::DECISION_PROVIDER_CLEF { "/ai/run/@cf/cloudflare/clef-flash" } else { "/v1/systemone" };
+                let route = if let Some(model) = native_cloudflare_model(provider) { format!("/ai/run/@cf/cloudflare/{model}") } else { "/v1/systemone".into() };
                 let transport = Transport { provider: provider.into(), endpoint: format!("{url}{route}"), community_consent_endpoint: Some(format!("{url}{route}")) };
                 let (_sender, receiver) = watch::channel(false);
                 let result = evaluate_with_transport(&transport, posting, &snapshots, &BTreeMap::new(),
@@ -1590,18 +1793,24 @@ mod tests {
         let ids = batch.questions.keys().cloned().collect::<Vec<_>>();
         assert_eq!(ids.len(), 4);
         // Live Jev's HTTP 400 token-limit envelope, not an option-count rejection.
+        // The mock splits by content: multi-question batches overflow, single
+        // questions answer, so concurrent arrivals cannot cross replies.
         let limit = json!({"detail": {"error_type": "max_tokens_exceeded"}}).to_string();
-        let mut replies = vec![(400, limit.clone())];
-        for pair in ids.chunks(2) {
-            replies.push((400, limit.clone()));
-            for id in pair {
-                let sub = scoped_batch(&batch, std::slice::from_ref(id));
-                let mut response = fake(&sub, "semantic_memory").unwrap();
-                response.usage = BTreeMap::from([("input_tokens".into(), 10), ("output_tokens".into(), 4)]);
-                replies.push((200, serde_json::to_string(&response).unwrap()));
+        let (url, task) = server_dynamic({
+            let batch = batch.clone();
+            let limit = limit.clone();
+            move |sent: Value| {
+                let ids = sent["questions"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+                if ids.len() > 1 {
+                    (400, limit.clone())
+                } else {
+                    let sub = scoped_batch(&batch, &ids);
+                    let mut response = fake(&sub, "semantic_memory").unwrap();
+                    response.usage = BTreeMap::from([("input_tokens".into(), 10), ("output_tokens".into(), 4)]);
+                    (200, serde_json::to_string(&response).unwrap())
+                }
             }
-        }
-        let (url, task) = server_replies(replies, None).await;
+        }, 7).await;
         let merged = decide_batched(&client().unwrap(), &url, "test-key", &batch, None).await.unwrap();
         let requests = task.await.unwrap();
         assert_eq!(requests.len(), 7);
@@ -2165,7 +2374,7 @@ mod tests {
     #[tokio::test]
     async fn local_readiness_reports_local_privacy_after_connection_check_only() {
         let ready = json!({"model": "Julia-1-local", "answers": {"check": {
-            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0}, "confidence": 1.0,
+            "type": "choice", "choice": "ready", "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0,
         }}, "usage": {"input_tokens": 12, "output_tokens": 4}});
         let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
         let check = diagnostic_for(&Transport {

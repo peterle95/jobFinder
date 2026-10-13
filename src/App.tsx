@@ -56,6 +56,7 @@ export type Run = {
   model: string; provider?: string; endpoint?: string; effort: string; diagnostics?: RunDiagnostic[];
 };
 type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string };
+type DirectDocument = { kind: 'cv' | 'cover_letter'; content: string };
 type Evaluation = {
     id: string; posting: string; lifecycle: string; acceptedReport: Report | null; reportRunId?: string | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[]; documents: GeneratedDocument[];
@@ -72,12 +73,17 @@ const defaults: Config = {
 const layaEndpoint = 'https://api.laya.community/v1/systemone';
 const localEndpointDefault = 'http://127.0.0.1:8080/v1/systemone';
 const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
+const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
   jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
+  'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
   laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
   local: 'Local-only: Career Materials stay on this device; no career text leaves the machine.',
 };
+const clefEndpointFor = (provider?: string) =>
+  provider === 'clef-omni' ? clefOmniEndpointTemplate : clefEndpointTemplate;
+const isClefProvider = (provider?: string) => provider === 'clef-flash' || provider === 'clef-omni';
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
 const isCommunityEndpoint = (endpoint?: string) => {
@@ -322,7 +328,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         decisionEndpoint: value === previous.decisionProvider ? previous.decisionEndpoint
           : savedConfig?.decisionProvider === value ? savedConfig.decisionEndpoint
           : value === 'local' ? localEndpointDefault
-          : value === 'clef-flash' ? clefEndpointTemplate : defaults.decisionEndpoint }));
+          : isClefProvider(value) ? clefEndpointFor(value) : defaults.decisionEndpoint }));
     }
   }
 
@@ -443,24 +449,37 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
         {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} initialSearch={qualificationSearch} />}
         <section className="glass setup" aria-labelledby="setup-title">
-          <div className="section-heading"><div><p className="eyebrow">01 / Foundation</p><h2 id="setup-title">Make yourself at home</h2></div><span className="badge">On this device</span></div>
-          <form onSubmit={save}>
-            <fieldset disabled={busy || workBusy || !desktop}><legend>Local directories</legend>
-              <div className="field-block"><div className="field-label-row"><span className="field-name">General information repository</span><span className="field-help"><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button><span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span></div><input id="repository-field" required value={config.repository} placeholder={'C:\\Users\\you\\Career'}
+          <div className="setup-heading">
+            <div className="setup-kicker"><p className="eyebrow">01 / Foundation</p><span className="badge setup-device">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="12" rx="2" /><path d="M12 15v5M8 20h8" /></svg>On this device
+            </span></div>
+            <h2 id="setup-title">Make yourself at home</h2>
+            <p className="setup-intro">Choose your read-only sources and the engine used for Evaluations.</p>
+          </div>
+          <form className="setup-form" onSubmit={save}>
+            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
+              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 2h18" /></svg></span>Local directories
+            </legend>
+              <div className="field-block"><div className="field-label-row"><label className="field-name" htmlFor="repository-field">General information repository</label><span className="field-help"><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button><span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span></div><input id="repository-field" className="setup-path" required value={config.repository} placeholder={'C:\\Users\\you\\Career'}
                 autoComplete="off" spellCheck={false}
-                aria-label="General information repository"
+                aria-describedby="repository-help"
                 onChange={event => setConfig({ ...config, repository: event.target.value })} /></div>
-              <label>Career-material files<textarea value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
+              <label>Career-material files<textarea className="setup-path" aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
-              <p className="helper">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-              <label>Decision-engine provider<select aria-label="Decision-engine provider" value={config.decisionProvider || 'jev'}
+              <p className="helper" id="career-material-help">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+            </fieldset>
+            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
+              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="6" width="12" height="12" rx="3" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /><rect x="10" y="10" width="4" height="4" rx="1" /></svg></span>Decision engine
+            </legend>
+              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'jev'}
                 onChange={event => pickProvider(event.target.value)}>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
+                <option value="clef-omni">clef-omni (free-tier hosted, larger)</option>
                 <option value="jev">jev (paid legacy)</option>
                 <option value="laya">laya (community)</option>
                 <option value="local">Julia-1 / kev-0.8B (local sidecar, offline)</option>
-              </select></label>
-              <p className="helper">{privacyFor(config.decisionProvider)}</p>
+              </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
+              <p className="helper setup-privacy" id="decision-privacy">{privacyFor(config.decisionProvider)}</p>
               {layaWarning && <div className="history-confirm" role="alertdialog" aria-label="Community endpoint warning">
                 <p>Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials. Use the community endpoint?</p>
                 <p>Recipient: {layaWarning}</p>
@@ -468,19 +487,19 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                   <button type="button" onClick={() => setLayaWarning(null)}>Not now</button></div>
               </div>}
               {config.decisionProvider === 'local' && <>
-                <label>Local engine setup<select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
+                <label>Local engine setup<span className="setup-select"><select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
                   <option value="Julia-1">Julia-1</option><option value="Kev-0.8B">kev-0.8B</option>
-                </select></label>
+                </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
                 <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
               </>}
-              {config.decisionProvider === 'clef-flash' && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
-              <label>Decision-engine endpoint<input value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : config.decisionProvider === 'clef-flash' ? clefEndpointTemplate : defaults.decisionEndpoint}
+              {isClefProvider(config.decisionProvider) && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
+              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : isClefProvider(config.decisionProvider) ? clefEndpointFor(config.decisionProvider) : defaults.decisionEndpoint}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
-              <label>Decision-engine key<input type="password" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
-              <p className="helper">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
+              <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
+              <p className="helper setup-security" id="setup-security"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" /><path d="m8.5 12 2.5 2.5 4.5-5" /></svg><span>Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</span></p>
             </fieldset>
-            <details><summary>Advanced local settings</summary>
+            <details className="setup-advanced"><summary>Advanced local settings<span className="helper">Optional</span></summary>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local PostgreSQL</legend>
               {textField('workingDirectory', 'OpenCode working directory', 'Automatic app-data directory')}
               <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
@@ -490,7 +509,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
               <p className="helper">Only loopback PostgreSQL is supported. Setup creates a dedicated role and database; embedded migrations apply automatically.</p>
             </fieldset>
             </details>
-            <div className="actions"><button className="primary" disabled={busy || workBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
+            <div className="actions setup-actions"><button className="primary" disabled={busy || workBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
           </form>
           {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
             <fieldset disabled={busy || workBusy || !desktop}><legend>One-time PostgreSQL setup</legend>
@@ -517,7 +536,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -551,7 +570,7 @@ function RequirementFilterSummary({ filter }: { filter: RequirementFilter }) {
   const excluded = filter.items.filter(item => !item.included).length;
   return <section className="filter-summary" aria-label="Requirement filter">
     <div className="section-heading"><div><h3>Requirement selection</h3>
-    <p className="helper">{included} retained for Jev · {excluded} excluded</p></div>
+    <p className="helper">{included} retained · {excluded} excluded</p></div>
     <button type="button" className="quiet-button" aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>{expanded ? 'Hide filter details' : 'View filter details'}</button></div>
     {filter.truncated && <p role="alert">This posting exceeded the filter limit. Review the details before relying on the result.</p>}
     <div id={detailsId} hidden={!expanded}>{expanded && <RequirementFilterPanel filter={filter} />}</div>
@@ -619,7 +638,11 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
-  const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy;
+  const [directDocs, setDirectDocs] = useState<DirectDocument[]>([]);
+  const [directDrafts, setDirectDrafts] = useState<Record<string, string>>({});
+  const [directBusy, setDirectBusy] = useState(false);
+  const [directNotice, setDirectNotice] = useState('');
+  const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy || directBusy;
   const desktop = isTauri();
 
   function updateDiagnostics(checks: Diagnostic[]) {
@@ -681,6 +704,7 @@ function EvaluationApp() {
     selectionVersion.current++;
     setConfirmations({});
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+    setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
     setRunEvents([]);
     setEvalNotice('Settings updated.');
     void loadSavedConfig();
@@ -714,7 +738,7 @@ function EvaluationApp() {
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
     };
-    const retry = diagnostics.some(item => ['jev', 'clef-flash', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
+    const retry = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -760,9 +784,9 @@ function EvaluationApp() {
       const latestRun = result.runs.at(-1);
       setEvalNotice(latestRun?.lifecycle === 'completed' && result.acceptedReport
         ? `Evaluation ${result.lifecycle}. Report accepted with score ${result.acceptedReport.score}/100.`
-        : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; ${result.lifecycle === 'cancelled' ? '' : 'check Jev in Settings and '}review the Run lifecycle.`);
+        : `Run ${latestRun?.lifecycle ?? result.lifecycle}. No report was accepted; ${result.lifecycle === 'cancelled' ? '' : 'check the decision engine in Settings and '}review the Run lifecycle.`);
     } catch (error) {
-      if (!clearExpiredEvaluation(error)) setEvalNotice('The Evaluation could not complete. Check the source boundary and Jev readiness in Settings, then retry.');
+      if (!clearExpiredEvaluation(error)) setEvalNotice('The Evaluation could not complete. Check the source boundary and decision-engine readiness in Settings, then retry.');
       void refreshDiagnostics().catch(() => {});
     } finally { setEvalBusy(false); }
   }
@@ -770,6 +794,7 @@ function EvaluationApp() {
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
+    setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
@@ -888,6 +913,42 @@ function EvaluationApp() {
     catch { setDocumentNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
   }
 
+  async function generateDirectDocuments(kinds: DirectDocument['kind'][]) {
+    if (!savedConfig || !posting.trim() || directBusy) return;
+    setDirectBusy(true);
+    setDirectNotice('Tailoring documents from the posting and your career materials...');
+    try {
+      const documents = await invoke<DirectDocument[]>('generate_documents_direct', {
+        request: { posting, paths: savedConfig.careerMaterialPaths, kinds },
+      });
+      setDirectDocs(documents);
+      setDirectDrafts({});
+      setDirectNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
+        setDirectNotice(opencodeUnavailableNotice);
+        void refreshDiagnostics().catch(() => {});
+      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
+        setDirectNotice('Document tailoring cancelled. No drafts were created.');
+      } else {
+        setDirectNotice('Tailored documents could not be generated. Check OpenCode readiness and the source boundary in Settings, then retry.');
+      }
+    } finally { setDirectBusy(false); }
+  }
+
+  async function cancelDirectDocuments() {
+    setDirectNotice('Cancelling document tailoring...');
+    try { await invoke('cancel_active_evaluation'); }
+    catch { setDirectNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
+  }
+
+  async function copyDirectDocument(document: DirectDocument) {
+    try {
+      await navigator.clipboard.writeText(directDrafts[document.kind] ?? document.content);
+      setDirectNotice(`${documentName(document.kind)} copied.`);
+    } catch { setDirectNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
+  }
+
   async function saveDocument(document: GeneratedDocument) {
     if (!evaluation) return;
     const content = documentDrafts[document.id] ?? document.content;
@@ -917,14 +978,48 @@ function EvaluationApp() {
     }
   }
 
-   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
-   const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
+  function printDirectCv() {
+    try {
+      window.print();
+      setDirectNotice('Choose Microsoft Print to PDF in the print dialog to save your CV. These drafts are not saved in jobFinder; copy or print them now.');
+    } catch {
+      setDirectNotice('The print dialog could not open. Your tailored CV is still available; try Print / Save as PDF again.');
+    }
+  }
+
+   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
+   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
+   const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const postgresReady = storageReady(diagnostics);
    const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
    const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
      : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
    const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+   const directGate = !desktop ? 'Open the desktop app to tailor documents'
+    : !opencodeReady ? 'Connect OpenCode to tailor documents'
+    : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
+    : !posting.trim() ? 'Paste the job posting above first' : '';
+  const directDocuments = <section className="generated-documents direct-documents" aria-label="Tailored documents"><h3>Tailor a CV / cover letter — no evaluation needed</h3>
+      <p className="helper">Drafts are tailored precisely to the posting above from your saved career materials. No decision engine and no saved history required; drafts are not stored — copy or print them now.</p>
+      {directGate && <p className="helper" id="direct-document-gate">{directGate}.</p>}
+      <div className="actions" title={directGate}>
+        <button type="button" aria-describedby={directGate ? 'direct-document-gate' : undefined} title={directGate} onClick={() => void generateDirectDocuments(['cv'])} disabled={!!directGate || workBusy}>Generate tailored CV</button>
+        <button type="button" title={directGate} onClick={() => void generateDirectDocuments(['cover_letter'])} disabled={!!directGate || workBusy}>Generate tailored cover letter</button>
+        <button type="button" title={directGate} onClick={() => void generateDirectDocuments(['cv', 'cover_letter'])} disabled={!!directGate || workBusy}>Generate tailored both</button>
+        {directBusy && <button type="button" onClick={() => void cancelDirectDocuments()} disabled={!desktop}>Cancel tailoring</button>}
+      </div>
+      {directNotice && <p className="helper" role="status">{directNotice}</p>}
+      {directDocs.map(document => {
+        const draft = directDrafts[document.kind] ?? document.content;
+        const label = documentName(document.kind);
+        return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.kind}><div><label>{label}<textarea aria-label={`Tailored ${label}`} value={draft} onChange={event => setDirectDrafts(previous => ({ ...previous, [document.kind]: event.target.value }))} /></label>
+          <div className="actions"><button type="button" onClick={() => void copyDirectDocument(document)}>Copy {label}</button>
+            {document.kind === 'cv' && <button type="button" className="primary" onClick={printDirectCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div></div>
+          {document.kind === 'cv' && <CvPreview markdown={draft} />}
+        </section>;
+      })}
+    </section>;
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
@@ -1010,6 +1105,7 @@ function EvaluationApp() {
       if (workBusy) return;
       selectionVersion.current++;
       setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);       setRunEvents([]); setPosting('');
+      setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
       setEvalNotice('');
     } else if (screen !== 'index') setReportScreen(screen);
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
@@ -1047,6 +1143,7 @@ function EvaluationApp() {
         {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
         {evaluationContext}
       </div>}
+      <div className="legacy-content">{directDocuments}</div>
     </StartView>}
   </DesignShell>;
 }

@@ -680,6 +680,39 @@ pub async fn diagnostic() -> Diagnostic {
     }
 }
 
+/// Fixed prompt for direct tailored drafts (no Evaluation). Same grounding
+/// rules as Generated Documents but without an accepted report: OpenCode must
+/// read only the temporary frozen files, mirror posting language only where
+/// frozen evidence supports it, and never invent facts.
+pub fn documents_prompt_direct(
+    posting: &str,
+    frozen_dir: &str,
+    sources: &[(String, String)],
+    kinds: &[String],
+) -> String {
+    let mut prompt = String::from(
+        "Generate tailored application documents for THIS posting from the candidate's frozen career materials; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Mirror the posting's language and foreground the experience most relevant to it, but only where frozen evidence supports it. Silently omit anything the materials do not support; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths evidenced in the materials; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
+    );
+    prompt.push_str("Prompt version: ");
+    prompt.push_str(DOCUMENTS_PROMPT_VERSION);
+    prompt.push('\n');
+    prompt.push_str(posting);
+    prompt.push_str("\nFrozen directory:\n");
+    prompt.push_str(frozen_dir);
+    prompt.push_str("\nFrozen files (relative filenames):\n");
+    for (_, frozen) in sources {
+        prompt.push_str(frozen);
+        prompt.push('\n');
+    }
+    prompt.push_str("Requested document kinds:\n");
+    for kind in kinds {
+        prompt.push_str("- ");
+        prompt.push_str(kind);
+        prompt.push('\n');
+    }
+    prompt
+}
+
 /// Fixed prompt for Generated Documents. It passes a compact accepted-report
 /// summary (score, recommendation, strengths, and per-criterion title, weight,
 /// status, rationale, and qualification verdict) plus frozen relative
@@ -691,8 +724,7 @@ pub fn documents_prompt(
     frozen_dir: &str,
     sources: &[(String, String)],
     kinds: &[String],
-) -> String {
-    let criteria = accepted_report
+) -> String {    let criteria = accepted_report
         .get("criteria")
         .and_then(Value::as_array)
         .map(|criteria| {
@@ -1659,8 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn documents_prompt_uses_only_frozen_snapshots_and_requests_exact_kinds() {
-        let source_path = r"C:\career\profile.md";
+    fn documents_prompt_uses_only_frozen_snapshots_and_requests_exact_kinds() {        let source_path = r"C:\career\profile.md";
         let prompt = documents_prompt(
             "posting",
             &json!({
@@ -1704,5 +1735,28 @@ mod tests {
         assert!(prompt.contains("never invent"));
         assert!(prompt.contains("single-column"));
         assert!(prompt.contains("documents.v2"));
+    }
+
+    #[test]
+    fn direct_documents_prompt_grounds_without_an_accepted_report() {
+        let source_path = r"C:\career\profile.md";
+        let prompt = documents_prompt_direct(
+            "Junior frontend posting",
+            "C:\\work\\jobfinder-frozen-documents-1",
+            &[(source_path.into(), "snapshot-0.bin".into())],
+            &["cv".into()],
+        );
+        assert!(prompt.contains("do not produce a generic CV"));
+        assert!(prompt.contains("Use only the frozen files"));
+        assert!(prompt.contains("Do not write"));
+        assert!(prompt.contains("traceable"));
+        assert!(prompt.contains("never invent"));
+        assert!(prompt.contains("single-column"));
+        assert!(prompt.contains("- cv"));
+        assert!(prompt.contains("Do not include report"));
+        assert!(prompt.contains("snapshot-0.bin"));
+        assert!(!prompt.contains(source_path));
+        assert!(!prompt.contains("Accepted report"));
+        assert!(prompt.contains("Junior frontend posting"));
     }
 }

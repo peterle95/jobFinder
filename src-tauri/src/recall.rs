@@ -33,7 +33,7 @@ fn mix<'a>(verdicts: impl Iterator<Item = &'a QualificationVerdict>) -> Value {
 fn decisions(run: &storage::Run) -> (BTreeMap<String, jev::Answer>, BTreeMap<String, jev::Answer>) {
     let mut classes = BTreeMap::new();
     let mut matches = BTreeMap::new();
-    for diagnostic in run.diagnostics.iter().filter(|d| matches!(d.kind.as_str(), "jev" | "clef-flash" | "local" | "laya")) {
+    for diagnostic in run.diagnostics.iter().filter(|d| matches!(d.kind.as_str(), "jev" | "clef-flash" | "clef-omni" | "local" | "laya")) {
         if let Ok(response) = serde_json::from_slice::<jev::Response>(&diagnostic.content) {
             for (id, answer) in response.answers {
                 if id.contains('_') { matches.insert(id, answer); }

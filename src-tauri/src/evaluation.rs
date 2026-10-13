@@ -189,6 +189,20 @@ pub const MIN_PARTIAL_CONFIDENCE: f64 = 0.50;
 pub const MIN_QUALIFICATION_CONFIDENCE: f64 = MIN_MATCH_CONFIDENCE;
 // Reserve unknown/conflict options; visit every statement rather than truncate recall.
 const QUALIFICATIONS_PER_QUESTION: usize = 18;
+/// Inline discovery criteria carry a short statement excerpt so the decision
+/// binds each ID to its content (measured: Flash/inline fixed binary
+/// discrimination vs ID-only reference). Capped so 20-option menus stay
+/// bounded; full statements remain in state for verification.
+const MAX_INLINE_STATEMENT: usize = 300;
+
+fn inline_statement(statement: &str) -> String {
+    let clipped: String = statement.chars().take(MAX_INLINE_STATEMENT).collect();
+    if clipped.chars().count() < statement.chars().count() {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
 const MAX_TEXT: usize = 2000;
 const MAX_STATE_BYTES: usize = 200_000;
 
@@ -510,7 +524,7 @@ pub fn matching(
             for (index, statement, verdict) in entries {
                 let memory_id = format!("m{index}");
                 saved_qualifications.insert(memory_id.clone(), json!({"statement": statement, "verdict": verdict}));
-                question.criteria.insert(memory_id.clone(), json!(format!("Saved qualification `{memory_id}` is potentially useful and needs independent applicability verification.")));
+                question.criteria.insert(memory_id.clone(), json!(format!("Saved qualification `{memory_id}` (\"{}\") is potentially useful and needs independent applicability verification.", inline_statement(statement))));
             }
             questions.insert(format!("{}_memory{page}", r.id), question);
         }
@@ -1718,5 +1732,53 @@ mod tests {
         assert_eq!(report["criteria"][0]["status"], "unknown");
         assert_eq!(report["score"], 0);
         assert_eq!(report["criteria"][0]["evidence"], json!([]));
+    }
+
+    /// Calibration record, NOT a threshold change. Each row replays a measured
+    /// live outcome through the real report path: the confidence fed in is
+    /// min(reported, selected probability), exactly what jev scoring_answers
+    /// stores for free-tier providers. If a future change moves a gate, this
+    /// table must move with measured justification, never by blind lowering.
+    #[test]
+    fn gate_calibration_fixture_records_measured_b0_type_outcomes() {
+        let requirements = requirements("Experience with TypeScript");
+        let classes = BTreeMap::from([("r0".into(), answer("must_have", 1.0))]);
+        let remembered = BTreeMap::from([("typescript experience".into(), QualificationVerdict::Have)]);
+        // (case, full choice, reported confidence, selected probability, partial confidence or None, expected status)
+        for (case, choice, confidence, probability, partial, expected) in [
+            ("flash b0: right choice, low squared confidence", "applies", 0.378f64, 0.8074f64, None::<(f64, f64)>, "unknown"),
+            ("omni b0: right choice, misses full gate by 0.01", "applies", 0.6906f64, 0.9155f64, None::<(f64, f64)>, "unknown"),
+            ("exact full boundary", "applies", 0.70f64, 0.70f64, None::<(f64, f64)>, "meets"),
+            ("clear full pass", "applies", 0.86f64, 0.96f64, None::<(f64, f64)>, "meets"),
+            ("wrong choice stays unknown at any confidence", "unknown", 0.95f64, 0.99f64, None::<(f64, f64)>, "unknown"),
+            ("omni b4 partial: full fails, component passes", "unknown", 0.10f64, 0.90f64, Some((0.7467f64, 0.9321f64)), "partially_meets"),
+            ("weak partial stays unknown", "unknown", 0.10f64, 0.90f64, Some((0.40f64, 0.60f64)), "unknown"),
+        ] {
+            let scored = confidence.min(probability);
+            let mut matches = BTreeMap::from([("r0_memory0".into(), answer("m0", 0.50))]);
+            matches.insert("r0_memory0_m0".into(), Answer {
+                kind: "choice".into(),
+                choice: choice.into(),
+                confidence: scored,
+                probabilities: BTreeMap::from([
+                    ("applies".into(), if choice == "applies" { probability } else { 1.0 - probability }),
+                    ("unknown".into(), if choice == "unknown" { probability } else { 1.0 - probability }),
+                ]),
+            });
+            if let Some((partial_confidence, partial_probability)) = partial {
+                matches.insert("r0_memory0_m0_partial".into(), Answer {
+                    kind: "choice".into(),
+                    choice: "applies".into(),
+                    confidence: partial_confidence.min(partial_probability),
+                    probabilities: BTreeMap::from([
+                        ("applies".into(), partial_probability),
+                        ("unknown".into(), 1.0 - partial_probability),
+                    ]),
+                });
+            }
+            let report = build_report_with_qualifications(&requirements, &[], &classes, &matches,
+                false, &remembered, &BTreeMap::new()).unwrap();
+            assert_eq!(report["criteria"][0]["status"], expected, "{case}");
+        }
     }
 }

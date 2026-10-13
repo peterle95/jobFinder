@@ -71,7 +71,31 @@ pub struct GenerateDocumentsRequest {
     pub replace_existing: bool,
 }
 
-#[derive(Debug)]
+/// Ephemeral direct-tailoring request: posting + source paths, no Evaluation.
+/// Returned drafts are never persisted; they are not Generated Documents
+/// (which stay provenance-bound to an accepted Evaluation per ADR 0003).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectDocumentsRequest {
+    pub posting: String,
+    pub paths: Vec<String>,
+    pub kinds: Vec<String>,
+}
+
+pub fn validate_direct_documents_request(
+    request: &DirectDocumentsRequest,
+) -> Result<Vec<String>, StorageError> {
+    validate_submission(&request.posting, request.paths.len())?;
+    for path in &request.paths {
+        if path.trim().is_empty() || path.len() > 32_768 {
+            return Err(error("invalid", INVALID_MESSAGE));
+        }
+    }
+    validate_kinds(&request.kinds)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GeneratedDocumentInput {
     pub kind: String,
     pub content: String,
@@ -263,8 +287,7 @@ fn id(value: &str) -> Result<i64, StorageError> {
         .ok_or_else(|| error("invalid", INVALID_MESSAGE))
 }
 
-fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {
-    let mut unique = Vec::with_capacity(2);
+pub(crate) fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {    let mut unique = Vec::with_capacity(2);
     for kind in kinds {
         if !matches!(kind.as_str(), "cv" | "cover_letter") {
             return Err(error("invalid", INVALID_MESSAGE));
@@ -1116,6 +1139,26 @@ mod tests {
                 .code,
             "invalid"
         );
+    }
+
+    #[test]
+    fn direct_document_requests_are_bounded_without_an_evaluation() {
+        let request = DirectDocumentsRequest {
+            posting: "Junior frontend posting".into(),
+            paths: vec![r"C:\career\cv.md".into()],
+            kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
+        };
+        // Direct requests carry no evaluation id; kinds still dedupe.
+        assert_eq!(
+            validate_direct_documents_request(&request).unwrap(),
+            vec!["cv", "cover_letter"]
+        );
+        let empty_posting = DirectDocumentsRequest { posting: "  ".into(), ..request.clone() };
+        assert_eq!(validate_direct_documents_request(&empty_posting).unwrap_err().code, "invalid");
+        let bad_kind = DirectDocumentsRequest { kinds: vec!["letter-SECRET".into()], ..request.clone() };
+        assert_eq!(validate_direct_documents_request(&bad_kind).unwrap_err().code, "invalid");
+        let bad_path = DirectDocumentsRequest { paths: vec![" ".into()], ..request.clone() };
+        assert_eq!(validate_direct_documents_request(&bad_path).unwrap_err().code, "invalid");
     }
 
     #[tokio::test]

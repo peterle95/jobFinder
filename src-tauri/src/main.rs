@@ -108,6 +108,8 @@ fn save_decision_key(provider: String, key: String) -> Diagnostic {
         ("jev", secrets::JEV)
     } else if provider == setup::DECISION_PROVIDER_CLEF {
         ("clef-flash", secrets::CLEF)
+    } else if provider == setup::DECISION_PROVIDER_CLEF_OMNI {
+        ("clef-omni", secrets::CLEF)
     } else if provider == setup::DECISION_PROVIDER_LAYA {
         return Diagnostic { id: "laya", status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." };
     } else {
@@ -686,6 +688,117 @@ async fn generate_documents(
 }
 
 #[tauri::command]
+async fn generate_documents_direct(
+    request: storage::DirectDocumentsRequest,
+    store: tauri::State<'_, Store>,
+    active_runs: tauri::State<'_, ActiveRuns>,
+) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
+    let opencode = opencode::diagnostic().await;
+    if opencode.status != "ready" {
+        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
+    }
+    let kinds = storage::validate_direct_documents_request(&request)?;
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid local configuration before generating documents.",
+    })?;
+    let snapshots = sources::snapshot(
+        &config,
+        &request.paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
+    )
+    .map_err(|error| storage::StorageError {
+        code: error.code,
+        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
+    })?;
+    let cancellation = active_runs.begin()?;
+    let result = async {
+        let temporary = tempfile::Builder::new()
+            .prefix("jobfinder-direct-documents-")
+            .tempdir_in(&config.working_directory)
+            .map_err(|_| storage::StorageError {
+                code: "unavailable",
+                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
+            })?;
+        let frozen: Vec<storage::Snapshot> = snapshots
+            .into_iter()
+            .enumerate()
+            .map(|(position, snapshot)| storage::Snapshot {
+                position: position as i32,
+                source_path: snapshot.source_path,
+                content: snapshot.content,
+                byte_length: snapshot.byte_length as i64,
+                modified_unix_ms: snapshot.modified_unix_ms.map(|value| value as i64),
+            })
+            .collect();
+        let mapping = frozen_snapshot_mapping(temporary.path(), &frozen)?;
+        let prompt = opencode::documents_prompt_direct(
+            &request.posting,
+            &temporary.path().to_string_lossy(),
+            &mapping,
+            &kinds,
+        );
+        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
+        let run_result =
+            opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+        let completed_without_cancellation = active_runs.complete();
+        let cleanup = temporary.close();
+        if cleanup.is_err() {
+            return Err(storage::StorageError {
+                code: "unavailable",
+                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
+            });
+        }
+        if !completed_without_cancellation {
+            return Err(storage::StorageError {
+                code: "cancelled",
+                message: "Document generation was cancelled. No documents were generated.",
+            });
+        }
+        let output = run_result.map_err(|_| storage::StorageError {
+            code: "invalid",
+            message: "The document request is invalid. Review the posting text, source paths, and kinds before retrying.",
+        })?;
+        if output.lifecycle == "cancelled" {
+            return Err(storage::StorageError {
+                code: "cancelled",
+                message: "Document generation was cancelled. No documents were generated.",
+            });
+        }
+        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
+            return Err(storage::StorageError {
+                code: "opencode_unavailable",
+                message: "OpenCode could not be reached. Check its readiness in Settings, then retry.",
+            });
+        }
+        let documents = output.documents.ok_or(storage::StorageError {
+            code: "invalid",
+            message: "Generated documents could not be validated. Retry generation from the posting and sources.",
+        })?;
+        if output.lifecycle != "completed"
+            || documents.len() != kinds.len()
+            || documents.iter().any(|document| !kinds.contains(&document.kind))
+        {
+            return Err(storage::StorageError {
+                code: "invalid",
+                message: "Generated documents could not be validated. Retry generation from the posting and sources.",
+            });
+        }
+        Ok(documents
+            .into_iter()
+            .map(|document| storage::GeneratedDocumentInput {
+                kind: document.kind,
+                content: document.content,
+            })
+            .collect())
+    }
+    .await;
+    if result.is_err() {
+        active_runs.finish();
+    }
+    result
+}
+
+#[tauri::command]
 async fn save_generated_document(
     evaluation_id: String,
     document_id: String,
@@ -783,6 +896,7 @@ fn main() {
             retry_evaluation,
             recalculate_evaluation,
             generate_documents,
+            generate_documents_direct,
             save_generated_document,
             load_evaluation,
             list_evaluations,
@@ -868,6 +982,7 @@ mod tests {
                 cancel_active_evaluation,
                 retry_evaluation,
                 generate_documents,
+                generate_documents_direct,
                 save_generated_document,
                 load_evaluation,
                 list_evaluations,

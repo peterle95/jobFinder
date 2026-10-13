@@ -47,6 +47,13 @@ pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 #[allow(dead_code)]
 pub const DECISION_ENDPOINT_CLEF: &str =
     "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
+/// Larger free-tier hosted provider on the same account allocation: better
+/// binary judgment and faster per request, roughly 4x the Neurons per token.
+pub const DECISION_PROVIDER_CLEF_OMNI: &str = "clef-omni";
+/// Default larger-model endpoint. Same ACCOUNT_ID replacement as clef-flash.
+#[allow(dead_code)]
+pub const DECISION_ENDPOINT_CLEF_OMNI: &str =
+    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni";
 /// Community provider selected only behind an explicit stored-data warning.
 pub const DECISION_PROVIDER_LAYA: &str = "laya";
 /// Community endpoint. Rate-limited per IP; requests may be stored.
@@ -83,7 +90,7 @@ pub(crate) fn community_consent_valid(provider: &str, endpoint: &str, consent: O
 pub fn provider_privacy(provider: &str) -> &'static str {
     if provider == DECISION_PROVIDER_JEV {
         "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
-    } else if provider == DECISION_PROVIDER_CLEF {
+    } else if provider == DECISION_PROVIDER_CLEF || provider == DECISION_PROVIDER_CLEF_OMNI {
         "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
     } else if provider == DECISION_PROVIDER_LAYA {
         "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials."
