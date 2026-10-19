@@ -638,8 +638,9 @@ function EvaluationApp() {
   const [documentNotice, setDocumentNotice] = useState('');
   const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
   const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
-  const [directDocs, setDirectDocs] = useState<DirectDocument[]>([]);
+  const [directResult, setDirectResult] = useState<{ posting: string; documents: DirectDocument[] } | null>(null);
   const [directDrafts, setDirectDrafts] = useState<Record<string, string>>({});
+  const [directRequestPosting, setDirectRequestPosting] = useState('');
   const [directBusy, setDirectBusy] = useState(false);
   const [directNotice, setDirectNotice] = useState('');
   const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy || directBusy;
@@ -704,7 +705,7 @@ function EvaluationApp() {
     selectionVersion.current++;
     setConfirmations({});
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
+    setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
     setRunEvents([]);
     setEvalNotice('Settings updated.');
     void loadSavedConfig();
@@ -794,7 +795,7 @@ function EvaluationApp() {
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
+    setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
@@ -897,6 +898,10 @@ function EvaluationApp() {
         setReplaceKinds([]);
         setDocumentNotice(opencodeUnavailableNotice);
         void refreshDiagnostics().catch(() => {});
+      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'provider_error') {
+        setReplaceKinds([]);
+        setDocumentNotice('The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.');
+        void refreshDiagnostics().catch(() => {});
       } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
         setReplaceKinds([]);
         setDocumentNotice('Document generation cancelled. Existing content remains unchanged.');
@@ -916,17 +921,21 @@ function EvaluationApp() {
   async function generateDirectDocuments(kinds: DirectDocument['kind'][]) {
     if (!savedConfig || !posting.trim() || directBusy) return;
     setDirectBusy(true);
+    setDirectRequestPosting(posting);
     setDirectNotice('Tailoring documents from the posting and your career materials...');
     try {
       const documents = await invoke<DirectDocument[]>('generate_documents_direct', {
         request: { posting, paths: savedConfig.careerMaterialPaths, kinds },
       });
-      setDirectDocs(documents);
+      setDirectResult({ posting, documents });
       setDirectDrafts({});
       setDirectNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
     } catch (error) {
       if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
         setDirectNotice(opencodeUnavailableNotice);
+        void refreshDiagnostics().catch(() => {});
+      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'provider_error') {
+        setDirectNotice('The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.');
         void refreshDiagnostics().catch(() => {});
       } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
         setDirectNotice('Document tailoring cancelled. No drafts were created.');
@@ -1001,7 +1010,6 @@ function EvaluationApp() {
     : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
     : !posting.trim() ? 'Paste the job posting above first' : '';
   const directDocuments = <section className="generated-documents direct-documents" aria-label="Tailored documents"><h3>Tailor a CV / cover letter — no evaluation needed</h3>
-      <p className="helper">Drafts are tailored precisely to the posting above from your saved career materials. No decision engine and no saved history required; drafts are not stored — copy or print them now.</p>
       {directGate && <p className="helper" id="direct-document-gate">{directGate}.</p>}
       <div className="actions" title={directGate}>
         <button type="button" aria-describedby={directGate ? 'direct-document-gate' : undefined} title={directGate} onClick={() => void generateDirectDocuments(['cv'])} disabled={!!directGate || workBusy}>Generate tailored CV</button>
@@ -1009,8 +1017,8 @@ function EvaluationApp() {
         <button type="button" title={directGate} onClick={() => void generateDirectDocuments(['cv', 'cover_letter'])} disabled={!!directGate || workBusy}>Generate tailored both</button>
         {directBusy && <button type="button" onClick={() => void cancelDirectDocuments()} disabled={!desktop}>Cancel tailoring</button>}
       </div>
-      {directNotice && <p className="helper" role="status">{directNotice}</p>}
-      {directDocs.map(document => {
+      {directRequestPosting === posting && directNotice && <p className="helper" role="status">{directNotice}</p>}
+      {directResult?.posting === posting && directResult.documents.map(document => {
         const draft = directDrafts[document.kind] ?? document.content;
         const label = documentName(document.kind);
         return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.kind}><div><label>{label}<textarea aria-label={`Tailored ${label}`} value={draft} onChange={event => setDirectDrafts(previous => ({ ...previous, [document.kind]: event.target.value }))} /></label>
@@ -1060,7 +1068,7 @@ function EvaluationApp() {
           {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
           {billingNotice}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-          {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here"
+           {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here" disabled={workBusy}
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
@@ -1073,7 +1081,7 @@ function EvaluationApp() {
          {evaluation?.acceptedReport && <section>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
-            {!pdfPrototype && <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
+            {!pdfPrototype && (evaluation.posting !== posting ? directDocuments : <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
               <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
               {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
               <div className="actions" title={documentGate}><button type="button" aria-describedby={documentGate ? 'document-gate' : undefined} title={documentGate} onClick={() => void generateDocuments(['cv'])} disabled={!!documentGate || !desktop || workBusy}>Generate CV</button>
@@ -1094,7 +1102,7 @@ function EvaluationApp() {
                   {document.kind === 'cv' && <CvPreview markdown={draft} />}
                 </section>;
              })}
-            </section>}
+            </section>)}
           </section>}
           {pdfPrototype && PrototypeGeneratedCv && <Suspense fallback={<p>Loading PDF prototype...</p>}><PrototypeGeneratedCv key={evaluation?.id ?? 'sample'} sourceMarkdown={cv ? documentDrafts[cv.id] ?? cv.content : undefined} /></Suspense>}
       </section>
@@ -1105,7 +1113,7 @@ function EvaluationApp() {
       if (workBusy) return;
       selectionVersion.current++;
       setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);       setRunEvents([]); setPosting('');
-      setDirectDocs([]); setDirectDrafts({}); setDirectNotice('');
+      setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
       setEvalNotice('');
     } else if (screen !== 'index') setReportScreen(screen);
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });

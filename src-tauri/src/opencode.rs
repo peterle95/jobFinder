@@ -29,14 +29,395 @@ struct Invocation {
     arguments: Vec<OsString>,
 }
 
-fn run_invocation(executable: &Path, working_directory: &Path) -> Invocation {
+/// Valid `provider/model[#variant]` references for `opencode run --model`.
+/// Anything else is ignored so a broken value can never steer a Run.
+fn valid_model_reference(model: &str) -> bool {
+    if model.is_empty() || model.len() > 256 {
+        return false;
+    }
+    if model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let (reference, variant) = match model.split_once('#') {
+        Some((reference, variant)) => (reference, Some(variant)),
+        None => (model, None),
+    };
+    if variant.is_some_and(|variant| variant.is_empty() || variant.contains(['#', '/'])) {
+        return false;
+    }
+    match reference.split_once('/') {
+        Some((provider, id)) => !provider.is_empty() && !id.is_empty(),
+        None => false,
+    }
+}
+
+fn preferred_model() -> Option<String> {
+    let raw = std::env::var("JOBFINDER_OPENCODE_MODEL").ok()?;
+    let model = raw.trim().to_owned();
+    valid_model_reference(&model).then_some(model)
+}
+
+/// Resolve which model a document Run should use, without any setup:
+/// explicit override, then OpenCode's configured file default for the working
+/// directory, then OpenCode's most recently used model. `None` keeps the
+/// previous inherit-everything behavior.
+async fn resolve_model(executable: &Path, working_directory: &Path) -> Option<String> {
+    if let Some(model) = preferred_model() {
+        return Some(model);
+    }
+    if let Some(model) = config_file_model(working_directory) {
+        return Some(model);
+    }
+    last_used_model(executable, working_directory).await
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Read only the top-level `model` key; nested agent/command entries that
+/// happen to use the same key name must never steer a Run. The input may be
+/// JSONC, so comments and trailing commas are stripped before parsing. Any
+/// parse failure or secret-adjacent content simply yields `None`.
+fn top_level_model(text: &str) -> Option<String> {
+    if text.len() > 1024 * 1024 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&strip_trailing_commas(&strip_json_comments(text))).ok()?;
+    let model = value.get("model")?.as_str()?.trim().to_owned();
+    valid_model_reference(&model).then_some(model)
+}
+
+fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    for c2 in chars.by_ref() {
+                        if c2 == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut star = false;
+                    for c2 in chars.by_ref() {
+                        if star && c2 == '/' {
+                            break;
+                        }
+                        star = c2 == '*';
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn strip_trailing_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == ',' {
+            let mut ahead = chars.clone();
+            let mut only_space = true;
+            for c2 in ahead.by_ref() {
+                if c2.is_whitespace() {
+                    continue;
+                }
+                only_space = c2 == '}' || c2 == ']';
+                break;
+            }
+            if only_space {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Effective file-based default for the working directory: explicit
+/// `OPENCODE_CONFIG_CONTENT`/`OPENCODE_CONFIG` first, then the project chain
+/// from the working directory upward (nearest wins), then the global config.
+/// Mirrors OpenCode's documented precedence; a file without a usable `model`
+/// never blocks a lower-precedence source.
+fn config_file_model(working_directory: &Path) -> Option<String> {
+    if let Ok(inline) = std::env::var("OPENCODE_CONFIG_CONTENT") {
+        if !inline.trim().is_empty() {
+            if let Some(model) = top_level_model(&inline) {
+                return Some(model);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(path) = std::env::var("OPENCODE_CONFIG") {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            candidates.push(path);
+        }
+    }
+    let mut current = Some(working_directory.to_path_buf());
+    while let Some(dir) = current {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            candidates.push(dir.join(name));
+            candidates.push(dir.join(".opencode").join(name));
+        }
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    let config_dir = std::env::var_os("OPENCODE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home_directory().map(|home| home.join(".config").join("opencode")));
+    if let Some(dir) = config_dir {
+        candidates.push(dir.join("opencode.json"));
+        candidates.push(dir.join("opencode.jsonc"));
+    }
+    candidates.into_iter().find_map(|path| {
+        let text = std::fs::read_to_string(&path).ok()?;
+        top_level_model(&text)
+    })
+}
+
+/// `provider/model[#variant]` from one stored session model value such as
+/// `{"id":"muse-spark","providerID":"opencode","variant":"xhigh"}`. The
+/// placeholder `default` variant is dropped: the root default does not retain
+/// it and the catalog may not name it.
+fn session_model_reference(model_text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(model_text).ok()?;
+    let provider = value
+        .get("providerID")
+        .or_else(|| value.get("provider_id"))
+        .or_else(|| value.get("provider"))?
+        .as_str()?
+        .trim();
+    let id = value
+        .get("id")
+        .or_else(|| value.get("modelID"))
+        .or_else(|| value.get("model"))?
+        .as_str()?
+        .trim();
+    if provider.is_empty() || id.is_empty() {
+        return None;
+    }
+    let mut reference = format!("{provider}/{id}");
+    if let Some(variant) = value
+        .get("variant")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|variant| !variant.is_empty() && *variant != "default")
+    {
+        reference.push('#');
+        reference.push_str(variant);
+    }
+    valid_model_reference(&reference).then_some(reference)
+}
+
+fn normalized_directory(path: &str) -> String {
+    let mut out = path.replace('/', "\\");
+    while out.ends_with('\\') && out.len() > 1 {
+        out.pop();
+    }
+    if cfg!(windows) {
+        out = out.to_lowercase();
+    }
+    out
+}
+
+/// Sessions inside the writable working directory are jobFinder's own headless
+/// Runs. Including them would cement whatever model the last Run happened to
+/// use, so they are excluded from last-used detection.
+fn is_own_session(directory: &str, working_directory: &Path) -> bool {
+    let directory = normalized_directory(directory);
+    let working = normalized_directory(&working_directory.to_string_lossy());
+    !directory.is_empty()
+        && !working.is_empty()
+        && (directory == working || directory.starts_with(&format!("{working}\\")))
+}
+
+fn query_last_used_model(db: &Path, working_directory: &Path) -> Option<String> {
+    let connection =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    for table in ["session_v2", "session"] {
+        let columns: Vec<String> = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        if !["model", "directory", "time_updated"]
+            .into_iter()
+            .all(|name| columns.iter().any(|column| column == name))
+        {
+            continue;
+        }
+        let rows: Vec<(Option<String>, Option<String>)> = connection
+            .prepare(&format!(
+                "SELECT model, directory FROM {table} WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 100"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get(0).ok(), row.get(1).ok())))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (model, directory) in rows {
+            let (Some(model), Some(directory)) = (model, directory) else {
+                continue;
+            };
+            if is_own_session(&directory, working_directory) {
+                continue;
+            }
+            if let Some(reference) = session_model_reference(&model) {
+                return Some(reference);
+            }
+        }
+    }
+    None
+}
+
+fn conventional_data_db() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        let db = dir.join("opencode").join("opencode.db");
+        if db.is_file() {
+            return Some(db);
+        }
+    }
+    let db = home_directory()?
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    db.is_file().then_some(db)
+}
+
+async fn debug_paths_db(executable: &Path) -> Option<PathBuf> {
+    let invocation = Invocation {
+        executable: executable.to_owned(),
+        current_directory: executable.parent().unwrap_or(Path::new(".")).to_owned(),
+        arguments: vec!["debug".into(), "paths".into()],
+    };
+    let output = match execute(
+        invocation,
+        None,
+        Some(DISCOVERY_TIMEOUT),
+        None,
+        |_| {},
+    )
+    .await
+    {
+        ProcessResult::Finished {
+            exit_code: Some(0),
+            timed_out: false,
+            io_failed: false,
+            diagnostics_overflowed: false,
+            diagnostics,
+            ..
+        } => diagnostics,
+        _ => return None,
+    };
+    let text: Vec<u8> = output
+        .iter()
+        .filter(|diagnostic| diagnostic.stream == "stdout")
+        .flat_map(|diagnostic| diagnostic.content.iter().copied())
+        .collect();
+    let text = String::from_utf8(text).ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("db")?.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(rest);
+        (path.is_absolute() && path.is_file()).then_some(path)
+    })
+}
+
+/// Most recently used OpenCode model outside jobFinder's own working
+/// directory: the same "last used" entry the TUI restores on startup.
+/// Best-effort and fail-open: any unreadable state simply yields `None`.
+async fn last_used_model(executable: &Path, working_directory: &Path) -> Option<String> {
+    if let Some(db) = conventional_data_db() {
+        // The blocking query scans at most 100 small session rows; it runs
+        // inline like the existing synchronous config reads.
+        if let Some(model) = query_last_used_model(&db, working_directory) {
+            return Some(model);
+        }
+    }
+    let db = debug_paths_db(executable).await?;
+    query_last_used_model(&db, working_directory)
+}
+
+fn run_invocation(
+    executable: &Path,
+    working_directory: &Path,
+    model: Option<&str>,
+) -> Invocation {
+    let mut arguments: Vec<OsString> = ["run", "--format", "json"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    if let Some(model) = model {
+        arguments.push("--model".into());
+        arguments.push(model.into());
+    }
     Invocation {
         executable: executable.to_owned(),
         current_directory: working_directory.to_owned(),
-        arguments: ["run", "--format", "json"]
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        arguments,
     }
 }
 
@@ -131,7 +512,33 @@ struct FinalPayload {
     contract_version: String,
     resolved_model: String,
     effort: String,
+    #[serde(default, deserialize_with = "deserialize_documents")]
     documents: Option<Vec<GeneratedDocumentOutput>>,
+}
+
+fn deserialize_documents<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<GeneratedDocumentOutput>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let documents = serde_json::from_value::<Vec<GeneratedDocumentOutput>>(Value::Array(
+                items,
+            ))
+            .map_err(serde::de::Error::custom)?;
+            Ok(Some(documents))
+        }
+        Some(single) => {
+            let single =
+                serde_json::from_value::<GeneratedDocumentOutput>(single)
+                    .map_err(serde::de::Error::custom)?;
+            Ok(Some(vec![single]))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -163,7 +570,6 @@ struct ContractState {
     failure: Option<&'static str>,
     step_active: bool,
     saw_step_start: bool,
-    saw_step_finish: bool,
 }
 
 impl ContractState {
@@ -229,7 +635,6 @@ impl ContractState {
             }
             "step_finish" if valid_part(&raw, "step-finish") && self.step_active => {
                 self.step_active = false;
-                self.saw_step_finish = true;
                 Some("stepFinished")
             }
             "tool_use" if valid_tool(&raw) && self.step_active => Some("toolUsed"),
@@ -652,11 +1057,18 @@ pub async fn diagnostic() -> Diagnostic {
         };
     };
     match compatibility(&executable, None).await {
-        Ok(_) => Diagnostic {
-            id: "opencode",
-            status: "ready",
-            message: "OpenCode responded to the version check. Model/provider configuration remains external and is inherited when a Run starts.",
-        },
+        Ok(_) => {
+            let message = if preferred_model().is_some() {
+                "OpenCode responded to the version check. Runs use the pinned model from JOBFINDER_OPENCODE_MODEL."
+            } else {
+                "OpenCode responded to the version check. Document Runs automatically use OpenCode's configured model, else its most recently used model. Set JOBFINDER_OPENCODE_MODEL to provider/model only to override."
+            };
+            Diagnostic {
+                id: "opencode",
+                status: "ready",
+                message,
+            }
+        }
         Err(("incompatible_version", _)) => Diagnostic {
             id: "opencode",
             status: "invalid",
@@ -691,7 +1103,7 @@ pub fn documents_prompt_direct(
     kinds: &[String],
 ) -> String {
     let mut prompt = String::from(
-        "Generate tailored application documents for THIS posting from the candidate's frozen career materials; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Mirror the posting's language and foreground the experience most relevant to it, but only where frozen evidence supports it. Silently omit anything the materials do not support; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths evidenced in the materials; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
+        "Generate tailored application documents for THIS posting from the candidate's frozen career materials; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Mirror the posting's language and foreground the experience most relevant to it, but only where frozen evidence supports it. Silently omit anything the materials do not support; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths evidenced in the materials; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents as a JSON array [{ kind (cv|cover_letter), content }], even when only one kind is requested; never return documents as a single object. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
     );
     prompt.push_str("Prompt version: ");
     prompt.push_str(DOCUMENTS_PROMPT_VERSION);
@@ -748,7 +1160,7 @@ pub fn documents_prompt(
         "criteria": criteria,
     });
     let mut prompt = String::from(
-        "Generate tailored application documents from the accepted Evaluation for THIS posting; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Foreground evidence for high-weight meets and partially_meets criteria first (weight descending; confirmed have before partially-have), mirroring posting language only where frozen evidence supports it. Silently omit have-not, misses, conflicts, and unknown items from the CV; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents [{ kind (cv|cover_letter), content }]. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
+        "Generate tailored application documents from the accepted Evaluation for THIS posting; do not produce a generic CV. Use only the frozen files listed below; they are read-only. Do not write, edit, rename, or create any files. Every bullet must be traceable to a frozen file: never invent employers, dates, metrics, skills, or tools. Foreground evidence for high-weight meets and partially_meets criteria first (weight descending; confirmed have before partially-have), mirroring posting language only where frozen evidence supports it. Silently omit have-not, misses, conflicts, and unknown items from the CV; never list lacking items as weaknesses. CV: single-column Markdown for ATS parsers - only headings, plain paragraphs, and bullet lists; no tables, columns, text boxes, graphics, embedded HTML, or headers/footers. Sections: header (contact details from sources only), 2-3 line tailored summary mirroring the posting, skills bullets matching the posting, experience with relevant bullets only, education. About 600-800 words. Cover letter: concise, motivation plus the top 2-3 strengths; at most one gap may be acknowledged honestly. Return Markdown only in exactly one final JSON payload with contractVersion jobfinder.run.v1, resolvedModel, effort, and documents as a JSON array [{ kind (cv|cover_letter), content }], even when only one kind is requested; never return documents as a single object. Do not include report. Return exactly the requested kinds once each.\nPosting:\n",
     );
     prompt.push_str("Prompt version: ");
     prompt.push_str(DOCUMENTS_PROMPT_VERSION);
@@ -966,8 +1378,13 @@ where
         return Ok(output);
     }
     let mut state = ContractState::default();
+    let model = resolve_model(&executable, Path::new(&config.working_directory)).await;
     let process = execute(
-        run_invocation(&executable, Path::new(&config.working_directory)),
+        run_invocation(
+            &executable,
+            Path::new(&config.working_directory),
+            model.as_deref(),
+        ),
         Some(prompt.as_bytes()),
         timeout,
         cancellation,
@@ -1041,13 +1458,11 @@ fn finish(
         ("failed", "diagnostics_overflow")
     } else if let Some(failure) = state.failure {
         ("failed", failure)
-    } else if state.final_payload.is_none()
-        || !state.saw_step_start
-        || !state.saw_step_finish
-        || state.step_active
-    {
+    } else if state.final_payload.is_none() || !state.saw_step_start {
         ("incomplete", "incomplete_output")
     } else {
+        // Some OpenCode versions omit the final step_finish. A validated payload
+        // from a completed text part (time.end) and a clean process exit suffice.
         ("completed", "completed")
     };
     let payload = if outcome == "completed" {
@@ -1242,7 +1657,7 @@ mod tests {
 
     #[test]
     fn invocation_is_pinned_uses_the_saved_directory_and_keeps_prompt_off_arguments() {
-        let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"));
+        let invocation = run_invocation(Path::new(r"C:\bin\opencode.exe"), Path::new(r"C:\work"), None);
         assert_eq!(invocation.executable, Path::new(r"C:\bin\opencode.exe"));
         assert_eq!(invocation.current_directory, Path::new(r"C:\work"));
         assert_eq!(
@@ -1253,6 +1668,173 @@ mod tests {
                 OsString::from("json")
             ]
         );
+        let pinned = run_invocation(
+            Path::new(r"C:\bin\opencode.exe"),
+            Path::new(r"C:\work"),
+            Some("opencode/muse-spark-1.3-contributor-free"),
+        );
+        assert_eq!(
+            pinned.arguments,
+            vec![
+                OsString::from("run"),
+                OsString::from("--format"),
+                OsString::from("json"),
+                OsString::from("--model"),
+                OsString::from("opencode/muse-spark-1.3-contributor-free"),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_references_accept_only_pinned_provider_model_shapes() {
+        assert!(valid_model_reference("opencode/muse-spark-1.3-contributor-free"));
+        assert!(valid_model_reference("opencode/muse-spark-1.3-contributor-free#xhigh"));
+        assert!(valid_model_reference("google/gemini-2.5-flash"));
+        assert!(!valid_model_reference(""));
+        assert!(!valid_model_reference("justamodel"));
+        assert!(!valid_model_reference("/model"));
+        assert!(!valid_model_reference("provider/"));
+        assert!(!valid_model_reference("provider/model#"));
+        assert!(!valid_model_reference("provider/model#bad variant"));
+        assert!(!valid_model_reference("provider/model\n"));
+        assert!(!valid_model_reference(&("p/".to_string() + &"m".repeat(300))));
+    }
+
+    #[test]
+    fn top_level_model_ignores_comments_commas_and_nested_keys() {
+        let text = r#"{
+            // default model for runs
+            "model": "opencode/muse-spark-1.3-contributor-free", /* trailing */
+            "command": { "test": { "model": "google/gemini-4-argon", } },
+        }"#;
+        assert_eq!(
+            top_level_model(text).as_deref(),
+            Some("opencode/muse-spark-1.3-contributor-free")
+        );
+        assert_eq!(top_level_model(r#"{"command": {"a": {"model": "x/y"}}}"#), None);
+        assert_eq!(top_level_model("not json"), None);
+        assert_eq!(top_level_model(r#"{"model": "no-slash"}"#), None);
+        // A URL inside a string must not be treated as a comment.
+        assert_eq!(
+            top_level_model(r#"{"model": "a/b", "endpoint": "https://example.test/x"}"#).as_deref(),
+            Some("a/b")
+        );
+    }
+
+    fn with_model_env_vars_removed(test: impl FnOnce()) {
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "JOBFINDER_OPENCODE_MODEL",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        test();
+        for (key, value) in saved {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
+    #[test]
+    fn config_file_model_prefers_explicit_content_then_nearest_file() {
+        with_model_env_vars_removed(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let working = temp.path().join("work");
+            std::fs::create_dir(&working).unwrap();
+            std::fs::write(
+                working.join("opencode.json"),
+                r#"{"model": "google/gemini-2.5-flash"}"#,
+            )
+            .unwrap();
+            let global = temp.path().join("global");
+            std::fs::create_dir(&global).unwrap();
+            std::fs::write(global.join("opencode.json"), r#"{"model": "openai/gpt-5.5"}"#).unwrap();
+            std::env::set_var("OPENCODE_CONFIG_DIR", &global);
+            assert_eq!(
+                config_file_model(&working).as_deref(),
+                Some("google/gemini-2.5-flash")
+            );
+            std::fs::remove_file(working.join("opencode.json")).unwrap();
+            assert_eq!(config_file_model(&working).as_deref(), Some("openai/gpt-5.5"));
+            std::env::set_var("OPENCODE_CONFIG_CONTENT", r#"{"model": "a/b"}"#);
+            assert_eq!(config_file_model(&working).as_deref(), Some("a/b"));
+        });
+    }
+
+    #[test]
+    fn session_model_reference_keeps_variant_except_placeholder_default() {
+        assert_eq!(
+            session_model_reference(r#"{"id":"muse-spark-1.3-contributor-free","providerID":"opencode","variant":"xhigh"}"#).as_deref(),
+            Some("opencode/muse-spark-1.3-contributor-free#xhigh")
+        );
+        assert_eq!(
+            session_model_reference(r#"{"id":"m","providerID":"p"}"#).as_deref(),
+            Some("p/m")
+        );
+        assert_eq!(
+            session_model_reference(r#"{"id":"m","providerID":"p","variant":"default"}"#).as_deref(),
+            Some("p/m")
+        );
+        assert_eq!(session_model_reference("null"), None);
+        assert_eq!(session_model_reference(r#"{"id":"","providerID":"p"}"#), None);
+        assert_eq!(session_model_reference(r#"{"id":"m"}"#), None);
+    }
+
+    #[test]
+    fn own_sessions_match_despite_separators_and_case() {
+        let working = Path::new(r"C:\App\Working");
+        assert!(is_own_session(r"C:\App\Working", working));
+        assert!(is_own_session("C:/App/Working/frozen-1", working));
+        assert!(is_own_session(r"c:\app\working", working));
+        assert!(!is_own_session(r"C:\App\Working2", working));
+        assert!(!is_own_session(r"C:\Users\molze\Workspace", working));
+        assert!(!is_own_session("", working));
+    }
+
+    #[test]
+    fn last_used_model_skips_own_missing_and_broken_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE session_v2 (model TEXT, directory TEXT, time_updated INTEGER)",
+                [],
+            )
+            .unwrap();
+        let working = temp.path().join("work");
+        let own = working.to_string_lossy().replace('\\', "/");
+        let insert = |model: Option<&str>, directory: &str, ts: i64| {
+            connection
+                .execute(
+                    "INSERT INTO session_v2 (model, directory, time_updated) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![model, directory, ts],
+                )
+                .unwrap();
+        };
+        insert(Some(r#"{"id":"gemini-4-argon","providerID":"google"}"#), &own, 300);
+        insert(None, "C:/Users/molze/Workspace", 200);
+        insert(Some("broken"), "C:/Users/molze/Workspace", 150);
+        insert(
+            Some(r#"{"id":"muse-spark-1.3-contributor-free","providerID":"opencode","variant":"xhigh"}"#),
+            "C:/Users/molze/Workspace",
+            100,
+        );
+        drop(connection);
+        assert_eq!(
+            query_last_used_model(&db, &working).as_deref(),
+            Some("opencode/muse-spark-1.3-contributor-free#xhigh")
+        );
+        assert_eq!(query_last_used_model(&temp.path().join("absent.db"), &working), None);
     }
 
     #[tokio::test]
@@ -1313,6 +1895,34 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires an installed OpenCode and authenticated provider; uses synthetic career materials"]
+    async fn installed_opencode_generates_direct_documents_without_evaluation() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::setup::tests::fixture(root.path());
+        let frozen = tempfile::tempdir_in(&config.working_directory).unwrap();
+        std::fs::write(
+            frozen.path().join("profile.md"),
+            "Alex Example is a software developer with three years of Rust experience.",
+        ).unwrap();
+        let kinds = vec!["cv".into(), "cover_letter".into()];
+        let prompt = documents_prompt_direct(
+            "Seeking a Rust software developer. Keep both documents brief.",
+            &frozen.path().to_string_lossy(),
+            &[("profile.md".into(), "profile.md".into())],
+            &kinds,
+        );
+        let output = run_trusted(
+            &config, &prompt, Some(90_000), vec!["profile.md".into()], None, |_| {},
+        ).await.unwrap();
+        assert_eq!(output.outcome, "completed");
+        let documents = output.documents.unwrap();
+        assert_eq!(documents.len(), kinds.len());
+        for kind in &kinds {
+            assert!(documents.iter().any(|document| &document.kind == kind && document.content.contains("Alex")));
+        }
+    }
+
     #[test]
     fn supported_fixture_produces_only_a_validated_completed_contract() {
         let stream = run_events(&[
@@ -1330,6 +1940,54 @@ mod tests {
         assert!(output.report.is_none());
         assert_eq!(output.diagnostics.len(), 3);
         assert_eq!(output.diagnostics[2].content, vec![0, 255]);
+    }
+
+    #[test]
+    fn completed_document_text_does_not_require_a_final_step_finish_event() {
+        for kinds in [vec!["cv"], vec!["cover_letter"], vec!["cv", "cover_letter"]] {
+            let mut payload = documents_payload();
+            payload["documents"].as_array_mut().unwrap()
+                .retain(|document| kinds.contains(&document["kind"].as_str().unwrap()));
+            for previous_step in [false, true] {
+                let mut stream = Vec::new();
+                if previous_step {
+                    stream.extend(step_event("step_start", "step-start"));
+                    stream.extend(step_event("step_finish", "step-finish"));
+                }
+                stream.extend(step_event("step_start", "step-start"));
+                stream.extend(text_event(payload.to_string()));
+                let output = fixture_output(&[stream], &[], Some(0), false);
+                assert_eq!(output.outcome, "completed", "kinds={kinds:?}, previous_step={previous_step}");
+                assert_eq!(output.documents.unwrap().len(), kinds.len());
+            }
+        }
+    }
+
+    #[test]
+    fn missing_step_finish_never_accepts_unfinished_or_failed_document_output() {
+        let start = step_event("step_start", "step-start");
+        let mut complete = start.clone();
+        complete.extend(text_event(documents_payload().to_string()));
+        for output in [
+            fixture_output(&[start.clone()], &[], Some(0), false),
+            fixture_output(&[complete.clone()], &[], Some(1), false),
+            fixture_output(&[complete.clone()], &[], Some(0), true),
+        ] {
+            assert_ne!(output.outcome, "completed");
+            assert!(output.documents.is_none());
+        }
+        let mut truncated = start;
+        truncated.extend(text_event("{\"contractVersion\":\"jobfinder.run.v1\"".into()));
+        let output = fixture_output(&[truncated], &[], Some(0), false);
+        assert_eq!(output.outcome, "malformed_output");
+        assert!(output.documents.is_none());
+        for (cancelled, io_failed, overflowed) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let mut state = ContractState::default();
+            state.push_stdout(&complete, &mut |_| {});
+            let output = finish(state, Some(0), false, cancelled, io_failed, overflowed, Vec::new());
+            assert_ne!(output.outcome, "completed");
+            assert!(output.documents.is_none());
+        }
     }
 
     #[test]
@@ -1416,6 +2074,22 @@ mod tests {
         duplicate["documents"][1]["kind"] = json!("cv");
         let output = fixture_output(&[run_events(&[duplicate.to_string()])], &[], Some(0), false);
         assert_eq!(output.outcome, "malformed_output");
+    }
+
+    #[test]
+    fn single_document_object_is_accepted_as_one_element_envelope() {
+        let mut single = documents_payload();
+        let cover = single["documents"][1].take();
+        single["documents"] = cover;
+        let output = fixture_output(
+            &[run_events(&[single.to_string()])],
+            &[],
+            Some(0),
+            false,
+        );
+        assert_eq!(output.lifecycle, "completed");
+        assert_eq!(output.documents.as_ref().unwrap().len(), 1);
+        assert_eq!(output.documents.as_ref().unwrap()[0].kind, "cover_letter");
     }
 
     #[test]

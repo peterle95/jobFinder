@@ -650,6 +650,12 @@ async fn generate_documents(
                 message: "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
             });
         }
+        if output.outcome == "provider_error" {
+            return Err(storage::StorageError {
+                code: "provider_error",
+                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.",
+            });
+        }
         let documents = output.documents.ok_or(storage::StorageError {
             code: "invalid",
             message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
@@ -768,6 +774,12 @@ async fn generate_documents_direct(
             return Err(storage::StorageError {
                 code: "opencode_unavailable",
                 message: "OpenCode could not be reached. Check its readiness in Settings, then retry.",
+            });
+        }
+        if output.outcome == "provider_error" {
+            return Err(storage::StorageError {
+                code: "provider_error",
+                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.",
             });
         }
         let documents = output.documents.ok_or(storage::StorageError {

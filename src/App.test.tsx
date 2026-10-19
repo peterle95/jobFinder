@@ -1669,7 +1669,6 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
   expect(print).toHaveBeenCalledTimes(1);
@@ -1681,13 +1680,18 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '   ' } });
   expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
+  expect(screen.queryByLabelText('CV')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Generate tailored CV' })).toBeTruthy();
   for (const page of ['Settings', 'Local History']) {
     fireEvent.click(screen.getByRole('button', { name: page }));
     fireEvent.click(await screen.findByRole('button', { name: 'Back to Evaluation' }));
-    expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
+    expect(screen.queryByLabelText('CV')).toBeNull();
     expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('New posting');
     expect(screen.getByRole('main', { name: 'Accepted report' })).toBeTruthy();
   }
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: first.title } });
+  expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
   fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
@@ -2359,24 +2363,111 @@ test('Evaluation suggests a manual provider switch on Jev 402 and never switches
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
 });
 
-test('start screen tailors a CV without any evaluation', async () => {
-  const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check);
-  vi.mocked(invoke).mockImplementation(async (command) => {
-    if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
-    if (command === 'run_diagnostics') return ready;
-    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Tailored CV' }];
+test.each([
+  ['CV', ['cv']],
+  ['cover letter', ['cover_letter']],
+  ['both', ['cv', 'cover_letter']],
+])('tailors a new posting after generating an evaluated CV: %s', async (label, kinds) => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  const savedCv = { id: '42', kind: 'cv', generatedContent: '# Rust CV', content: '# Rust CV', updatedAt: 'now' };
+  let generated = false;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') {
+      if (generated) throw { code: 'conflict' };
+      generated = true;
+      return [savedCv];
+    }
+    if (command === 'generate_documents_direct') return (args as { request: { kinds: string[] } }).request.kinds
+      .map(kind => ({ kind, content: `# Frontend ${kind}` }));
     throw new Error('Unexpected command');
   });
   render(<App />);
-  const tailor = await screen.findByRole('button', { name: 'Generate tailored CV' });
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByDisplayValue('# Rust CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved Rust edit' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(`^Generate (?:tailored )?${label}$`, 'i') }));
+  expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).disabled).toBe(true);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents_direct', {
+    request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds },
+  }));
+  for (const kind of kinds) expect(await screen.findByDisplayValue(`# Frontend ${kind}`)).toBeTruthy();
+  expect(screen.queryByRole('textbox', { name: 'CV' })).toBeNull();
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(kinds.includes('cv') ? 1 : 0);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'start_evaluation')).toHaveLength(1);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'generate_documents')).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Unsaved Rust edit');
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  expect(screen.queryByLabelText('Tailored cover letter')).toBeNull();
+});
+
+test.each([
+  ['CV', ['cv']],
+  ['cover letter', ['cover_letter']],
+  ['both', ['cv', 'cover_letter']],
+])('start screen tailors %s without any evaluation', async (label, kinds) => {
+  const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check.id === 'jev' ? { ...check, status: 'missing' } : check);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
+    if (command === 'run_diagnostics') return ready;
+    if (command === 'generate_documents_direct') return kinds.map(kind => ({ kind, content: `# Tailored ${kind}` }));
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  const tailor = await screen.findByRole('button', { name: `Generate tailored ${label}` });
   expect((tailor as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText('Paste the job posting above first.')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
-  expect((screen.getByRole('button', { name: 'Generate tailored CV' }) as HTMLButtonElement).disabled).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  const draft = await screen.findByLabelText('Tailored CV');
-  expect((draft as HTMLTextAreaElement).value).toBe('# Tailored CV');
-  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds: ['cv'] } });
+  expect((tailor as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(tailor);
+  for (const kind of kinds) {
+    const draft = await screen.findByLabelText(`Tailored ${kind === 'cv' ? 'CV' : 'cover letter'}`);
+    expect((draft as HTMLTextAreaElement).value).toBe(`# Tailored ${kind}`);
+  }
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds } });
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
-  expect(screen.getByText(/drafts are not stored/i)).toBeTruthy();
+  expect(screen.getByText(/Tailored drafts ready\. They are not saved/)).toBeTruthy();
+  expect(screen.queryByText(/Drafts are tailored precisely/)).toBeNull();
+});
+
+test('direct drafts stay bound to their posting across pending requests', async () => {
+  let finish!: (documents: { kind: string; content: string }[]) => void;
+  const pending = new Promise(resolve => { finish = resolve; });
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check);
+    if (command === 'generate_documents_direct') return (args as { request: { posting: string } }).request.posting === 'First posting'
+      ? [{ kind: 'cv', content: '# First CV' }] : pending;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'First posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByDisplayValue('# First CV');
+  fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# First edit' } });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Third posting' } });
+  await act(async () => finish([{ kind: 'cv', content: '# Second CV' }]));
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
+  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
+  expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Second CV');
+  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
 });

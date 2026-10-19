@@ -19,6 +19,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
             remember_qualification,
             list_remembered_qualifications,
             generate_documents,
+            generate_documents_direct,
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap()
@@ -55,6 +56,40 @@ fn disk(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
         }
     }
     files
+}
+
+#[test]
+fn direct_documents_need_no_evaluation_database_or_decision_engine() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    let source = std::path::Path::new(&config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    config.career_material_paths = vec![source.to_string_lossy().into_owned()];
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    let before = disk(root.path());
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    let kinds = [vec!["cv"], vec!["cover_letter"], vec!["cv", "cover_letter"]];
+    let results = kinds.iter().map(|kinds| call(&window, "generate_documents_direct", json!({"request": {
+        "posting": "Seeking a Rust developer", "paths": [source], "kinds": kinds,
+    }}))).collect::<Vec<_>>();
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    for (result, kinds) in results.into_iter().zip(kinds) {
+        let documents = result.unwrap();
+        assert_eq!(documents.as_array().unwrap().len(), kinds.len());
+        for kind in kinds {
+            assert!(documents.as_array().unwrap().iter().any(|document|
+                document["kind"] == kind && !document["content"].as_str().unwrap().is_empty()));
+        }
+    }
+    assert_eq!(disk(root.path()), before, "drafts must not change sources or persist history");
+    assert!(app.state::<ActiveRuns>().begin().is_ok(), "generation must release the active slot");
+    app.state::<ActiveRuns>().finish();
 }
 
 #[test]
