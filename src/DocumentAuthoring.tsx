@@ -31,11 +31,11 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const activeRequest = useRef<Pending | null>(null);
   const [replacements, setReplacements] = useState<Record<string, DocumentKind[]>>({});
   const [directResults, setDirectResults] = useState<Record<string, DirectDocument[]>>({});
-  const versions = useRef({ saved: 0, direct: 0 });
+  const resetVersions = useRef({ saved: 0, direct: 0 });
   const origin: Origin = evaluation?.posting === posting ? 'saved' : 'direct';
   const contextKey = origin === 'saved' ? `saved:${evaluation!.id}` : `direct:${posting}`;
-  const version = versions.current[origin];
-  const current = () => versions.current[origin] === version;
+  const version = resetVersions.current[origin];
+  const isResetVersionCurrent = () => resetVersions.current[origin] === version;
   const replaceKinds = replacements[contextKey] ?? [];
   const busy = pending !== null;
   const workBusy = blocked || busy;
@@ -46,9 +46,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const keyFor = (document: DirectDocument | GeneratedDocument) => `${contextKey}:${origin === 'saved' && 'id' in document ? document.id : document.kind}`;
   const draftFor = (document: DirectDocument | GeneratedDocument) => drafts[origin][keyFor(document)] ?? document.content;
   const setNotice = (notice: string) => {
-    if (!current()) return;
+    if (!isResetVersionCurrent()) return;
     noticeVersions.current[contextKey] = (noticeVersions.current[contextKey] ?? 0) + 1;
-    setNotices(previous => current() ? { ...previous, [contextKey]: notice } : previous);
+    setNotices(previous => isResetVersionCurrent() ? { ...previous, [contextKey]: notice } : previous);
   };
   const setReplaceKinds = (kinds: DocumentKind[]) => setReplacements(previous => ({ ...previous, [contextKey]: kinds }));
 
@@ -67,8 +67,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   }
 
   function reset(scope: 'saved' | 'all' = 'all') {
-    versions.current.saved++;
-    if (scope === 'all') versions.current.direct++;
+    resetVersions.current.saved++;
+    if (scope === 'all') resetVersions.current.direct++;
     setDrafts(previous => ({ saved: {}, direct: scope === 'all' ? {} : previous.direct }));
     setNotices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setReplacements({});
@@ -77,6 +77,17 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
 
   function readinessRestored() {
     setNotices(previous => Object.fromEntries(Object.entries(previous).filter(([, notice]) => notice !== opencodeUnavailableNotice)));
+  }
+
+  function clearUnchangedDrafts(documents: (DirectDocument | GeneratedDocument)[], startingDrafts: Record<string, string>) {
+    setDrafts(previous => {
+      const remaining = { ...previous[origin] };
+      documents.forEach(document => {
+        const key = keyFor(document);
+        if (remaining[key] === startingDrafts[key]) delete remaining[key];
+      });
+      return { ...previous, [origin]: remaining };
+    });
   }
 
   async function generate(kinds: DocumentKind[], replaceExisting = false) {
@@ -90,34 +101,20 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     try {
       if (origin === 'saved') {
         const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting } });
-        if (!current()) return;
+        if (!isResetVersionCurrent()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
-        setDrafts(previous => {
-          const saved = { ...previous.saved };
-          documents.forEach(document => {
-            const key = keyFor(document);
-            if (saved[key] === startingDrafts[key]) delete saved[key];
-          });
-          return { ...previous, saved };
-        });
+        clearUnchangedDrafts(documents, startingDrafts);
         setReplaceKinds([]);
         setNotice('Generated Documents saved. Original generated versions are retained with each editable document.');
       } else {
         const documents = await invoke<DirectDocument[]>('generate_documents_direct', { request: { posting, paths, kinds } });
-        if (!current()) return;
+        if (!isResetVersionCurrent()) return;
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(result => result.kind === document.kind)), ...documents] }));
-        setDrafts(previous => {
-          const direct = { ...previous.direct };
-          documents.forEach(document => {
-            const key = keyFor(document);
-            if (direct[key] === startingDrafts[key]) delete direct[key];
-          });
-          return { ...previous, direct };
-        });
+        clearUnchangedDrafts(documents, startingDrafts);
         setNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
       }
     } catch (error) {
-      if (!current()) return;
+      if (!isResetVersionCurrent()) return;
       const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
       if (code === 'opencode_unavailable' || code === 'provider_error') {
         setNotice(code === 'opencode_unavailable' ? opencodeUnavailableNotice
@@ -156,7 +153,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     const key = keyFor(document);
     try {
       const saved = await invoke<GeneratedDocument>('save_generated_document', { evaluationId: evaluation.id, documentId: document.id, content });
-      if (!current()) return;
+      if (!isResetVersionCurrent()) return;
       onDocumentsChange(evaluation.id, previous => previous.map(item => item.id === saved.id ? saved : item));
       setDrafts(previous => {
         if (previous.saved[key] !== content) return previous;
