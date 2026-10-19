@@ -1687,6 +1687,54 @@ test('keeps saved authoring drafts with their Evaluation across navigation and a
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
   expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(screen.queryByText(/Document generation cancelled/)).toBeNull();
+  await openEvaluationInMain('1');
+  expect(await screen.findByDisplayValue('# Local edit')).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test.each(['success', 'failure'])('pending save %s preserves newer edits across cross-window Evaluation selection', async outcome => {
+  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  let firstDocument = { id: '11', kind: 'cv', content: '# First CV', generatedContent: '# First CV', updatedAt: 'now' };
+  const secondDocument = { ...firstDocument, id: '22', content: '# Second CV', generatedContent: '# Second CV' };
+  let finish!: (document: typeof firstDocument) => void;
+  let fail!: (error: unknown) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') {
+      const id = (args as { evaluation_id: string }).evaluation_id;
+      return { id, posting: id === '1' ? 'First posting' : 'Second posting', lifecycle: 'accepted', acceptedReport, createdAt: 'now', snapshots: [], runs: [], documents: [id === '1' ? firstDocument : secondDocument] };
+    }
+    if (command === 'save_generated_document') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# First CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Submitted first edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newer first edit' } });
+  await openEvaluationInMain('2');
+  await screen.findByDisplayValue('# Second CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved second edit' } });
+  await act(async () => {
+    if (outcome === 'success') {
+      firstDocument = { ...firstDocument, content: '# Submitted first edit' };
+      finish(firstDocument);
+    } else fail(new Error('SECRET'));
+  });
+  expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Unsaved second edit');
+  expect(screen.queryByText(/submitted edits saved|edits could not be saved/)).toBeNull();
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Newer first edit');
+  expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.getByRole('region', { name: 'CV page preview' }).textContent).toContain('Newer first edit');
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+  await openEvaluationInMain('2');
+  await screen.findByDisplayValue('# Unsaved second edit');
+  expect(document.body.textContent).not.toContain('SECRET');
 });
 
 test.each([

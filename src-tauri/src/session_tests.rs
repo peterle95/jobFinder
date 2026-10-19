@@ -93,6 +93,34 @@ fn direct_documents_need_no_evaluation_database_or_decision_engine() {
 }
 
 #[test]
+fn document_command_rejections_do_not_claim_existing_content() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let request = json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false}});
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let unavailable = call(&window, "generate_documents", request.clone()).unwrap_err();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+    let configuration = call(&window, "generate_documents", request.clone()).unwrap_err();
+    let invalid = call(&window, "generate_documents", json!({"request": {
+        "evaluationId": "1", "kinds": [], "replaceExisting": false,
+    }})).unwrap_err();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    app.state::<ActiveRuns>().begin().unwrap();
+    let conflict = call(&window, "generate_documents", request).unwrap_err();
+    assert!(app.state::<ActiveRuns>().begin().is_err(), "a rejected request must not release another operation's slot");
+    app.state::<ActiveRuns>().finish();
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    for (error, code) in [(unavailable, "opencode_unavailable"), (configuration, "configuration"), (invalid, "invalid"), (conflict, "conflict")] {
+        assert_eq!(error["code"], code);
+        assert!(!error["message"].as_str().unwrap().contains("Choose Replace"));
+    }
+}
+
+#[test]
 fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() {
     let _environment = tests::ENGINE_ENV.lock().unwrap();
     let root = tempfile::tempdir().unwrap();

@@ -599,7 +599,7 @@ async fn generate_documents(
             && storage::generated_documents_exist(&pool, &request.evaluation_id, &kinds).await?
         {
             return Err(storage::StorageError {
-                code: "conflict",
+                code: "document_exists",
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
@@ -1429,6 +1429,34 @@ mod tests {
             }) {
                 return Err("generated document save did not persist".into());
             }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            for kinds in [json!(["cv"]), json!(["cv", "cover_letter"])] {
+                let protected = call("generate_documents", json!({"request": {
+                    "evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false,
+                }})).unwrap_err();
+                if protected["code"] != "document_exists" {
+                    return Err("only existing generated content may offer replacement".into());
+                }
+            }
+            let missing_owner = call("generate_documents", json!({"request": {
+                "evaluationId": "9223372036854775807", "kinds": ["cv"], "replaceExisting": false,
+            }})).unwrap_err();
+            if missing_owner["code"] != "not_found" {
+                return Err("a missing Evaluation must not authorize replacement".into());
+            }
+            let unaccepted = call("create_evaluation", json!({
+                "posting": "Unaccepted posting", "paths": [sources.join("cv.md")],
+            })).map_err(|error| error.to_string())?;
+            let no_report = call("generate_documents", json!({"request": {
+                "evaluationId": unaccepted["id"], "kinds": ["cv"], "replaceExisting": false,
+            }})).unwrap_err();
+            if no_report["code"] != "conflict" {
+                return Err("an unaccepted Evaluation must retain a non-replacement conflict".into());
+            }
+            if call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).map_err(|e| e.to_string())? != reloaded {
+                return Err("rejected generation changed existing documents or their Evaluation".into());
+            }
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let second_accepted = call(

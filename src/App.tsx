@@ -818,7 +818,6 @@ function EvaluationApp() {
     setConfirmations({});
     setEvalBusy(true);
     setRunEvents([]);
-    authoring.reset('saved');
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });

@@ -810,7 +810,7 @@ pub async fn persist_generated_documents(
         .await
         .map_err(operation_error)?
     {
-        return Err(error("conflict", DOCUMENT_EXISTS_MESSAGE));
+        return Err(error("document_exists", DOCUMENT_EXISTS_MESSAGE));
     }
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
@@ -1454,7 +1454,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code,
-                "conflict"
+                "document_exists"
             );
             let after_conflict = load_evaluation(&exercise_pool, &first.id).await.unwrap();
             assert_eq!(after_conflict.documents[0].content, "edited CV");

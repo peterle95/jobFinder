@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import CvPreview from './CvPreview';
 
@@ -7,6 +7,7 @@ export type GeneratedDocument = { id: string; kind: DocumentKind; generatedConte
 type DirectDocument = { kind: DocumentKind; content: string };
 type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[] };
 type Origin = 'saved' | 'direct';
+type Pending = { contextKey: string; version: number; action: 'generate' | 'save' };
 type Options = {
   evaluation: AuthoringEvaluation | null;
   posting: string;
@@ -24,98 +25,156 @@ const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover lette
 // both authoring origins alive even when their workspace is not mounted.
 export function useDocumentAuthoring({ evaluation, posting, paths, availability, blocked, onDocumentsChange, refreshReadiness }: Options) {
   const [drafts, setDrafts] = useState<Record<Origin, Record<string, string>>>({ saved: {}, direct: {} });
-  const [notices, setNotices] = useState<Record<Origin, string>>({ saved: '', direct: '' });
-  const [pending, setPending] = useState<{ origin: Origin; action: 'generate' | 'save' } | null>(null);
-  const [replaceKinds, setReplaceKinds] = useState<DocumentKind[]>([]);
-  const [directResult, setDirectResult] = useState<{ posting: string; documents: DirectDocument[] } | null>(null);
-  const [directRequestPosting, setDirectRequestPosting] = useState('');
+  const [notices, setNotices] = useState<Record<string, string>>({});
+  const noticeVersions = useRef<Record<string, number>>({});
+  const [pending, setPending] = useState<Pending | null>(null);
+  const activeRequest = useRef<Pending | null>(null);
+  const [replacements, setReplacements] = useState<Record<string, DocumentKind[]>>({});
+  const [directResults, setDirectResults] = useState<Record<string, DirectDocument[]>>({});
+  const versions = useRef({ saved: 0, direct: 0 });
   const origin: Origin = evaluation?.posting === posting ? 'saved' : 'direct';
+  const contextKey = origin === 'saved' ? `saved:${evaluation!.id}` : `direct:${posting}`;
+  const version = versions.current[origin];
+  const current = () => versions.current[origin] === version;
+  const replaceKinds = replacements[contextKey] ?? [];
   const busy = pending !== null;
   const workBusy = blocked || busy;
   const gate = availability[origin];
-  const documents: (DirectDocument | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResult?.posting === posting ? directResult.documents : [];
+  const documents: (DirectDocument | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
   const activeCv = documents.find(document => document.kind === 'cv');
-  const notice = origin === 'saved' || directRequestPosting === posting ? notices[origin] : '';
-  const keyFor = (document: DirectDocument | GeneratedDocument) => origin === 'saved' && 'id' in document ? document.id : document.kind;
+  const notice = notices[contextKey] ?? '';
+  const keyFor = (document: DirectDocument | GeneratedDocument) => `${contextKey}:${origin === 'saved' && 'id' in document ? document.id : document.kind}`;
   const draftFor = (document: DirectDocument | GeneratedDocument) => drafts[origin][keyFor(document)] ?? document.content;
-  const setNotice = (notice: string) => setNotices(previous => ({ ...previous, [origin]: notice }));
+  const setNotice = (notice: string) => {
+    if (!current()) return;
+    noticeVersions.current[contextKey] = (noticeVersions.current[contextKey] ?? 0) + 1;
+    setNotices(previous => current() ? { ...previous, [contextKey]: notice } : previous);
+  };
+  const setReplaceKinds = (kinds: DocumentKind[]) => setReplacements(previous => ({ ...previous, [contextKey]: kinds }));
+
+  function begin(action: Pending['action']) {
+    if (activeRequest.current || blocked) return null;
+    const request = { contextKey, version, action };
+    activeRequest.current = request;
+    setPending(request);
+    return request;
+  }
+
+  function finish(request: Pending) {
+    if (activeRequest.current !== request) return;
+    activeRequest.current = null;
+    setPending(null);
+  }
 
   function reset(scope: 'saved' | 'all' = 'all') {
+    versions.current.saved++;
+    if (scope === 'all') versions.current.direct++;
     setDrafts(previous => ({ saved: {}, direct: scope === 'all' ? {} : previous.direct }));
-    setNotices(previous => ({ saved: '', direct: scope === 'all' ? '' : previous.direct }));
-    setReplaceKinds([]);
-    if (scope === 'all') setDirectResult(null);
+    setNotices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
+    setReplacements({});
+    if (scope === 'all') setDirectResults({});
   }
 
   function readinessRestored() {
-    setNotices(previous => previous.saved === opencodeUnavailableNotice ? { ...previous, saved: '' } : previous);
+    setNotices(previous => Object.fromEntries(Object.entries(previous).filter(([, notice]) => notice !== opencodeUnavailableNotice)));
   }
 
   async function generate(kinds: DocumentKind[], replaceExisting = false) {
-    if (origin === 'saved' ? !evaluation : !paths || !posting.trim() || busy) return;
-    setPending({ origin, action: 'generate' });
-    if (origin === 'direct') setDirectRequestPosting(posting);
+    if (workBusy || (origin === 'saved' ? !evaluation : !paths || !posting.trim())) return;
+    const request = begin('generate');
+    if (!request) return;
+    const startingDrafts = drafts[origin];
+    if (origin === 'saved') setReplaceKinds([]);
     setNotice(origin === 'direct' ? 'Tailoring documents from the posting and your career materials...'
       : replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
       if (origin === 'saved') {
         const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting } });
+        if (!current()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
         setDrafts(previous => {
           const saved = { ...previous.saved };
-          documents.forEach(document => delete saved[document.id]);
+          documents.forEach(document => {
+            const key = keyFor(document);
+            if (saved[key] === startingDrafts[key]) delete saved[key];
+          });
           return { ...previous, saved };
         });
         setReplaceKinds([]);
         setNotice('Generated Documents saved. Original generated versions are retained with each editable document.');
       } else {
         const documents = await invoke<DirectDocument[]>('generate_documents_direct', { request: { posting, paths, kinds } });
-        setDirectResult({ posting, documents });
-        setDrafts(previous => ({ ...previous, direct: {} }));
+        if (!current()) return;
+        setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(result => result.kind === document.kind)), ...documents] }));
+        setDrafts(previous => {
+          const direct = { ...previous.direct };
+          documents.forEach(document => {
+            const key = keyFor(document);
+            if (direct[key] === startingDrafts[key]) delete direct[key];
+          });
+          return { ...previous, direct };
+        });
         setNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
       }
     } catch (error) {
+      if (!current()) return;
       const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
-      if (origin === 'saved' && (code === 'opencode_unavailable' || code === 'provider_error' || code === 'cancelled')) setReplaceKinds([]);
       if (code === 'opencode_unavailable' || code === 'provider_error') {
         setNotice(code === 'opencode_unavailable' ? opencodeUnavailableNotice
           : `The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry${origin === 'saved' ? '; existing documents and edits are preserved.' : '.'}`);
         void refreshReadiness().catch(() => {});
       } else if (code === 'cancelled') {
-        setNotice(origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. No drafts were created.');
-      } else if (origin === 'direct') {
-        setNotice('Tailored documents could not be generated. Check OpenCode readiness and the source boundary in Settings, then retry.');
-      } else if (!replaceExisting) {
+        setNotice(origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. Existing drafts remain unchanged.');
+      } else if (origin === 'saved' && code === 'document_exists' && !replaceExisting) {
         setReplaceKinds(kinds);
         setNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
-      } else setNotice('Generated Documents could not be replaced. Existing content remains unchanged.');
-    } finally { setPending(null); }
+      } else {
+        const recovery = code === 'configuration' ? 'Open Settings and save valid settings before retrying.'
+          : code === 'not_found' ? 'Reload local history and choose an accepted Evaluation, then retry.'
+          : code === 'session_only' ? 'Connect Postgres and start a new Evaluation to save Generated Documents.'
+          : code === 'conflict' ? 'Wait for active work to finish or reload an accepted Evaluation, then retry.'
+          : code === 'unavailable' || code === 'missing' || code === 'migration' ? 'Check storage and the working directory in Settings, then retry.'
+          : 'Check OpenCode readiness and the source boundary in Settings, then retry.';
+        setNotice(`${origin === 'saved' ? 'Generated Documents' : 'Tailored documents'} could not be ${code === 'invalid' ? 'validated' : 'generated'}. ${recovery} Existing content and drafts are preserved.`);
+      }
+    } finally { finish(request); }
   }
 
   async function cancel() {
+    const request = activeRequest.current;
+    if (!request || request.action !== 'generate' || request.contextKey !== contextKey || request.version !== version) return;
     setNotice(origin === 'saved' ? 'Cancelling document generation...' : 'Cancelling document tailoring...');
     try { await invoke('cancel_active_evaluation'); }
-    catch { setNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
+    catch { if (activeRequest.current === request) setNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
   }
 
   async function save(document: GeneratedDocument) {
-    if (!evaluation) return;
+    if (!evaluation || origin !== 'saved') return;
+    const request = begin('save');
+    if (!request) return;
     const content = draftFor(document);
-    setPending({ origin, action: 'save' });
+    const key = keyFor(document);
     try {
       const saved = await invoke<GeneratedDocument>('save_generated_document', { evaluationId: evaluation.id, documentId: document.id, content });
+      if (!current()) return;
       onDocumentsChange(evaluation.id, previous => previous.map(item => item.id === saved.id ? saved : item));
-      setDrafts(previous => { const { [document.id]: _, ...remaining } = previous.saved; return { ...previous, saved: remaining }; });
-      setNotice(`${documentName(document.kind)} edits saved.`);
+      setDrafts(previous => {
+        if (previous.saved[key] !== content) return previous;
+        const { [key]: _, ...remaining } = previous.saved;
+        return { ...previous, saved: remaining };
+      });
+      setNotice(`${documentName(document.kind)} submitted edits saved. Any newer edits remain unsaved.`);
     } catch { setNotice(`${documentName(document.kind)} edits could not be saved. The local draft remains available.`); }
-    finally { setPending(null); }
+    finally { finish(request); }
   }
 
   async function copy(document: DirectDocument | GeneratedDocument) {
+    const revision = (noticeVersions.current[contextKey] ?? 0) + 1;
+    noticeVersions.current[contextKey] = revision;
     try {
       await navigator.clipboard.writeText(draftFor(document));
-      setNotice(`${documentName(document.kind)} copied.`);
-    } catch { setNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
+      if (noticeVersions.current[contextKey] === revision) setNotice(`${documentName(document.kind)} copied.`);
+    } catch { if (noticeVersions.current[contextKey] === revision) setNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
   }
 
   function print() {
@@ -138,7 +197,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         aria-describedby={index === 0 && gate ? gateId : undefined} title={gate} onClick={() => void generate(kinds)} disabled={!!gate || !availability.desktop || workBusy}>
         Generate {origin === 'direct' ? 'tailored ' : ''}{kinds.length === 2 ? 'both' : documentName(kinds[0])}
       </button>)}
-      {pending?.origin === origin && pending.action === 'generate' && <button type="button" onClick={() => void cancel()} disabled={!availability.desktop}>Cancel {origin === 'saved' ? 'generation' : 'tailoring'}</button>}
+      {pending?.contextKey === contextKey && pending.version === version && pending.action === 'generate' && <button type="button" onClick={() => void cancel()} disabled={!availability.desktop}>Cancel {origin === 'saved' ? 'generation' : 'tailoring'}</button>}
     </div>
     {origin === 'saved' && replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{notice}</p>
       <button type="button" title={gate} onClick={() => void generate(replaceKinds, true)} disabled={!!gate || !availability.desktop || workBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
@@ -160,5 +219,5 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     })}
   </section>;
   const savedCv = evaluation?.documents.find(document => document.kind === 'cv');
-  return { busy, workspace, reset, readinessRestored, cvMarkdown: savedCv ? drafts.saved[savedCv.id] ?? savedCv.content : undefined };
+  return { busy, workspace, reset, readinessRestored, cvMarkdown: savedCv ? drafts.saved[`saved:${evaluation!.id}:${savedCv.id}`] ?? savedCv.content : undefined };
 }
