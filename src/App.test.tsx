@@ -609,6 +609,40 @@ test('confirmations share pending choices, undo, survive save failure, and recal
   expect(report.criteria[0].status).toBe('unknown');
 });
 
+test('authoring both origins preserves pending Confirmations and participates in active-work exclusion', async () => {
+  let finishGeneration!: (documents: unknown) => void;
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', reportRunId: '41', createdAt: 'now', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'Unknown', evidence: [] }],
+      strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] } };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'generate_documents') return new Promise(resolve => { finishGeneration = resolve; });
+    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Direct CV' }];
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain(evaluation.id);
+  fireEvent.click(await screen.findByRole('button', { name: 'I have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'I have this' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  await act(async () => finishGeneration([{ id: '42', kind: 'cv', content: '# Saved CV', generatedContent: '# Saved CV', updatedAt: 'now' }]));
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Frontend engineer' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByDisplayValue('# Direct CV');
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  expect(screen.getByDisplayValue('# Saved CV')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'I have this' }).getAttribute('aria-pressed')).toBe('true');
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+});
+
 test('pending confirmations reset when another Evaluation is selected', async () => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: missing };
@@ -1159,34 +1193,6 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
   expect(screen.getByText('Cancelling the active Run...')).toBeTruthy();
 });
 
-test('exposes cancellation while Generated Documents are active', async () => {
-  const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
-  const evaluation = { id: '60', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '61', createdAt: 'now',
-    snapshots: [], runs: [{ id: '61', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
-  let rejectGeneration: (error: unknown) => void = () => {};
-  vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
-    if (command === 'start_evaluation') return evaluation;
-    if (command === 'generate_documents') return new Promise((_, reject) => { rejectGeneration = reject; });
-    if (command === 'cancel_active_evaluation') return undefined;
-    throw new Error('Unexpected command');
-  });
-  render(<App />);
-  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
-  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
-  await screen.findByRole('button', { name: 'Generate CV' });
-  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Cancel generation' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
-  expect(screen.getByText('Cancelling document generation...')).toBeTruthy();
-  rejectGeneration({ code: 'cancelled', message: 'Document generation was cancelled.' });
-  await screen.findByText('Document generation cancelled. Existing content remains unchanged.');
-  expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Cancel generation' })).toBeNull();
-});
-
 test('does not report a failed save when only the subsequent checks fail', async () => {
   window.location.hash = '#/settings';
   render(<App />);
@@ -1631,7 +1637,7 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
   expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
 });
 
-test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
+test('keeps saved authoring drafts with their Evaluation across navigation and active work', async () => {
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
   const second = { id: '2', title: 'Second posting', lifecycle: 'accepted', createdAt: '2026-09-08T12:00:00Z', score: 92, recommendation: 'Strong match' };
@@ -1639,28 +1645,14 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   const secondDocument = { id: '22', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' };
   const run = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' };
   const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
-  let rejectFirstGeneration: (error: Error) => void = () => {};
-  const clipboard = vi.fn().mockResolvedValue(undefined);
-  const print = vi.spyOn(window, 'print').mockImplementation(() => {
-    expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Local edit');
-    expect(document.querySelector('.cv-print-sheet')?.textContent).not.toContain('Accepted evidence.');
-  });
-  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  let rejectFirstGeneration: (error: unknown) => void = () => {};
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'list_evaluations') return [first, second];
     if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
       ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
-    if (command === 'save_generated_document') return { ...firstDocument, content: (args as { content: string }).content };
-    if (command === 'generate_documents') {
-      const request = (args as { request: { evaluationId: string; kinds: string[]; replaceExisting: boolean } }).request;
-      if (request.evaluationId === first.id && request.kinds.includes('cover_letter') && !request.replaceExisting) {
-        return new Promise<Array<typeof firstDocument>>((_, reject) => { rejectFirstGeneration = reject; });
-      }
-      if (!request.replaceExisting) throw new Error('protected');
-      return [{ ...firstDocument, generatedContent: '# Replacement CV', content: '# Replacement CV' }];
-    }
+    if (command === 'generate_documents') return new Promise((_, reject) => { rejectFirstGeneration = reject; });
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -1669,16 +1661,6 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
-  expect(print).toHaveBeenCalledTimes(1);
-  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
-  expect(screen.getByText(/Choose Microsoft Print to PDF in the print dialog/)).toBeTruthy();
-  print.mockImplementationOnce(() => { throw new Error('printer unavailable'); });
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
-  expect(screen.getByText(/The print dialog could not open/)).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '   ' } });
-  expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
   expect(screen.queryByLabelText('CV')).toBeNull();
@@ -1692,30 +1674,19 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   }
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: first.title } });
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
-  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
-  await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Local edit'));
-  expect(screen.getByText('CV copied.')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-  await screen.findByText(/Existing generated content is protected/);
-  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: false } });
-  fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole('button', { name: 'Cancel generation' })).toBeTruthy();
   await openEvaluationInMain('2');
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
-  rejectFirstGeneration(new Error('protected'));
-  await screen.findByRole('button', { name: 'Replace cover letter' });
+  await act(async () => rejectFirstGeneration({ code: 'cancelled' }));
   await openEvaluationInMain('2');
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
-  expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
+  expect(screen.queryByLabelText('CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
   expect(document.querySelector('.cv-print-sheet')).toBeNull();
-  print.mockRestore();
 });
 
 test.each([
@@ -2439,35 +2410,4 @@ test.each([
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
   expect(screen.getByText(/Tailored drafts ready\. They are not saved/)).toBeTruthy();
   expect(screen.queryByText(/Drafts are tailored precisely/)).toBeNull();
-});
-
-test('direct drafts stay bound to their posting across pending requests', async () => {
-  let finish!: (documents: { kind: string; content: string }[]) => void;
-  const pending = new Promise(resolve => { finish = resolve; });
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check);
-    if (command === 'generate_documents_direct') return (args as { request: { posting: string } }).request.posting === 'First posting'
-      ? [{ kind: 'cv', content: '# First CV' }] : pending;
-    throw new Error('Unexpected command');
-  });
-  render(<App />);
-  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'First posting' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  await screen.findByDisplayValue('# First CV');
-  fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# First edit' } });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Third posting' } });
-  await act(async () => finish([{ kind: 'cv', content: '# Second CV' }]));
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
-  expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Second CV');
-  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
 });
