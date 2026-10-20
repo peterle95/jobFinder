@@ -4,6 +4,7 @@
 mod command_store;
 mod evaluation;
 mod jev;
+mod provider;
 mod opencode;
 mod secrets;
 mod setup;

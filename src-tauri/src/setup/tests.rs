@@ -104,7 +104,7 @@ fn local_decision_endpoint_saves_for_on_device_runs() {
     assert_eq!(store.save(&config).status, "ready");
     let saved = store.load().config.unwrap();
     assert_eq!(saved.decision_provider, "local");
-    assert_eq!(saved.decision_endpoint, "local");
+    assert_eq!(saved.decision_endpoint, DECISION_ENDPOINT_LOCAL);
 }
 
 #[test]

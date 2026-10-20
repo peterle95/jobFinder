@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgConnectOptions, Connection, Executor, PgConnection};
+#[cfg(test)]
+pub(crate) use crate::provider::{DECISION_PROVIDER_JEV, DECISION_ENDPOINT_JEV,
+    DECISION_PROVIDER_CLEF, DECISION_ENDPOINT_CLEF, DECISION_PROVIDER_CLEF_OMNI,
+    DECISION_PROVIDER_LAYA, DECISION_ENDPOINT_LAYA, DECISION_PROVIDER_LOCAL, DECISION_ENDPOINT_LOCAL, provider_privacy};
+use crate::provider::{default_decision_provider, default_decision_endpoint, Transport};
 use std::{
     fs,
     io::{Read, Write},
@@ -26,79 +31,13 @@ pub struct Config {
     pub db_user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password_env: String,
-    /// Decision-engine transport identity. Untouched installs keep the
-    /// hardcoded Jev path: provider "jev" with the TypeSafe endpoint.
+    /// Saved selection; missing endpoints resolve using this Provider's policy.
     #[serde(default = "default_decision_provider")]
     pub decision_provider: String,
-    #[serde(default = "default_decision_endpoint")]
+    #[serde(default)]
     pub decision_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_consent_endpoint: Option<String>,
-}
-
-/// Paid legacy provider. Saved Jev configurations keep working unchanged.
-pub const DECISION_PROVIDER_JEV: &str = "jev";
-/// Endpoint used when no provider is switched. Matches the hardcoded Jev path.
-pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
-/// Free-tier hosted provider available after configuring an account endpoint.
-pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
-/// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
-/// holding the free-tier allocation; live checks stay opt-in, never in CI.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_CLEF: &str =
-    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
-/// Larger free-tier hosted provider on the same account allocation: better
-/// binary judgment and faster per request, roughly 4x the Neurons per token.
-pub const DECISION_PROVIDER_CLEF_OMNI: &str = "clef-omni";
-/// Default larger-model endpoint. Same ACCOUNT_ID replacement as clef-flash.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_CLEF_OMNI: &str =
-    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni";
-/// Community provider selected only behind an explicit stored-data warning.
-pub const DECISION_PROVIDER_LAYA: &str = "laya";
-/// Community endpoint. Rate-limited per IP; requests may be stored.
-/// Live checks stay opt-in, never in CI.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemone";
-/// Offline fallback provider. Requires a decision-capable llama-server build
-/// (see docs/local-sidecar.md), not an older chat-only server.
-pub const DECISION_PROVIDER_LOCAL: &str = "local";
-/// Default localhost endpoint for the local sidecar. No key is needed and no
-/// career text leaves the machine on this Provider.
-pub const DECISION_ENDPOINT_LOCAL: &str = "http://127.0.0.1:8080/v1/systemone";
-
-fn default_decision_provider() -> String {
-    DECISION_PROVIDER_JEV.into()
-}
-
-fn default_decision_endpoint() -> String {
-    DECISION_ENDPOINT_JEV.into()
-}
-
-pub(crate) const COMMUNITY_CONSENT_MESSAGE: &str = "Accept the community stored-data warning in Settings for this exact endpoint before checking or evaluating.";
-
-pub(crate) fn community_consent_valid(provider: &str, endpoint: &str, consent: Option<&str>) -> bool {
-    let community_recipient = url::Url::parse(endpoint).is_ok_and(|url|
-        url.host_str().is_some_and(|host| host.trim_end_matches('.') == "api.laya.community"));
-    (provider != DECISION_PROVIDER_LAYA && !community_recipient)
-        || (!endpoint.trim().is_empty() && consent == Some(endpoint))
-}
-
-/// Privacy line shown before a Provider is picked and alongside its Runs.
-/// Hosted Providers receive selected career text; local-only keeps it on device.
-#[allow(dead_code)]
-pub fn provider_privacy(provider: &str) -> &'static str {
-    if provider == DECISION_PROVIDER_JEV {
-        "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
-    } else if provider == DECISION_PROVIDER_CLEF || provider == DECISION_PROVIDER_CLEF_OMNI {
-        "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
-    } else if provider == DECISION_PROVIDER_LAYA {
-        "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials."
-    } else if provider == DECISION_PROVIDER_LOCAL {
-        "Local-only: Career Materials stay on this device; no career text leaves the machine."
-    } else {
-        "Hosted: selected career text and retrieved saved statements leave the device to the configured Provider."
-    }
 }
 
 fn legacy_version() -> u8 { 1 }
@@ -263,25 +202,12 @@ fn normalize(
         }
     }
     validate_database(config)?;
-    validate_decision_transport(config)?;
+    let transport = Transport::from_config(config).validated()
+        .map_err(|error| config_error("invalid", error.message))?;
     let mut normalized = config.clone();
-    if normalized.decision_provider.trim().is_empty() {
-        normalized.decision_provider = default_decision_provider();
-    }
-    if normalized.decision_endpoint.trim().is_empty() {
-        // An empty endpoint backfills to the selected Provider's default so
-        // the local sidecar never inherits the hosted Jev path.
-        normalized.decision_endpoint = if normalized.decision_provider == DECISION_PROVIDER_LOCAL {
-            DECISION_ENDPOINT_LOCAL.into()
-        } else {
-            default_decision_endpoint()
-        };
-    }
+    normalized.decision_provider = transport.provider;
+    normalized.decision_endpoint = transport.endpoint;
     normalized.repository = display_path(&repository);
-    if !community_consent_valid(&normalized.decision_provider, &normalized.decision_endpoint,
-        normalized.community_consent_endpoint.as_deref()) {
-        return Err(config_error("invalid", COMMUNITY_CONSENT_MESSAGE));
-    }
     normalized.working_directory = display_path(&working);
     normalized.career_material_paths = sources
         .into_iter()
@@ -307,56 +233,6 @@ fn comparable_path(path: &Path) -> &str {
 
 pub(crate) fn display_path(path: &Path) -> String {
     comparable_path(path).to_owned()
-}
-
-pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            && parsed.username().is_empty() && parsed.password().is_none()
-            && parsed.query().is_none() && parsed.fragment().is_none()
-            && parsed.host_str().is_some_and(|host| {
-                matches!(host.trim_start_matches('[').trim_end_matches(']'),
-                    "127.0.0.1" | "::1" | "localhost")
-            })
-    })
-}
-
-pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        parsed.host_str().is_some()
-            && (parsed.scheme() == "https"
-                || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
-    })
-}
-
-fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
-    // Empty values backfill to the provider default in normalize; only non-empty values are validated here.
-    if !config.decision_provider.is_empty()
-        && (config.decision_provider.len() > 64
-            || !config
-                .decision_provider
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    {
-        return Err(config_error("invalid", "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)."));
-    }
-    if config.decision_provider == DECISION_PROVIDER_LOCAL
-        && !config.decision_endpoint.is_empty()
-        && config.decision_endpoint != "local"
-    {
-        // The local sidecar must stay on this device: only localhost URLs are
-        // accepted so career text cannot leave the machine on this Provider.
-        if !is_local_endpoint(&config.decision_endpoint) {
-            return Err(config_error("invalid", "The local sidecar endpoint must stay on this device: use a localhost URL (127.0.0.1, ::1, localhost) or \"local\"."));
-        }
-        return Ok(());
-    }
-    if !config.decision_endpoint.is_empty() && config.decision_endpoint != "local" {
-        if !is_safe_decision_endpoint(&config.decision_endpoint) {
-            return Err(config_error("invalid", "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost)."));
-        }
-    }
-    Ok(())
 }
 
 fn validate_database(config: &Config) -> Result<(), Diagnostic> {

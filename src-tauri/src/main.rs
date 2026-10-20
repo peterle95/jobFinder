@@ -2,6 +2,7 @@
 
 mod evaluation;
 mod jev;
+mod provider;
 mod opencode;
 mod setup;
 mod secrets;
@@ -104,24 +105,7 @@ fn save_jev_key(key: String) -> Diagnostic {
 
 #[tauri::command]
 fn save_decision_key(provider: String, key: String) -> Diagnostic {
-    let (id, account) = if provider == setup::DECISION_PROVIDER_JEV {
-        ("jev", secrets::JEV)
-    } else if provider == setup::DECISION_PROVIDER_CLEF {
-        ("clef-flash", secrets::CLEF)
-    } else if provider == setup::DECISION_PROVIDER_CLEF_OMNI {
-        ("clef-omni", secrets::CLEF)
-    } else if provider == setup::DECISION_PROVIDER_LAYA {
-        return Diagnostic { id: "laya", status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." };
-    } else {
-        return Diagnostic { id: "decision-engine", status: "invalid", message: "Choose a supported decision-engine Provider before saving its key." };
-    };
-    if key.trim().is_empty() || key.encode_utf16().count() > 1280 || key.chars().any(char::is_control) {
-        return Diagnostic { id, status: "invalid", message: "Enter a nonempty decision-engine key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
-    }
-    match secrets::set(account, &key) {
-        Ok(()) => Diagnostic { id, status: "ready", message: "Decision-engine key saved in the OS credential manager." },
-        Err(()) => Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
-    }
+    provider::save_key(&provider, &key)
 }
 
 #[tauri::command]
@@ -137,10 +121,8 @@ async fn provision_database(user: String, password: String, store: tauri::State<
 #[tauri::command]
 async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    // Readiness reflects the selected Provider; new users start with Jev
-    // until they explicitly configure another Provider.
-    let transport = loaded.config.as_ref().map(jev::Transport::from_config)
-        .unwrap_or_else(|| jev::Transport::from_config(&store.defaults()));
+    // Invalid or unavailable saved settings must not check a fallback recipient.
+    let transport = loaded.config.as_ref().map(jev::Transport::from_config);
     let (opencode, postgres, migrations, engine) = tokio::join!(
         opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
@@ -150,7 +132,13 @@ async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'
             if migrations.status == "ready" { session.discard(); }
             migrations
         },
-        jev::diagnostic_for(&transport)
+        async {
+            match transport {
+                Some(transport) => jev::diagnostic_for(&transport).await,
+                None => Diagnostic { id: "decision-engine", status: loaded.diagnostic.status,
+                    message: "Save valid selected-Provider settings before checking the decision engine. No fallback Provider was contacted." },
+            }
+        }
     );
     Ok(vec![loaded.diagnostic, opencode, postgres, migrations, engine])
 }

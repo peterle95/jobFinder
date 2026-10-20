@@ -7,7 +7,9 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(Session::default())
         .manage(ActiveRuns::default())
         .invoke_handler(tauri::generate_handler![
+            load_config,
             save_config,
+            save_decision_key,
             run_diagnostics,
             start_evaluation,
             retry_evaluation,
@@ -56,6 +58,178 @@ fn disk(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
         }
     }
     files
+}
+
+#[test]
+fn saved_provider_defaults_never_inherit_the_jev_recipient() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup::tests::fixture(root.path());
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    for (provider, endpoint) in [
+        ("jev", "https://api.typesafe.ai/v1/systemone"),
+        ("clef-flash", "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash"),
+        ("clef-omni", "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni"),
+        ("laya", "https://api.laya.community/v1/systemone"),
+        ("local", "http://127.0.0.1:8080/v1/systemone"),
+    ] {
+        for missing in [true, false] {
+            let mut candidate = serde_json::to_value(&config).unwrap();
+            candidate["decisionProvider"] = json!(provider);
+            candidate["communityConsentEndpoint"] = json!(endpoint);
+            if missing { candidate.as_object_mut().unwrap().remove("decisionEndpoint"); }
+            else { candidate["decisionEndpoint"] = json!(""); }
+            assert_eq!(call(&window, "save_config", json!({"config": candidate})).unwrap()["status"], "ready");
+            let saved = call(&window, "load_config", json!({})).unwrap();
+            assert_eq!(saved["config"]["decisionProvider"], provider);
+            assert_eq!(saved["config"]["decisionEndpoint"], endpoint, "provider={provider}, missing={missing}");
+        }
+    }
+}
+
+#[test]
+fn credential_bearing_endpoint_urls_are_rejected_at_configuration_and_request_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.decision_provider = "custom".into();
+    config.decision_endpoint = "https://custom.example/v1/systemone".into();
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    let original = call(&window, "load_config", json!({})).unwrap()["config"].clone();
+    for endpoint in [
+        "https://user:private-url-credential@custom.example/v1/systemone",
+        "https://custom.example/v1/systemone?token=private-url-credential",
+        "https://custom.example/v1/systemone#private-url-credential",
+    ] {
+        config.decision_endpoint = endpoint.into();
+        let rejected = call(&window, "save_config", json!({"config": config})).unwrap();
+        assert_eq!(rejected["status"], "invalid");
+        assert!(!rejected.to_string().contains("private-url-credential"));
+        assert_eq!(call(&window, "load_config", json!({})).unwrap()["config"], original);
+        tauri::async_runtime::block_on(async {
+            let transport = jev::Transport::from_config(&config);
+            assert_eq!(jev::diagnostic_for(&transport).await.status, "invalid");
+            let (_sender, receiver) = watch::channel(false);
+            let result = jev::evaluate_with_transport(&transport, "Rust experience", &[], &Default::default(),
+                Some(100), receiver, |_| {}, None).await;
+            assert_eq!(result.outcome, "invalid_request");
+            assert!(result.diagnostics.is_empty() && result.report.is_none());
+        });
+    }
+}
+
+#[test]
+fn invalid_saved_recipient_does_not_fall_back_to_jev_readiness() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _credentials = jev::tests::clef_key_lock().lock().unwrap();
+    secrets::set(secrets::JEV, "").unwrap();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    config.decision_provider = "laya".into();
+    config.decision_endpoint = "https://api.laya.community/v1/systemone".into();
+    config.community_consent_endpoint = Some(config.decision_endpoint.clone());
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    config.decision_endpoint = "https://changed-community.example/v1/systemone".into();
+    // Legacy/manual edits still cross the same load and request boundaries.
+    std::fs::write(root.path().join("app/config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let checks = call(&window, "run_diagnostics", json!({})).unwrap();
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    assert!(checks.as_array().unwrap().iter().all(|check| check["id"] != "jev"),
+        "invalid saved selections must not trigger another Provider's check: {checks}");
+    assert!(checks.as_array().unwrap().iter().any(|check| check["id"] == "configuration" && check["status"] == "invalid"));
+    assert_eq!(call(&window, "start_evaluation", json!({
+        "posting": "Rust experience", "paths": [], "timeout_ms": null, "on_event": "__CHANNEL__:1",
+    })).unwrap_err()["code"], "configuration");
+}
+
+#[test]
+fn configuration_readiness_and_evaluation_share_recipient_and_credentials() {
+    // Isolate proxy/environment changes from the concurrent native suite.
+    if std::env::var_os("JOBFINDER_PROVIDER_POLICY_CHILD").is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session_tests::configuration_readiness_and_evaluation_share_recipient_and_credentials", "--nocapture"])
+            .env("JOBFINDER_PROVIDER_POLICY_CHILD", "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:9").env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9").env("NO_PROXY", "")
+            .env_remove("JOBFINDER_FAKE_JEV").env_remove("JEV_API").env_remove("CLEF_API")
+            .env("JOBFINDER_FAKE_OPENCODE", "missing")
+            .output().unwrap();
+        assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    let source = std::path::Path::new(&config.repository).join("cv.md");
+    std::fs::write(&source, "PRIVATE_CAREER_MATERIALS Rust systems experience").unwrap();
+    config.career_material_paths = vec![source.to_string_lossy().into_owned()];
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    for (provider, key) in [("jev", "policy-jev-key"), ("clef-omni", "policy-cloudflare-key")] {
+        assert_eq!(call(&window, "save_decision_key", json!({"provider": provider, "key": key})).unwrap()["status"], "ready");
+    }
+    for (provider, route, key) in [
+        ("jev", "/v1/systemone", "policy-jev-key"),
+        ("clef-flash", "/ai/run/@cf/cloudflare/clef-flash", "policy-cloudflare-key"),
+        ("clef-omni", "/ai/run/@cf/cloudflare/clef-omni", "policy-cloudflare-key"),
+        ("clef-flash", "/compatible/custom", "policy-cloudflare-key"),
+        ("laya", "/v1/systemone", ""),
+        ("local", "/v1/systemone", ""),
+        ("custom", "/compatible/custom", ""),
+    ] {
+        let (url, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("actual-policy-model"));
+        let url = url.trim_end_matches("/v1/systemone");
+        let endpoint = format!("{url}{route}").replace("127.0.0.1", "localhost");
+        config.decision_provider = provider.into();
+        config.decision_endpoint = endpoint.clone();
+        config.community_consent_endpoint = if provider == "laya" { Some(endpoint.clone()) } else { None };
+        assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+        let loaded = call(&window, "load_config", json!({})).unwrap();
+        assert_eq!(loaded["config"]["decisionEndpoint"], endpoint);
+        let checks = call(&window, "run_diagnostics", json!({})).unwrap();
+        let id = if provider == "custom" { "decision-engine" } else { provider };
+        assert_eq!(checks.as_array().unwrap().iter().find(|check| check["id"] == id).unwrap()["status"], "ready", "{checks}");
+        let result = call(&window, "start_evaluation", json!({
+            "posting": "Requirements:\nRust systems experience", "paths": [source],
+            "timeout_ms": 5000, "on_event": "__CHANNEL__:1",
+        })).unwrap();
+        assert_eq!(result["lifecycle"], "accepted", "{provider}: {result}");
+        assert_eq!(result["acceptedReport"]["score"], 100);
+        assert_eq!(result["runs"][0]["provider"], provider);
+        assert_eq!(result["runs"][0]["endpoint"], endpoint);
+        assert_eq!(result["runs"][0]["model"], "actual-policy-model");
+        assert_eq!(call(&window, "load_evaluation", json!({"evaluation_id": result["id"]})).unwrap(), result);
+        for secret in ["policy-jev-key", "policy-cloudflare-key"] {
+            assert!(!loaded.to_string().contains(secret) && !checks.to_string().contains(secret) && !result.to_string().contains(secret));
+            for diagnostic in result["runs"][0]["diagnostics"].as_array().unwrap() {
+                let bytes: Vec<u8> = serde_json::from_value(diagnostic["content"].clone()).unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+            }
+        }
+        let requests = tauri::async_runtime::block_on(server).unwrap();
+        assert_eq!(requests.len(), 3, "readiness, classification and matching must all use the selected recipient");
+        for (index, request) in requests.iter().enumerate() {
+            assert!(request.starts_with(&format!("POST {route} ")));
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            if key.is_empty() { assert!(!headers.to_lowercase().contains("authorization:")); }
+            else { assert!(headers.to_lowercase().contains(&format!("authorization: bearer {key}"))); }
+            assert!(!body.contains("policy-jev-key") && !body.contains("policy-cloudflare-key"));
+            let sent: Value = serde_json::from_str(body).unwrap();
+            let expected_model = if route.ends_with("/clef-flash") { "clef-flash" }
+                else if route.ends_with("/clef-omni") { "clef-omni" } else { "jev-latest" };
+            assert_eq!(sent["model"], expected_model);
+            if index == 0 {
+                assert_eq!(sent["state"], "connection check");
+                assert!(!body.contains("PRIVATE_CAREER_MATERIALS") && !body.contains("Rust systems"));
+            }
+        }
+        assert!(requests[2].contains("PRIVATE_CAREER_MATERIALS"), "Evaluation must use the selected snapshots");
+    }
 }
 
 #[test]
