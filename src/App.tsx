@@ -54,7 +54,10 @@ type RunDiagnostic = { position: number; kind: string; content: number[]; record
 export type Run = {
   id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
   model: string; provider?: string; endpoint?: string; effort: string; diagnostics?: RunDiagnostic[];
+  purpose?: 'evaluation' | 'document_generation'; durationMs?: number | null;
+  stageTimings?: { promptBuildMs: number; modelRunMs: number; normalizationMs: number; persistenceMs: number } | null;
 };
+const isEvaluationRun = (run: Run) => (run.purpose ?? 'evaluation') === 'evaluation';
 type Evaluation = {
     id: string; posting: string; lifecycle: string; acceptedReport: Report | null; reportRunId?: string | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[]; documents: GeneratedDocument[];
@@ -596,11 +599,16 @@ function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
 
 function RunTechnicalDetails({ run }: { run: Run }) {
   const [expanded, setExpanded] = useState(false);
+  const generation = run.purpose === 'document_generation';
   return <details className="technical-details" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>Technical details</summary>
     {expanded && <>
-      <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? 'jev'}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? 'https://api.typesafe.ai/v1/systemone'}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
-      <p className="helper">{privacyFor(run.provider ?? 'jev')}</p>
+      <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? (generation ? 'unknown' : 'jev')}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? (generation ? 'unknown' : 'https://api.typesafe.ai/v1/systemone')}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div>
+        <div><dt>Prompt version</dt><dd>{run.promptVersion}</dd></div><div><dt>Contract</dt><dd>{run.contractVersion}</dd></div>
+        {run.durationMs != null && <div><dt>Execution duration</dt><dd>{run.durationMs} ms</dd></div>}
+      </dl>
+      {run.stageTimings && <p className="helper">Prompt {run.stageTimings.promptBuildMs} ms · Model {run.stageTimings.modelRunMs} ms · Validation {run.stageTimings.normalizationMs} ms · Storage {run.stageTimings.persistenceMs} ms</p>}
+      <p className="helper">{generation ? "OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder." : privacyFor(run.provider ?? 'jev')}</p>
       {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
@@ -646,6 +654,14 @@ function EvaluationApp() {
     evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths: savedConfig?.careerMaterialPaths,
     availability: { saved: documentGate, direct: directGate, desktop }, blocked: externalWorkBusy,
     onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
+    refreshActivity: async evaluationId => {
+      const version = selectionVersion.current;
+      const loaded = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
+      if (version === selectionVersion.current) {
+        setEvaluation(previous => previous?.id === evaluationId ? { ...previous, runs: loaded.runs } : previous);
+      }
+      await notifyHistoryChanged();
+    },
     refreshReadiness: refreshDiagnostics,
   });
   const workBusy = externalWorkBusy || authoring.busy;
@@ -801,8 +817,8 @@ function EvaluationApp() {
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
-  async function retryEvaluation(priorRun = evaluation?.runs.at(-1)) {
-    if (!evaluation || !priorRun) return;
+  async function retryEvaluation(priorRun = latestEvaluationRun) {
+    if (!evaluation || !priorRun || !isEvaluationRun(priorRun)) return;
     await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
   }
 
@@ -876,7 +892,8 @@ function EvaluationApp() {
    const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
-  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
+  const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);
+  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run)) ?? latestEvaluationRun;
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
 
@@ -900,10 +917,11 @@ function EvaluationApp() {
        </details>
       {evaluation.runs.length ? <details aria-label="Run history"><summary>Evaluation activity ({evaluation.runs.length} {evaluation.runs.length === 1 ? 'Run' : 'Runs'})</summary><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
          <div className="diagnostic-heading"><h4>Run {run.id}</h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
-         {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
+         <p className="helper">{run.purpose === 'document_generation' ? 'Document generation' : 'Evaluation'}</p>
+         {run.priorRunId && <p className="helper">{run.purpose === 'document_generation' ? 'uses report from' : run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
          {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
          <RunTechnicalDetails run={run} />
-         <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>
+         {isEvaluationRun(run) && <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>}
       </li>)}</ul></details> : null}</div>;
 
   const workspace = <div className="legacy-content">
@@ -920,7 +938,7 @@ function EvaluationApp() {
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
             {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
+            {!evalBusy && latestEvaluationRun ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
           </div>
             {evalBusy && evaluation?.acceptedReport && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && evaluation?.acceptedReport && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
@@ -973,7 +991,7 @@ function EvaluationApp() {
         {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
         {billingNotice}
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
+        {!evalBusy && latestEvaluationRun ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
         {evaluationContext}
       </div>}
       <div className="legacy-content">{authoring.workspace}</div>
