@@ -2,7 +2,6 @@
 //! No fallback: an invalid or unavailable selection never changes recipient.
 
 use crate::setup::Diagnostic;
-use serde_json::Value;
 use std::time::Duration;
 
 pub const DECISION_PROVIDER_JEV: &str = "jev";
@@ -90,7 +89,7 @@ impl Transport {
             return Err(PolicyError { code: "invalid_request", message: "The local sidecar endpoint must stay on this device: use a localhost URL (127.0.0.1, ::1, localhost) or \"local\"." });
         }
         if !is_safe_decision_endpoint(&selected.endpoint) {
-            return Err(PolicyError { code: "invalid_request", message: "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost). Keep credentials in the OS store, not URL user information, queries or fragments." });
+            return Err(PolicyError { code: "invalid_request", message: "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost). Keep credentials in the OS store, not URL user information or credential query/fragment fields." });
         }
         if !community_consent_valid(&selected.provider, &selected.endpoint, selected.community_consent_endpoint.as_deref()) {
             return Err(PolicyError { code: "community_consent_required", message: COMMUNITY_CONSENT_MESSAGE });
@@ -208,16 +207,29 @@ pub(crate) fn wire_model(endpoint: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn contains_credential(bytes: &[u8], key: &str) -> bool {
-    fn contains(value: &Value, key: &str) -> bool {
-        match value {
-            Value::String(value) => value.contains(key),
-            Value::Array(values) => values.iter().any(|value| contains(value, key)),
-            Value::Object(values) => values.iter().any(|(name, value)| name.contains(key) || contains(value, key)),
-            _ => false,
+    if key.is_empty() { return false; }
+    if bytes.windows(key.len()).any(|part| part == key.as_bytes()) { return true; }
+    // Inspect string tokens even when the surrounding JSON is malformed. A
+    // missing brace must not make an escaped credential safe to retain.
+    let mut position = 0;
+    while let Some(offset) = bytes[position..].iter().position(|byte| *byte == b'"') {
+        let start = position + offset;
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
         }
+        let decoded = if end < bytes.len() {
+            serde_json::from_slice::<String>(&bytes[start..=end])
+        } else {
+            let mut token = bytes[start..].to_vec();
+            token.push(b'"');
+            serde_json::from_slice::<String>(&token)
+        };
+        // Withhold undecodable quoted content rather than risk a secret echo.
+        if decoded.map_or(true, |value| value.contains(key)) { return true; }
+        position = (end + 1).min(bytes.len());
     }
-    !key.is_empty() && (bytes.windows(key.len()).any(|part| part == key.as_bytes())
-        || serde_json::from_slice::<Value>(bytes).is_ok_and(|value| contains(&value, key)))
+    false
 }
 
 /// Keep normal raw diagnostics byte-identical; never retain an echoed secret,
@@ -270,18 +282,25 @@ pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
     endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
         matches!(parsed.scheme(), "http" | "https")
             && parsed.username().is_empty() && parsed.password().is_none()
-            && parsed.query().is_none() && parsed.fragment().is_none()
             && parsed.host_str().is_some_and(|host| {
                 matches!(host.trim_start_matches('[').trim_end_matches(']'), "127.0.0.1" | "::1" | "localhost")
             })
     })
 }
 
+fn credential_fields(value: Option<&str>) -> bool {
+    value.is_some_and(|value| url::form_urlencoded::parse(value.as_bytes()).any(|(name, _)| {
+        matches!(name.to_ascii_lowercase().replace('-', "_").as_str(),
+            "key" | "api_key" | "apikey" | "token" | "access_token" | "auth" | "authorization"
+            | "password" | "secret" | "client_secret" | "credential" | "sig" | "signature")
+    }))
+}
+
 pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
     endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
         parsed.host_str().is_some()
             && parsed.username().is_empty() && parsed.password().is_none()
-            && parsed.query().is_none() && parsed.fragment().is_none()
+            && !credential_fields(parsed.query()) && !credential_fields(parsed.fragment())
             && (parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
     })
 }

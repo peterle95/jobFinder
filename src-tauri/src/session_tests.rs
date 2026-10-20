@@ -100,7 +100,7 @@ fn credential_bearing_endpoint_urls_are_rejected_at_configuration_and_request_bo
     for endpoint in [
         "https://user:private-url-credential@custom.example/v1/systemone",
         "https://custom.example/v1/systemone?token=private-url-credential",
-        "https://custom.example/v1/systemone#private-url-credential",
+        "https://custom.example/v1/systemone#token=private-url-credential",
     ] {
         config.decision_endpoint = endpoint.into();
         let rejected = call(&window, "save_config", json!({"config": config})).unwrap();
@@ -145,6 +145,38 @@ fn invalid_saved_recipient_does_not_fall_back_to_jev_readiness() {
     assert_eq!(call(&window, "start_evaluation", json!({
         "posting": "Rust experience", "paths": [], "timeout_ms": null, "on_event": "__CHANNEL__:1",
     })).unwrap_err()["code"], "configuration");
+}
+
+#[test]
+fn custom_endpoint_routing_parameters_survive_save_readiness_and_evaluation() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let root = tempfile::tempdir().unwrap();
+    let mut config = setup::tests::fixture(root.path());
+    config.db_port = 1;
+    config.decision_provider = "custom".into();
+    config.decision_endpoint = "https://gateway.example/v1/systemone?api-version=2026-01&tenant=example#route".into();
+    let app = app(root.path());
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    assert_eq!(call(&window, "load_config", json!({})).unwrap()["config"]["decisionEndpoint"], config.decision_endpoint);
+    let (url, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("query-fixture-model"));
+    config.decision_endpoint = format!("{}?api-version=2026-01&tenant=example#route", url.replace("127.0.0.1", "localhost"));
+    assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
+    let checks = call(&window, "run_diagnostics", json!({})).unwrap();
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    assert_eq!(checks.as_array().unwrap().iter().find(|check| check["id"] == "decision-engine").unwrap()["status"], "ready");
+    let result = call(&window, "start_evaluation", json!({
+        "posting": "Rust systems experience", "paths": [], "timeout_ms": 1000, "on_event": "__CHANNEL__:1",
+    })).unwrap();
+    assert_eq!(result["lifecycle"], "accepted");
+    assert_eq!(result["runs"][0]["endpoint"], config.decision_endpoint);
+    assert_eq!(result["runs"][0]["model"], "query-fixture-model");
+    let requests = tauri::async_runtime::block_on(server).unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.starts_with("POST /v1/systemone?api-version=2026-01&tenant=example HTTP/1.1\r\n")),
+        "routing queries must reach the same HTTP adapter; fragments stay off the wire");
 }
 
 #[test]

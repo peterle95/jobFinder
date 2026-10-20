@@ -802,7 +802,10 @@ pub(crate) mod tests {
         let mut usage_echo = classification;
         usage_echo["usage"][key] = json!(1);
         for body in [format!("{{bad response: {key}"), model_echo.to_string(), usage_echo.to_string(),
-            format!(r#"{{"error":"\u0070rivate-fixture-key"}}"#)] {
+            r#"{"error":"\u0070rivate-fixture-key"}"#.into(),
+            r#"{"error":"\u0070rivate-fixture-key""#.into(),
+            r#"{"error":"\u0070rivate-fixture-key"#.into(),
+        ] {
             let (url, server) = server_replies(vec![(200, body)], None).await;
             let (_sender, receiver) = watch::channel(false);
             let result = evaluate_with_transport(&Transport { provider: "clef-flash".into(), endpoint: url, ..Transport::jev() },
