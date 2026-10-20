@@ -11,6 +11,7 @@ mod storage;
 mod command_store;
 mod active_operation;
 mod evaluation_run;
+mod frozen_documents;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -200,24 +201,6 @@ async fn persist_run(
     result
 }
 
-fn frozen_snapshot_mapping(
-    frozen: &std::path::Path,
-    snapshots: &[storage::Snapshot],
-) -> Result<Vec<(String, String)>, storage::StorageError> {
-    let mut mapping = Vec::with_capacity(snapshots.len());
-    for (position, snapshot) in snapshots.iter().enumerate() {
-        let relative = format!("snapshot-{position}.bin");
-        std::fs::write(frozen.join(&relative), &snapshot.content).map_err(|_| {
-            storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            }
-        })?;
-        mapping.push((snapshot.source_path.clone(), relative));
-    }
-    Ok(mapping)
-}
-
 fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError> {
     if timeout_ms == Some(0) {
         return Err(storage::StorageError {
@@ -365,10 +348,7 @@ async fn generate_documents(
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    let opencode = opencode::diagnostic().await;
-    if opencode.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
-    }
+    frozen_documents::check_readiness().await?;
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
     }
@@ -399,86 +379,13 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
-        let temporary = tempfile::Builder::new()
-            .prefix("jobfinder-frozen-documents-")
-            .tempdir_in(&config.working_directory)
-            .map_err(|_| storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            })?;
-        let mapping = frozen_snapshot_mapping(temporary.path(), &evaluation.snapshots)?;
-        let prompt = opencode::documents_prompt(
-            &evaluation.posting,
-            accepted_report,
-            &temporary.path().to_string_lossy(),
-            &mapping,
-            &kinds,
-        );
-        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
-        #[cfg(test)]
-        operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
-        let completed_without_cancellation = operation.begin_acceptance();
-        #[cfg(test)]
-        operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
-        let cleanup = temporary.close();
-        if cleanup.is_err() {
-            return Err(storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            });
-        }
-        if !completed_without_cancellation {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. Existing content remains unchanged.",
-            });
-        }
-        let output = run_result.map_err(|_| storage::StorageError {
-            code: "invalid",
-            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
-        })?;
-        if output.lifecycle == "cancelled" {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. Existing content remains unchanged.",
-            });
-        }
-        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
-            return Err(storage::StorageError {
-                code: "opencode_unavailable",
-                message: "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
-            });
-        }
-        if output.outcome == "provider_error" {
-            return Err(storage::StorageError {
-                code: "provider_error",
-                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.",
-            });
-        }
-        let documents = output.documents.ok_or(storage::StorageError {
-            code: "invalid",
-            message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
-        })?;
-        if output.lifecycle != "completed"
-            || documents.len() != kinds.len()
-            || documents.iter().any(|document| !kinds.contains(&document.kind))
-        {
-            return Err(storage::StorageError {
-                code: "invalid",
-                message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
-            });
-        }
+        let documents = frozen_documents::execute(&config, frozen_documents::Origin::Evaluation {
+            posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
+        }, &kinds, &operation).await?;
         storage::persist_generated_documents(
             &pool,
             &request.evaluation_id,
-            documents
-                .into_iter()
-                .map(|document| storage::GeneratedDocumentInput {
-                    kind: document.kind,
-                    content: document.content,
-                })
-                .collect(),
+            documents,
             request.replace_existing,
         )
         .await
@@ -494,10 +401,7 @@ async fn generate_documents_direct(
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
-    let opencode = opencode::diagnostic().await;
-    if opencode.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
-    }
+    frozen_documents::check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
@@ -512,98 +416,9 @@ async fn generate_documents_direct(
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
     })?;
     let operation = active_runs.begin()?;
-    let result = async {
-        let temporary = tempfile::Builder::new()
-            .prefix("jobfinder-direct-documents-")
-            .tempdir_in(&config.working_directory)
-            .map_err(|_| storage::StorageError {
-                code: "unavailable",
-                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
-            })?;
-        let frozen: Vec<storage::Snapshot> = snapshots
-            .into_iter()
-            .enumerate()
-            .map(|(position, snapshot)| storage::Snapshot {
-                position: position as i32,
-                source_path: snapshot.source_path,
-                content: snapshot.content,
-                byte_length: snapshot.byte_length as i64,
-                modified_unix_ms: snapshot.modified_unix_ms.map(|value| value as i64),
-            })
-            .collect();
-        let mapping = frozen_snapshot_mapping(temporary.path(), &frozen)?;
-        let prompt = opencode::documents_prompt_direct(
-            &request.posting,
-            &temporary.path().to_string_lossy(),
-            &mapping,
-            &kinds,
-        );
-        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result =
-            opencode::run_trusted(&config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
-        #[cfg(test)]
-        operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
-        let completed_without_cancellation = operation.begin_acceptance();
-        #[cfg(test)]
-        operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
-        let cleanup = temporary.close();
-        if cleanup.is_err() {
-            return Err(storage::StorageError {
-                code: "unavailable",
-                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
-            });
-        }
-        if !completed_without_cancellation {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. No documents were generated.",
-            });
-        }
-        let output = run_result.map_err(|_| storage::StorageError {
-            code: "invalid",
-            message: "The document request is invalid. Review the posting text, source paths, and kinds before retrying.",
-        })?;
-        if output.lifecycle == "cancelled" {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. No documents were generated.",
-            });
-        }
-        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
-            return Err(storage::StorageError {
-                code: "opencode_unavailable",
-                message: "OpenCode could not be reached. Check its readiness in Settings, then retry.",
-            });
-        }
-        if output.outcome == "provider_error" {
-            return Err(storage::StorageError {
-                code: "provider_error",
-                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.",
-            });
-        }
-        let documents = output.documents.ok_or(storage::StorageError {
-            code: "invalid",
-            message: "Generated documents could not be validated. Retry generation from the posting and sources.",
-        })?;
-        if output.lifecycle != "completed"
-            || documents.len() != kinds.len()
-            || documents.iter().any(|document| !kinds.contains(&document.kind))
-        {
-            return Err(storage::StorageError {
-                code: "invalid",
-                message: "Generated documents could not be validated. Retry generation from the posting and sources.",
-            });
-        }
-        Ok(documents
-            .into_iter()
-            .map(|document| storage::GeneratedDocumentInput {
-                kind: document.kind,
-                content: document.content,
-            })
-            .collect())
-    }
-    .await;
-    result
+    frozen_documents::execute(&config, frozen_documents::Origin::Direct {
+        posting: &request.posting, snapshots: &snapshots,
+    }, &kinds, &operation).await
 }
 
 #[tauri::command]
