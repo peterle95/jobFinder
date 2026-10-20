@@ -11,6 +11,8 @@ mod storage;
 mod command_store;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod operation_tests;
 
 use command_store::{CommandStore, Session};
 use setup::{Config, Diagnostic, Loaded, Store};
@@ -332,9 +334,13 @@ async fn execute_evaluation(
             std::env::var("JOBFINDER_FAKE_JEV").ok(),
         )
         .await;
+        #[cfg(test)]
+        operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
         // This atomic handoff makes cancellation and acceptance mutually
         // exclusive: once acceptance begins, the Run is no longer cancellable.
         let completed_without_cancellation = active_runs.complete();
+        #[cfg(test)]
+        operation_tests::pause(config, operation_tests::Phase::Accepting).await;
         let mut output = finalize_output(output, completed_without_cancellation);
         let mut run_lifecycle = output.lifecycle.to_string();
         let mut evaluation_lifecycle = match run_lifecycle.as_str() {
@@ -608,7 +614,11 @@ async fn generate_documents(
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
         let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+        #[cfg(test)]
+        operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
         let completed_without_cancellation = active_runs.complete();
+        #[cfg(test)]
+        operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
         let cleanup = temporary.close();
         if cleanup.is_err() {
             return Err(storage::StorageError {
@@ -734,7 +744,11 @@ async fn generate_documents_direct(
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
         let run_result =
             opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+        #[cfg(test)]
+        operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
         let completed_without_cancellation = active_runs.complete();
+        #[cfg(test)]
+        operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
         let cleanup = temporary.close();
         if cleanup.is_err() {
             return Err(storage::StorageError {
