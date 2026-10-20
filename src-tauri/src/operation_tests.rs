@@ -674,6 +674,15 @@ fn postgres_generation_activity_cannot_be_an_evaluation_retry_target() {
     assert_eq!(retried["acceptedReport"], accepted["acceptedReport"]);
     assert_eq!(&retried["runs"].as_array().unwrap()[..2], saved["runs"].as_array().unwrap());
     assert_eq!(retried["documents"], documents);
+    let recalculated = fixture.call("recalculate_evaluation", recalculate(&retried,
+        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap();
+    let replacement = fixture.call("generate_documents", generate(&recalculated, true)).unwrap();
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    assert_eq!(loaded["runs"][4]["purpose"], "document_generation");
+    assert_eq!(loaded["runs"][4]["priorRunId"], recalculated["reportRunId"], "generation after recalculation uses that report producer");
+    assert_eq!(replacement[0]["generationRunId"], loaded["runs"][4]["id"]);
+    assert_eq!(loaded["reportRunId"], recalculated["reportRunId"]);
+    assert_eq!(loaded["acceptedReport"], recalculated["acceptedReport"]);
 }
 
 #[test]

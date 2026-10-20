@@ -1,3 +1,11 @@
 # Provenance-bound replacement keeps Generated Documents editable without rewriting history
 
 Replace-existing stays one row per Evaluation and kind but becomes a new generation: generated_content may change only together with generation_run_id on explicit replace, while user edits to content stay free through save; each Run records purpose and duration_ms, each accepted Evaluation records accepted_run_id, and run_stage_timings is inserted once per Run, with the staged quality-provenance and timings triggers revised before commit to enforce exactly this. This keeps Evaluation and Run history immutable and reviewable while preserving the explicit Replace action, trading a small trigger revision plus provenance wiring for the current broken states where replacement is either silently overwritten or rejected and the new columns are never written.
+
+## Successful generation wiring (#68)
+
+The native frozen-document module returns validated documents and their observed execution metadata. PostgreSQL commits one completed `document_generation` Run, its diagnostics and stage timings, and every requested Generated Document in one transaction. The Run's `prior_run_id` names the captured report-producing Evaluation or recalculation Run; each document's `generation_run_id` names that new generation Run. Explicit Replace updates generated and editable content with a new generation identity. Save updates editable content only. The existing replacement and immutable-history triggers remain unchanged; no new migration is needed.
+
+Run history exposes purpose separately from activity order. Evaluation retry accepts only `evaluation` Runs, including recalculations, and document generation cannot change the selected report's producer. OpenCode generation records its returned model/effort and actual prompt/contract versions with `provider=opencode`, `endpoint=unknown`: jobFinder does not observe OpenCode's downstream recipient. Older documents retain null generation provenance; a missing report producer cannot authorize new saved generation. Direct tailored drafts create no persisted Runs.
+
+Stale-report commit rejection and retained unsuccessful generation attempts remain #69. Until then, a generation that spans recalculation links to its captured producer without changing the newer report selection.

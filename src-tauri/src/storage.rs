@@ -1609,6 +1609,21 @@ mod tests {
                     .await
                     .is_err()
             );
+            let generation_id = id(replaced[0].generation_run_id.as_deref().unwrap()).unwrap();
+            for query in [
+                "UPDATE runs SET purpose = 'evaluation' WHERE id = $1",
+                "UPDATE runs SET duration_ms = duration_ms + 1 WHERE id = $1",
+                "UPDATE run_stage_timings SET model_run_ms = model_run_ms + 1 WHERE run_id = $1",
+                "INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, 0, 0, 0, 0)",
+            ] {
+                assert!(sqlx::query(query).bind(generation_id).execute(&exercise_pool).await.is_err(), "generation history/timings must remain immutable: {query}");
+            }
+            for query in [
+                "UPDATE generated_documents SET generated_content = 'unbound replacement' WHERE id = $1",
+                "UPDATE generated_documents SET generation_run_id = NULL WHERE id = $1",
+            ] {
+                assert!(sqlx::query(query).bind(id(&replaced[0].id).unwrap()).execute(&exercise_pool).await.is_err(), "replacement protections must remain intact: {query}");
+            }
 
             exercise_pool.close().await;
             let restarted = connect_with_options(exercise_options).await.unwrap();
