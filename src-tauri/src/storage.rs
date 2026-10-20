@@ -707,18 +707,19 @@ pub async fn append_run_and_set_evaluation(
     Ok(run)
 }
 
-pub async fn recalculate_evaluation(
-    pool: &PgPool,
-    evaluation_id: &str,
+/// Shared report/staleness rules and local Run metadata; adapters own atomic writes.
+pub(crate) struct PreparedRecalculation {
+    pub request: PersistRunRequest,
+    pub report: serde_json::Value,
+    pub normalization_ms: i64,
+    pub prompt_build_ms: i64,
+}
+
+pub(crate) fn prepare_recalculation(
+    evaluation: &Evaluation,
     prior_run_id: &str,
     confirmations: &[crate::evaluation::Confirmation],
-) -> Result<Evaluation, StorageError> {
-    let started = std::time::Instant::now();
-    let evaluation_number = id(evaluation_id)?;
-    let prior_number = id(prior_run_id)?;
-    let mut transaction = pool.begin().await.map_err(operation_error)?;
-    check_evaluation_link(&mut transaction, evaluation_number, Some(prior_number), "FOR UPDATE").await?;
-    let evaluation = load_evaluation_on(&mut transaction, evaluation_id).await?;
+) -> Result<PreparedRecalculation, StorageError> {
     if evaluation.report_run_id.as_deref() != Some(prior_run_id) {
         return Err(error("conflict", "The report has changed. Reload this Evaluation before confirming its items."));
     }
@@ -732,7 +733,7 @@ pub async fn recalculate_evaluation(
     let normalization_ms = normalization_started.elapsed().as_millis() as i64;
     let prompt_started = std::time::Instant::now();
     let request = PersistRunRequest {
-        evaluation_id: evaluation_id.into(), prior_run_id: Some(prior_run_id.into()),
+        evaluation_id: evaluation.id.clone(), prior_run_id: Some(prior_run_id.into()),
         prompt: format!("Recalculate Run {prior_run_id} from user confirmations; retain weights and use the existing score aggregation."),
         prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
         model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
@@ -743,8 +744,26 @@ pub async fn recalculate_evaluation(
         }],
     };
     let prompt_build_ms = prompt_started.elapsed().as_millis() as i64;
+    Ok(PreparedRecalculation { request, report, normalization_ms, prompt_build_ms })
+}
+
+pub async fn recalculate_evaluation(
+    pool: &PgPool,
+    evaluation_id: &str,
+    prior_run_id: &str,
+    confirmations: &[crate::evaluation::Confirmation],
+) -> Result<Evaluation, StorageError> {
+    let started = std::time::Instant::now();
+    let evaluation_number = id(evaluation_id)?;
+    let prior_number = id(prior_run_id)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    check_evaluation_link(&mut transaction, evaluation_number, Some(prior_number), "FOR UPDATE").await?;
+    let evaluation = load_evaluation_on(&mut transaction, evaluation_id).await?;
+    let PreparedRecalculation { request, report, normalization_ms, prompt_build_ms } =
+        prepare_recalculation(&evaluation, prior_run_id, confirmations)?;
     validate_run(&request)?;
     let persistence_started = std::time::Instant::now();
+    let original = evaluation.accepted_report.as_ref().ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
     for confirmation in confirmations {
         let statement = original["criteria"][confirmation.criterion_index]["title"].as_str()
             .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
