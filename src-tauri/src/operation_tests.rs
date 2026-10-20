@@ -641,6 +641,16 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
         assert!(fixture.take_events().is_empty(), "generation does not stream Evaluation events");
     }
+    let outside = fixture._root.path().join("PRIVATE-outside.md");
+    std::fs::write(&outside, "PRIVATE unauthorized bytes").unwrap();
+    let before = session_tests::disk(fixture._root.path());
+    let rejected = fixture.call("generate_documents_direct", json!({"request": {
+        "posting": "Rust systems experience", "paths": [outside], "kinds": ["cv"],
+    }})).unwrap_err();
+    assert_eq!(rejected, json!({"code": "denied", "message": "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated."}));
+    assert_eq!(session_tests::disk(fixture._root.path()), before);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
 }
 
 #[test]
@@ -685,6 +695,21 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     // report rejection. This prefactor must not claim to repair generation history.
     assert_ne!(loaded["reportRunId"], accepted["reportRunId"]);
     assert!(fixture.take_events().is_empty());
+
+    // Even with PostgreSQL connected and Generated Documents already saved,
+    // direct tailoring captures fresh bytes without changing either history.
+    std::fs::write(&source, "Rust systems experience, fresh direct draft").unwrap();
+    let before = session_tests::disk(fixture._root.path());
+    let history = fixture.call("list_evaluations", json!({})).unwrap();
+    let drafts = fixture.call("generate_documents_direct", json!({"request": {
+        "posting": "Rust systems experience", "paths": [source], "kinds": kinds,
+    }})).unwrap();
+    for document in drafts.as_array().unwrap() {
+        assert_frozen_document(&fixture, document, b"Rust systems experience, fresh direct draft", &kinds, None, &source);
+    }
+    assert_eq!(session_tests::disk(fixture._root.path()), before);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), loaded);
+    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), history);
 }
 
 fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
