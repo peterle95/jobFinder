@@ -83,6 +83,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .invoke_handler(tauri::generate_handler![
             save_config, start_evaluation, retry_evaluation, cancel_active_evaluation,
             recalculate_evaluation, create_evaluation, persist_run, load_evaluation, list_evaluations,
+            remember_qualification, list_remembered_qualifications,
             generate_documents, generate_documents_direct, save_generated_document,
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap()
@@ -303,7 +304,7 @@ fn postgres_terminal_outcomes_agree_with_events_and_reload() {
     terminal_outcomes(&fixture);
 }
 
-fn changed_retry_characterization(fixture: &Fixture, postgres: bool) {
+fn changed_retry_preserves_accepted_history(fixture: &Fixture) {
     let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
     std::fs::write(&source, "Rust systems experience").unwrap();
     let mut request = submit();
@@ -315,36 +316,285 @@ fn changed_retry_characterization(fixture: &Fixture, postgres: bool) {
     // The existing adapter classifies r0 as a responsibility, producing a valid
     // but different report with no scoreable requirements, using frozen inputs.
     std::env::set_var("JOBFINDER_FAKE_JEV", "classification_mix");
-    let result = fixture.call("retry_evaluation", retry(&accepted));
-    if postgres {
-        assert_eq!(result.unwrap_err()["code"], "unavailable",
-            "characterize changed-result retry attempting to overwrite the sealed report");
-        assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"));
-        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), accepted);
-    } else {
-        let retained = result.unwrap();
-        for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
-            assert_eq!(retained[field], accepted[field]);
-        }
-        assert_eq!(retained["runs"][0], accepted["runs"][0]);
-        assert_eq!(retained["runs"][1]["priorRunId"], accepted["reportRunId"]);
-        let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
-        assert_eq!(terminal["report"]["score"], 0);
-        assert_eq!(terminal["report"]["criteria"][0]["title"], "Available evidence");
-        assert_ne!(terminal["report"], retained["acceptedReport"]);
+    let retained = fixture.call("retry_evaluation", retry(&accepted)).unwrap();
+    for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
+        assert_eq!(retained[field], accepted[field]);
     }
+    assert_eq!(retained["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(retained["runs"][0], accepted["runs"][0]);
+    assert_eq!(retained["runs"][1]["priorRunId"], accepted["reportRunId"]);
+    assert_ne!(retained["runs"][1]["id"], retained["reportRunId"]);
+    assert_ne!(retained["runs"][1]["diagnostics"], accepted["runs"][0]["diagnostics"]);
+    let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
+    assert_eq!(terminal["report"]["score"], 0);
+    assert_eq!(terminal["report"]["criteria"][0]["title"], "Available evidence");
+    assert_ne!(terminal["report"], retained["acceptedReport"]);
 }
 
 #[test]
-fn session_changed_result_retry_characterization() {
-    changed_retry_characterization(&Fixture::new(), false);
+fn session_changed_result_retry_preserves_accepted_history() {
+    changed_retry_preserves_accepted_history(&Fixture::new());
 }
 
 #[test]
-fn postgres_changed_result_retry_characterization() {
+fn postgres_changed_result_retry_preserves_accepted_history() {
     let mut fixture = Fixture::new();
     let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
-    changed_retry_characterization(&fixture, true);
+    changed_retry_preserves_accepted_history(&fixture);
+}
+
+fn recalculate(evaluation: &Value, confirmations: Value) -> Value {
+    json!({"evaluation_id": evaluation["id"], "prior_run_id": evaluation["reportRunId"],
+        "confirmations": confirmations})
+}
+
+fn retries_and_recalculation_preserve_selected_history(fixture: &Fixture, durable: bool) {
+    let mut submission = submit();
+    submission["posting"] = json!("# Requirements\nRust systems experience\n# Preferred\nRust systems experience");
+    let original = fixture.call("start_evaluation", submission).unwrap();
+    fixture.take_events();
+    assert_eq!(original["acceptedReport"]["score"], 0);
+    assert_eq!(original["acceptedReport"]["criteria"].as_array().unwrap().len(), 2);
+    let gate = Gate::new(&fixture.config, Phase::OutputReady);
+    let operation = pending(&fixture.window, "retry_evaluation", retry(&original));
+    gate.wait();
+    // Recalculation remains available during retry and selects a report before
+    // the older engine result is recorded. Neither adapter may replace it.
+    let choices = json!([{"criterionIndex": 0, "verdict": "partially_have"}]);
+    let recalculated = fixture.call("recalculate_evaluation", recalculate(&original, choices.clone())).unwrap();
+    gate.open();
+    let retained = operation.join().unwrap().unwrap();
+    assert_eq!(recalculated["acceptedReport"]["score"], 50);
+    for criterion in recalculated["acceptedReport"]["criteria"].as_array().unwrap() {
+        assert_eq!(criterion["status"], "partially_meets", "duplicate titles share one Confirmation");
+        assert_eq!(criterion["weight"], 50);
+        assert_eq!(criterion["qualification"]["source"], "confirmed_by_you");
+    }
+    assert_ne!(recalculated["reportRunId"], original["reportRunId"]);
+    let local = &recalculated["runs"][1];
+    assert_eq!(local["id"], recalculated["reportRunId"]);
+    assert_eq!(local["priorRunId"], original["reportRunId"]);
+    assert_eq!(local["prompt"], format!("Recalculate Run {} from user confirmations; retain weights and use the existing score aggregation.", original["reportRunId"].as_str().unwrap()));
+    for (field, expected) in [("model", "jobfinder.local"), ("provider", "local"), ("endpoint", "local"),
+        ("effort", "user-confirmation"), ("lifecycle", "completed")] {
+        assert_eq!(local[field], expected);
+    }
+    for field in ["promptVersion", "contractVersion"] {
+        assert_eq!(local[field], original["runs"][0][field]);
+    }
+    let bytes: Vec<u8> = serde_json::from_value(local["diagnostics"][0]["content"].clone()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), choices);
+    assert_eq!(retained["acceptedReport"], recalculated["acceptedReport"]);
+    assert_eq!(retained["reportRunId"], local["id"]);
+    assert_eq!(retained["runs"][2]["priorRunId"], original["reportRunId"]);
+    assert_eq!(&retained["runs"].as_array().unwrap()[..2], recalculated["runs"].as_array().unwrap());
+    assert_eq!(assert_terminal_record(fixture, &retained, "completed", "completed")["report"]["score"], 0);
+
+    let mut previous = retained;
+    for (mode, lifecycle, outcome) in [("classification_mix", "completed", "completed"), ("failure", "failed", "unavailable")] {
+        std::env::set_var("JOBFINDER_FAKE_JEV", mode);
+        let mut request = retry(&previous);
+        request["prior_run_id"] = previous["runs"].as_array().unwrap().last().unwrap()["id"].clone();
+        let result = fixture.call("retry_evaluation", request.clone()).unwrap();
+        let terminal = assert_terminal_record(fixture, &result, lifecycle, outcome);
+        assert_eq!(terminal["report"]["score"], if lifecycle == "completed" { json!(if durable { 50 } else { 0 }) } else { Value::Null });
+        for field in ["lifecycle", "posting", "snapshots", "acceptedReport", "reportRunId"] {
+            assert_eq!(result[field], previous[field], "retry changed {field}");
+        }
+        let old_runs = previous["runs"].as_array().unwrap();
+        assert_eq!(&result["runs"].as_array().unwrap()[..old_runs.len()], old_runs);
+        assert_eq!(result["runs"].as_array().unwrap().last().unwrap()["priorRunId"], request["prior_run_id"]);
+        previous = result;
+    }
+
+    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    if durable {
+        assert_eq!(remembered.as_array().unwrap().len(), 1);
+        assert_eq!(remembered[0]["normalizedStatement"], "rust systems experience");
+        assert_eq!(remembered[0]["verdict"], "partially_have");
+    } else {
+        assert_eq!(remembered, json!([]));
+    }
+    for prior in [original["reportRunId"].clone(), previous["runs"].as_array().unwrap().last().unwrap()["id"].clone()] {
+        let mut request = recalculate(&previous, choices.clone());
+        request["prior_run_id"] = prior;
+        assert_eq!(fixture.call("recalculate_evaluation", request).unwrap_err()["code"], "conflict");
+    }
+    for invalid in [json!([]), json!([{"criterionIndex": 64, "verdict": "have"}]),
+        json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 0, "verdict": "have_not"}]),
+        json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have_not"}])] {
+        assert_eq!(fixture.call("recalculate_evaluation", recalculate(&previous, invalid)).unwrap_err()["code"], "invalid");
+    }
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), previous);
+    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
+
+    std::env::set_var("JOBFINDER_FAKE_JEV", "success");
+    let other = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.take_events();
+    let mut cross_retry = retry(&previous);
+    cross_retry["prior_run_id"] = other["reportRunId"].clone();
+    assert_eq!(fixture.call("retry_evaluation", cross_retry).unwrap_err()["code"], "conflict");
+    let mut cross_recalculation = recalculate(&previous, choices);
+    cross_recalculation["prior_run_id"] = other["reportRunId"].clone();
+    assert_eq!(fixture.call("recalculate_evaluation", cross_recalculation).unwrap_err()["code"], "conflict");
+    assert_eq!(fixture.call("persist_run", json!({"request": {
+        "evaluationId": previous["id"], "priorRunId": other["reportRunId"], "prompt": "Rejected cross-Evaluation link",
+        "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
+        "model": "unresolved", "effort": "structured-decision", "lifecycle": "failed",
+    }})).unwrap_err()["code"], "conflict");
+    assert!(fixture.take_events().is_empty());
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), previous);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": other["id"]})).unwrap(), other);
+}
+
+#[test]
+fn session_retries_and_recalculation_preserve_selected_history() {
+    retries_and_recalculation_preserve_selected_history(&Fixture::new(), false);
+}
+
+#[test]
+fn postgres_retries_and_recalculation_preserve_selected_history() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    retries_and_recalculation_preserve_selected_history(&fixture, true);
+}
+
+fn retry_uses_frozen_inputs_and_current_policy(fixture: &mut Fixture, durable: bool) {
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "FROZEN_CAREER Rust systems experience").unwrap();
+    let mut submission = submit();
+    submission["paths"] = json!([source]);
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    let failed = fixture.call("start_evaluation", submission).unwrap();
+    assert_eq!(failed["lifecycle"], "failed");
+    assert!(failed["acceptedReport"].is_null() && failed["reportRunId"].is_null());
+    fixture.take_events();
+    let replacement = source.with_file_name("replacement.md");
+    std::fs::write(&replacement, "UNRELATED_NEW_SELECTION").unwrap();
+    std::fs::write(&source, "CHANGED_CAREER without experience").unwrap();
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    fixture.config.decision_provider = "local".into();
+    fixture.config.career_material_paths = vec![replacement.to_string_lossy().into_owned()];
+    let mut previous = failed.clone();
+    for (index, verdict) in ["have_not", "have"].into_iter().enumerate() {
+        let memory = fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": verdict}));
+        if durable { assert_eq!(memory.unwrap()["verdict"], verdict); }
+        else { assert_eq!(memory.unwrap_err()["code"], "missing"); }
+        let (endpoint, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("retry-policy-model"));
+        fixture.config.decision_endpoint = endpoint.clone();
+        fixture.save_config();
+        if index == 1 { std::fs::remove_file(&source).unwrap(); }
+        let request = json!({"evaluation_id": failed["id"], "prior_run_id": previous["runs"].as_array().unwrap().last().unwrap()["id"],
+            "timeout_ms": 5000, "on_event": "__CHANNEL__:2"});
+        let retained = fixture.call("retry_evaluation", request.clone()).unwrap();
+        let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
+        assert_eq!(terminal["report"]["score"], if durable && index == 0 { 0 } else { 100 });
+        if durable {
+            assert_eq!(terminal["report"]["criteria"][0]["qualification"]["source"], "remembered");
+            assert_eq!(terminal["report"]["criteria"][0]["qualification"]["verdict"], verdict);
+        } else {
+            assert!(terminal["report"]["criteria"][0]["qualification"].is_null());
+            assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
+            assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
+        }
+        for field in ["posting", "snapshots"] { assert_eq!(retained[field], failed[field]); }
+        assert_eq!(retained["runs"][0], failed["runs"][0]);
+        let latest = retained["runs"].as_array().unwrap().last().unwrap();
+        assert_eq!(latest["priorRunId"], request["prior_run_id"]);
+        assert_eq!(latest["provider"], "local");
+        assert_eq!(latest["endpoint"], endpoint);
+        assert_eq!(latest["model"], "retry-policy-model");
+        if index == 0 {
+            assert_eq!(retained["reportRunId"], latest["id"], "retry may supply first acceptance");
+        } else {
+            assert_eq!(retained["acceptedReport"], previous["acceptedReport"]);
+            assert_eq!(retained["reportRunId"], previous["reportRunId"]);
+            assert_ne!(retained["reportRunId"], latest["id"]);
+        }
+        let requests = tauri::async_runtime::block_on(server).unwrap();
+        assert_eq!(requests.len(), 2, "classification and career matching use the selected recipient");
+        assert!(requests[0].contains("Rust systems experience"));
+        assert!(requests[1].contains("FROZEN_CAREER"));
+        assert!(requests.iter().all(|request| !request.contains("CHANGED_CAREER") && !request.contains("UNRELATED_NEW_SELECTION")));
+        previous = retained;
+    }
+    // The selected local server is now gone. No fallback may rescue this Run.
+    let mut request = retry(&previous);
+    request["timeout_ms"] = json!(10000);
+    let unavailable = fixture.call("retry_evaluation", request).unwrap();
+    assert_terminal_record(fixture, &unavailable, "failed", "unavailable");
+    assert_eq!(unavailable["acceptedReport"], previous["acceptedReport"]);
+    assert_eq!(unavailable["reportRunId"], previous["reportRunId"]);
+    let latest = unavailable["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(latest["provider"], "local");
+    assert_eq!(latest["endpoint"], fixture.config.decision_endpoint);
+}
+
+#[test]
+fn session_retry_uses_frozen_inputs_and_never_remembers_qualifications() {
+    retry_uses_frozen_inputs_and_current_policy(&mut Fixture::new(), false);
+}
+
+#[test]
+fn postgres_retry_uses_frozen_inputs_and_current_qualifications_and_provider() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    retry_uses_frozen_inputs_and_current_policy(&mut fixture, true);
+}
+
+#[test]
+fn postgres_recalculation_rolls_back_memory_and_rejects_queued_stale_work() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let mut submission = submit();
+    submission["posting"] = json!("Requirements:\nRust systems experience\nGerman B2");
+    let original = fixture.call("start_evaluation", submission).unwrap();
+    fixture.take_events();
+    fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": "have_not"})).unwrap();
+    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    let choices = json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have"}]);
+    let request = recalculate(&original, choices);
+    // Fail at COMMIT after both memory writes, the Run, report and stage timings.
+    database.sql("CREATE FUNCTION reject_test_recalculation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE commit detail'; END $$; CREATE CONSTRAINT TRIGGER reject_test_recalculation AFTER INSERT ON recalculated_reports DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_test_recalculation()");
+    let error = fixture.call("recalculate_evaluation", request.clone()).unwrap_err();
+    assert_eq!(error["code"], "unavailable");
+    assert_eq!(error["message"], "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), original);
+    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
+    database.sql("DROP TRIGGER reject_test_recalculation ON recalculated_reports; DROP FUNCTION reject_test_recalculation()");
+
+    let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
+    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+        .bind(original["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
+    let first = pending(&fixture.window, "recalculate_evaluation", request.clone());
+    let second = pending(&fixture.window, "recalculate_evaluation", request);
+    database.wait_for_blocked_write();
+    let before_commit = fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap();
+    tauri::async_runtime::block_on(transaction.commit()).unwrap();
+    let results = [first.join().unwrap(), second.join().unwrap()];
+    assert_eq!(before_commit, original);
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let winner = results.iter().find_map(|result| result.as_ref().ok()).unwrap();
+    let stale = results.iter().find_map(|result| result.as_ref().err()).unwrap();
+    assert_eq!(stale["code"], "conflict");
+    assert_eq!(winner["acceptedReport"]["score"], 100);
+    assert_eq!(winner["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(winner["runs"][0], original["runs"][0]);
+    assert_eq!(winner["reportRunId"], winner["runs"][1]["id"]);
+    let memories = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    assert_eq!(memories.as_array().unwrap().len(), 2);
+    assert!(memories.as_array().unwrap().iter().all(|memory| memory["verdict"] == "have"));
+    let sealed = tauri::async_runtime::block_on(storage::load_run_report(&database.pool,
+        original["id"].as_str().unwrap(), original["reportRunId"].as_str().unwrap())).unwrap().unwrap();
+    assert_eq!(sealed, original["acceptedReport"]);
+    // Keep immutable database protections active, including original provenance.
+    for query in ["UPDATE evaluations SET accepted_report = '{}'", "UPDATE evaluations SET accepted_run_id = NULL",
+        "UPDATE recalculated_reports SET report = '{}'", "UPDATE runs SET model = 'rewritten'",
+        "UPDATE diagnostics SET content = content", "UPDATE run_stage_timings SET model_run_ms = 1"] {
+        assert!(tauri::async_runtime::block_on(sqlx::raw_sql(query).execute(&database.pool)).is_err(), "{query}");
+    }
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), *winner);
+    assert!(fixture.take_events().is_empty(), "local recalculation has no engine lifecycle channel");
 }
 
 fn direct() -> Value {
@@ -783,6 +1033,8 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     };
     // Resolving the now-connected storage through IPC discards Session data.
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
+    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]), "Session work must not migrate on connect");
+    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
     gate.open();
     assert_eq!(operation.join().unwrap().unwrap_err()["code"], "not_found");
     assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"),
@@ -790,5 +1042,7 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     fixture.config.db_port = 1;
     fixture.save_config();
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
+    assert_eq!(fixture.call("recalculate_evaluation", recalculate(&accepted,
+        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap_err()["code"], "not_found");
     assert_eq!(fixture.call("start_evaluation", submit()).unwrap()["lifecycle"], "accepted");
 }
