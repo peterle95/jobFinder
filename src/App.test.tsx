@@ -1220,6 +1220,30 @@ test('generation activity cannot change the report producer or the default Evalu
   expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
 });
 
+test.each([null, undefined])('unknown legacy report producer stays unknown independently of retry eligibility: %s', async reportRunId => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const failed = { id: '41', priorRunId: null, lifecycle: 'failed', model: 'unrelated-failed-model',
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const evaluation = { id: '40', posting: 'Legacy posting', lifecycle: 'accepted', acceptedReport: report, reportRunId, createdAt: 'then', snapshots: [],
+    runs: [failed, { ...failed, id: '42', purpose: 'document_generation', lifecycle: 'completed', model: 'document-model' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  expect(await screen.findByText('Evaluation · Run —')).toBeTruthy();
+  expect(screen.getByText('Accepted · — · —')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '40', prior_run_id: '41', timeout_ms: null, on_event: {},
+  }));
+  expect(screen.getByText('Evaluation · Run —')).toBeTruthy();
+});
+
 test('saved generation and explicit replacement refresh activity while ordinary saves retain provenance', async () => {
   const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const producer = { id: '41', priorRunId: null as string | null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',

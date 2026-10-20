@@ -893,7 +893,7 @@ function EvaluationApp() {
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);
-  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run)) ?? latestEvaluationRun;
+  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run));
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
 

@@ -1023,6 +1023,19 @@ mod tests {
             if reloaded["documents"].as_array().map_or(0, Vec::len) != 2 {
                 return Err("generated documents did not survive reload".into());
             }
+            let generation = &reloaded["runs"][1];
+            if reloaded["runs"].as_array().map_or(0, Vec::len) != 2
+                || generation["purpose"] != "document_generation"
+                || generation["priorRunId"] != evaluation["reportRunId"]
+                || generation["model"] != "fake-model"
+                || generation["provider"] != "opencode"
+                || generation["endpoint"] != "unknown"
+                || !generation["stageTimings"].is_object()
+                || documents.iter().any(|document| document["generationRunId"] != generation["id"])
+                || reloaded["runs"][0] != evaluation["runs"][0]
+            {
+                return Err("generated documents did not retain coherent generation provenance".into());
+            }
             let cv = documents
                 .iter()
                 .find(|document| document["kind"] == "cv")
@@ -1036,7 +1049,10 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            if saved["content"] != "# Edited CV" {
+            if saved["content"] != "# Edited CV"
+                || saved["generatedContent"] != cv["generatedContent"]
+                || saved["generationRunId"] != generation["id"]
+            {
                 return Err("generated document save did not return edited content".into());
             }
             let reloaded = call(
@@ -1125,8 +1141,12 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if retried["runs"].as_array().map_or(0, Vec::len) != 2
-                || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
+            if retried["runs"].as_array().map_or(0, Vec::len) != 3
+                || retried["runs"][2]["purpose"] != "evaluation"
+                || retried["runs"][2]["priorRunId"] != evaluation["runs"][0]["id"]
+                || retried["runs"][1] != *generation
+                || retried["documents"] != reloaded["documents"]
+                || retried["reportRunId"] != evaluation["reportRunId"]
                 || retried["snapshots"][0]["content"] != json!(source_bytes)
                 || retried["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"]
                     != std::str::from_utf8(source_bytes).unwrap()
@@ -1138,7 +1158,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": retried["runs"][1]["id"],
+                    "prior_run_id": retried["runs"][2]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:10",
                 }),
@@ -1146,7 +1166,9 @@ mod tests {
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed_retry["lifecycle"] != "accepted"
-                || failed_retry["runs"][2]["lifecycle"] != "failed"
+                || failed_retry["runs"][3]["lifecycle"] != "failed"
+                || failed_retry["runs"][3]["priorRunId"] != retried["runs"][2]["id"]
+                || failed_retry["runs"][1] != *generation
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());
@@ -1166,7 +1188,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": failed_retry["runs"][2]["id"],
+                    "prior_run_id": failed_retry["runs"][3]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:14",
                 }),
@@ -1175,8 +1197,9 @@ mod tests {
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if switched_retry["posting"] != evaluation["posting"]
                 || switched_retry["snapshots"] != evaluation["snapshots"]
-                || switched_retry["runs"][3]["provider"] != "clef-flash"
-                || switched_retry["runs"][3]["priorRunId"] != failed_retry["runs"][2]["id"]
+                || switched_retry["runs"][4]["provider"] != "clef-flash"
+                || switched_retry["runs"][4]["priorRunId"] != failed_retry["runs"][3]["id"]
+                || switched_retry["runs"][1] != *generation
             {
                 return Err("switching Provider did not preserve frozen inputs for retry".into());
             }
