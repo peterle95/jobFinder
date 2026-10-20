@@ -402,6 +402,40 @@ fn postgres_evaluation_owns_the_slot_while_terminal_persistence_is_blocked() {
 }
 
 #[test]
+fn postgres_terminal_event_precedes_recording_characterization() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.app.state::<Events>().0.lock().unwrap().clear();
+    let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
+    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
+    let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
+    database.wait_for_blocked_write();
+    let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
+    assert_eq!(events.last().unwrap()["type"], "finished");
+    assert_eq!(events.last().unwrap()["lifecycle"], "completed");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), accepted,
+        "characterize the success announcement before its Run is retained");
+    tauri::async_runtime::block_on(transaction.commit()).unwrap();
+    let retained = operation.join().unwrap().unwrap();
+    assert_eq!(retained["runs"].as_array().unwrap().len(), 2);
+
+    // Fail after the Run insert, while recording its diagnostics in the same transaction.
+    database.sql("CREATE FUNCTION reject_test_diagnostic() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_diagnostic BEFORE INSERT ON diagnostics FOR EACH ROW EXECUTE FUNCTION reject_test_diagnostic()");
+    fixture.app.state::<Events>().0.lock().unwrap().clear();
+    let error = fixture.call("retry_evaluation", retry(&accepted)).unwrap_err();
+    assert_eq!(error["code"], "unavailable");
+    assert!(!error.to_string().contains("PRIVATE"));
+    let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
+    assert_eq!(events.last().unwrap()["type"], "finished");
+    assert_eq!(events.last().unwrap()["lifecycle"], "completed",
+        "characterize the success announcement even when terminal recording rolls back");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), retained);
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+}
+
+#[test]
 fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_release_ownership() {
     let mut fixture = Fixture::new();
     let Some(database) = TestDatabase::new(&mut fixture) else { return; };
