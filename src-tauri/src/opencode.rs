@@ -1324,6 +1324,11 @@ where
     // Test seam: deterministic fake without a live provider. Production never
     // sets JOBFINDER_FAKE_OPENCODE; E2E tests set success/failure.
     if let Ok(mode) = std::env::var("JOBFINDER_FAKE_OPENCODE") {
+        #[cfg(test)]
+        if let Some(output) = tests::documents_fixture(&mode, prompt) {
+            publish(finished_event(&output));
+            return Ok(output);
+        }
         if mode == "success" || mode == "failure" {
             let output = fake_output(&mode, prompt);
             publish(event(RunEventDetail::Activity {
@@ -1647,6 +1652,38 @@ mod tests {
                 { "kind": "cover_letter", "content": "# Letter" }
             ]
         })
+    }
+
+    /// Extend the existing OpenCode fixture at its prompt/output seam. Echo the
+    /// actual prompt/files or supply protocol failures through the real parser.
+    pub(super) fn documents_fixture(mode: &str, prompt: &str) -> Option<RunOutput> {
+        let mut payload = documents_payload();
+        match mode {
+            "documents_echo" => {
+                let directory = prompt.split_once("\nFrozen directory:\n").unwrap().1.lines().next().unwrap();
+                let files = prompt.split_once("\nFrozen files (relative filenames):\n").unwrap().1
+                    .split_once("Requested document kinds:\n").unwrap().0;
+                let snapshots: Vec<_> = files.lines().map(|relative|
+                    std::fs::read(Path::new(directory).join(relative)).unwrap()).collect();
+                payload["documents"].as_array_mut().unwrap().retain(|document|
+                    prompt.contains(&format!("- {}\n", document["kind"].as_str().unwrap())));
+                for document in payload["documents"].as_array_mut().unwrap() {
+                    document["content"] = json!({"prompt": prompt, "snapshots": snapshots}).to_string().into();
+                }
+            }
+            "documents_wrong_kind" => payload["documents"] = json!([{"kind": "cover_letter", "content": "# Letter"}]),
+            "documents_missing_kind" => payload["documents"].as_array_mut().unwrap().truncate(1),
+            "documents_extra_kind" => {}
+            "documents_malformed" => return Some(fixture_output(&[run_events(&["{\"contractVersion\":PRIVATE".into()])], &[], Some(0), false)),
+            "documents_provider_error" => return Some(fixture_output(&[event_bytes(json!({
+                "type": "error", "timestamp": 10, "sessionID": "session-1", "error": {"message": "PRIVATE provider details"},
+            }))], &[], Some(0), false)),
+            "documents_unavailable" => return Some(failed_output("unavailable", None, Vec::new())),
+            "documents_incompatible_version" => return Some(failed_output("incompatible_version", None, Vec::new())),
+            "documents_cancelled" => return Some(cancelled_output(Vec::new())),
+            _ => return None,
+        }
+        Some(fixture_output(&[run_events(&[payload.to_string()])], &[], Some(0), false))
     }
 
     fn transport_payload(version: &str) -> Value {

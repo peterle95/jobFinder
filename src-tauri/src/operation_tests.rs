@@ -601,6 +601,155 @@ fn direct() -> Value {
     json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
 }
 
+fn assert_frozen_document(fixture: &Fixture, document: &Value, bytes: &[u8], kinds: &[&str], score: Option<u8>, source: &std::path::Path) {
+    let echoed: Value = serde_json::from_str(document["content"].as_str().unwrap()).unwrap();
+    assert_eq!(echoed["snapshots"], json!([bytes]));
+    let prompt = echoed["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Rust systems experience"));
+    assert!(prompt.contains("Do not write, edit, rename, or create any files"));
+    assert!(prompt.contains("snapshot-0.bin"));
+    assert!(!prompt.contains(source.to_string_lossy().as_ref()));
+    assert_eq!(prompt.contains("\nAccepted report:\n"), score.is_some());
+    if let Some(score) = score {
+        let summary: Value = serde_json::from_str(prompt.split_once("\nAccepted report:\n").unwrap().1.lines().next().unwrap()).unwrap();
+        assert_eq!(summary["score"], score);
+    }
+    let requested = prompt.split_once("Requested document kinds:\n").unwrap().1;
+    assert_eq!(requested.lines().collect::<Vec<_>>(), kinds.iter().map(|kind| format!("- {kind}")).collect::<Vec<_>>());
+    let directory = prompt.split_once("\nFrozen directory:\n").unwrap().1.lines().next().unwrap();
+    assert_eq!(std::path::Path::new(directory).parent().unwrap(), std::path::Path::new(&fixture.config.working_directory));
+    assert!(!std::path::Path::new(directory).exists(), "cleanup must finish before success");
+}
+
+#[test]
+fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readiness() {
+    let fixture = Fixture::new();
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    for kinds in [vec!["cv"], vec!["cover_letter"], vec!["cover_letter", "cv"]] {
+        let bytes = format!("Rust systems experience, fresh {}", kinds.join("+"));
+        std::fs::write(&source, &bytes).unwrap();
+        let before = session_tests::disk(fixture._root.path());
+        let request = json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds}});
+        let documents = fixture.call("generate_documents_direct", request).unwrap();
+        assert_eq!(documents.as_array().unwrap().len(), kinds.len());
+        for document in documents.as_array().unwrap() {
+            assert_frozen_document(&fixture, document, bytes.as_bytes(), &kinds, None, &source);
+        }
+        assert_eq!(session_tests::disk(fixture._root.path()), before, "drafts must not change sources or persist history");
+        assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
+        assert!(fixture.take_events().is_empty(), "generation does not stream Evaluation events");
+    }
+}
+
+#[test]
+fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience, frozen").unwrap();
+    let mut submission = submit();
+    submission["paths"] = json!([source]);
+    std::env::set_var("JOBFINDER_FAKE_JEV", "low_confidence");
+    let accepted = fixture.call("start_evaluation", submission).unwrap();
+    fixture.take_events();
+    std::fs::remove_file(&source).unwrap();
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    let kinds = ["cover_letter", "cv"];
+    let gate = Gate::new(&fixture.config, Phase::OutputReady);
+    let generation = pending(&fixture.window, "generate_documents", json!({"request": {
+        "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false,
+    }}));
+    gate.wait();
+    let recalculated = fixture.call("recalculate_evaluation", recalculate(&accepted,
+        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap();
+    gate.open();
+    let documents = generation.join().unwrap().unwrap();
+    assert_eq!(recalculated["acceptedReport"]["score"], 100);
+    assert_eq!(documents.as_array().unwrap().len(), 2);
+    for document in documents.as_array().unwrap() {
+        assert_frozen_document(&fixture, document, b"Rust systems experience, frozen", &kinds, Some(0), &source);
+    }
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    for document in documents.as_array().unwrap() {
+        assert!(loaded["documents"].as_array().unwrap().contains(document));
+    }
+    for field in ["posting", "snapshots", "runs", "acceptedReport", "reportRunId"] {
+        assert_eq!(loaded[field], recalculated[field]);
+    }
+    assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
+    assert!(!source.exists());
+    // Characterization only: #68/#69 add generation-Run provenance and stale
+    // report rejection. This prefactor must not claim to repair generation history.
+    assert_ne!(loaded["reportRunId"], accepted["reportRunId"]);
+    assert!(fixture.take_events().is_empty());
+}
+
+fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
+    let command = if evaluation.is_some() { "generate_documents" } else { "generate_documents_direct" };
+    let before = evaluation.map(|evaluation|
+        fixture.call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).unwrap());
+    for (mode, kinds, code) in [
+        ("missing", vec!["cv"], "opencode_unavailable"),
+        ("failure", vec!["cv"], "invalid"),
+        ("incomplete", vec!["cv"], "invalid"),
+        ("documents_malformed", vec!["cv"], "invalid"),
+        ("documents_wrong_kind", vec!["cv"], "invalid"),
+        ("documents_missing_kind", vec!["cv", "cover_letter"], "invalid"),
+        ("documents_extra_kind", vec!["cv"], "invalid"),
+        ("documents_cancelled", vec!["cv"], "cancelled"),
+        ("documents_provider_error", vec!["cv"], "provider_error"),
+        ("documents_unavailable", vec!["cv"], "opencode_unavailable"),
+        ("documents_incompatible_version", vec!["cv"], "opencode_unavailable"),
+    ] {
+        let mut request = evaluation.map_or_else(direct, |evaluation| generate(evaluation, true));
+        request["request"]["kinds"] = json!(kinds);
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
+        let error = fixture.call(command, request).unwrap_err();
+        assert_eq!(error["code"], code, "{command}, {mode}: {error}");
+        let message = match (mode, code, evaluation.is_some()) {
+            ("missing", _, _) => "OpenCode test adapter.",
+            (_, "cancelled", true) => "Document generation was cancelled. Existing content remains unchanged.",
+            (_, "cancelled", false) => "Document generation was cancelled. No documents were generated.",
+            (_, "opencode_unavailable", true) => "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
+            (_, "opencode_unavailable", false) => "OpenCode could not be reached. Check its readiness in Settings, then retry.",
+            (_, "provider_error", true) => "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.",
+            (_, "provider_error", false) => "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.",
+            (_, "invalid", true) => "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
+            (_, "invalid", false) => "Generated documents could not be validated. Retry generation from the posting and sources.",
+            _ => unreachable!(),
+        };
+        assert_eq!(error["message"], message);
+        assert!(!error.to_string().contains("PRIVATE"));
+        assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
+        if let Some(before) = &before {
+            assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": before["id"]})).unwrap(), *before);
+        }
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    }
+    assert!(fixture.take_events().is_empty());
+}
+
+#[test]
+fn direct_document_execution_classifies_outcomes_and_releases_ownership() {
+    document_execution_outcomes(&Fixture::new(), None);
+}
+
+#[test]
+fn postgres_document_execution_classifies_outcomes_without_changing_saved_content() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.take_events();
+    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
+    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved user edits"})).unwrap();
+    document_execution_outcomes(&fixture, Some(&accepted));
+}
+
 fn pending(window: &tauri::WebviewWindow<tauri::test::MockRuntime>, command: &'static str, body: Value)
     -> std::thread::JoinHandle<Result<Value, Value>>
 {
