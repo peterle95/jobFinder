@@ -16,13 +16,12 @@ mod session_tests;
 mod operation_tests;
 
 use command_store::{CommandStore, Session};
-use active_operation::{ActiveRuns, finalize_output};
+use active_operation::{ActiveOperations, Operation};
 use setup::{Config, Diagnostic, Loaded, Store};
 #[cfg(test)]
 use std::sync::Mutex;
 use tauri::ipc::Channel;
 use tauri::Manager;
-use tokio::sync::watch;
 
 #[tauri::command]
 fn load_config(store: tauri::State<'_, Store>) -> Loaded {
@@ -235,8 +234,7 @@ async fn execute_evaluation(
     prior_run_id: Option<String>,
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
-    cancellation: watch::Receiver<bool>,
-    active_runs: &ActiveRuns,
+    operation: &Operation<'_>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 18 (at most 20 options), independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
     let identities = evaluation
@@ -245,13 +243,8 @@ async fn execute_evaluation(
         .map(|snapshot| snapshot.source_path.clone())
         .collect::<Vec<_>>();
     let result = async {
-        let remembered = match backend.remembered().await {
-            Ok(qualifications) => qualifications.into_iter().map(|q| (q.normalized_statement, q.verdict)).collect(),
-            Err(error) => {
-                active_runs.finish();
-                return Err(error);
-            }
-        };
+        let remembered = backend.remembered().await?.into_iter()
+            .map(|q| (q.normalized_statement, q.verdict)).collect();
         let transport = jev::Transport::from_config(config);
         let output = jev::evaluate_with_transport(
             &transport,
@@ -259,7 +252,7 @@ async fn execute_evaluation(
             &evaluation.snapshots,
             &remembered,
             timeout_ms,
-            cancellation,
+            operation.cancellation(),
             |event| {
                 if !matches!(&event.detail, opencode::RunEventDetail::Finished { .. }) {
                     let _ = on_event.send(event);
@@ -270,12 +263,9 @@ async fn execute_evaluation(
         .await;
         #[cfg(test)]
         operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
-        // This atomic handoff makes cancellation and acceptance mutually
-        // exclusive: once acceptance begins, the Run is no longer cancellable.
-        let completed_without_cancellation = active_runs.complete();
+        let mut output = operation.accept_output(output);
         #[cfg(test)]
         operation_tests::pause(config, operation_tests::Phase::Accepting).await;
-        let mut output = finalize_output(output, completed_without_cancellation);
         let mut run_lifecycle = output.lifecycle.to_string();
         let mut evaluation_lifecycle = match run_lifecycle.as_str() {
             "completed" => "accepted",
@@ -339,7 +329,7 @@ async fn start_evaluation(
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
     session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
@@ -348,30 +338,18 @@ async fn start_evaluation(
         code: "configuration",
         message: "Save a valid source boundary before starting an Evaluation.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let snapshots = match sources::snapshot(
+    let operation = active_runs.begin()?;
+    let snapshots = sources::snapshot(
         &config,
         &paths
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>(),
-    ) {
-        Ok(snapshots) => snapshots,
-        Err(error) => {
-            active_runs.finish();
-            return Err(storage::StorageError {
-                code: error.code,
-                message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
-            });
-        }
-    };
-    let backend = match CommandStore::resolve(&store, &session).await {
-        Ok(backend) => backend,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
+    ).map_err(|error| storage::StorageError {
+        code: error.code,
+        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
+    })?;
+    let backend = CommandStore::resolve(&store, &session).await?;
     let created = backend.create(
         storage::CreateEvaluationRequest {
             posting: posting.clone(),
@@ -383,7 +361,6 @@ async fn start_evaluation(
         Ok(evaluation) => evaluation,
         Err(error) => {
             backend.close().await;
-            active_runs.finish();
             return Err(error);
         }
     };
@@ -394,8 +371,7 @@ async fn start_evaluation(
         None,
         timeout_ms,
         on_event,
-        cancellation,
-        &active_runs,
+        &operation,
     )
     .await;
     backend.close().await;
@@ -404,7 +380,7 @@ async fn start_evaluation(
 
 #[tauri::command]
 fn cancel_active_evaluation(
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<(), storage::StorageError> {
     if active_runs.cancel() {
         Ok(())
@@ -423,7 +399,7 @@ async fn retry_evaluation(
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
     session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     validate_timeout(timeout_ms)?;
@@ -431,25 +407,17 @@ async fn retry_evaluation(
         code: "configuration",
         message: "Save a valid local configuration before retrying an Evaluation.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let backend = match CommandStore::resolve(&store, &session).await {
-        Ok(backend) => backend,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
+    let operation = active_runs.begin()?;
+    let backend = CommandStore::resolve(&store, &session).await?;
     let evaluation = match backend.load(&evaluation_id).await {
         Ok(evaluation) => evaluation,
         Err(error) => {
             backend.close().await;
-            active_runs.finish();
             return Err(error);
         }
     };
     if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
         backend.close().await;
-        active_runs.finish();
         return Err(storage::StorageError {
             code: "conflict",
             message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
@@ -462,8 +430,7 @@ async fn retry_evaluation(
         Some(prior_run_id),
         timeout_ms,
         on_event,
-        cancellation,
-        &active_runs,
+        &operation,
     )
     .await;
     backend.close().await;
@@ -489,7 +456,7 @@ async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
     let opencode = opencode::diagnostic().await;
     if opencode.status != "ready" {
@@ -503,14 +470,8 @@ async fn generate_documents(
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let pool = match configured_pool(&store, &session).await {
-        Ok(pool) => pool,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
+    let operation = active_runs.begin()?;
+    let pool = configured_pool(&store, &session).await?;
     let result = async {
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
         let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
@@ -547,10 +508,10 @@ async fn generate_documents(
             &kinds,
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+        let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
         #[cfg(test)]
         operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
-        let completed_without_cancellation = active_runs.complete();
+        let completed_without_cancellation = operation.begin_acceptance();
         #[cfg(test)]
         operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
         let cleanup = temporary.close();
@@ -616,11 +577,6 @@ async fn generate_documents(
         .await
     }
     .await;
-    // Early validation failures return before complete(); release the slot.
-    // After a Run, complete() already cleared it so this is a no-op.
-    if result.is_err() {
-        active_runs.finish();
-    }
     pool.close().await;
     result
 }
@@ -629,7 +585,7 @@ async fn generate_documents(
 async fn generate_documents_direct(
     request: storage::DirectDocumentsRequest,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
     let opencode = opencode::diagnostic().await;
     if opencode.status != "ready" {
@@ -648,7 +604,7 @@ async fn generate_documents_direct(
         code: error.code,
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
     })?;
-    let cancellation = active_runs.begin()?;
+    let operation = active_runs.begin()?;
     let result = async {
         let temporary = tempfile::Builder::new()
             .prefix("jobfinder-direct-documents-")
@@ -677,10 +633,10 @@ async fn generate_documents_direct(
         );
         let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
         let run_result =
-            opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
+            opencode::run_trusted(&config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
         #[cfg(test)]
         operation_tests::pause(&config, operation_tests::Phase::OutputReady).await;
-        let completed_without_cancellation = active_runs.complete();
+        let completed_without_cancellation = operation.begin_acceptance();
         #[cfg(test)]
         operation_tests::pause(&config, operation_tests::Phase::Accepting).await;
         let cleanup = temporary.close();
@@ -740,9 +696,6 @@ async fn generate_documents_direct(
             .collect())
     }
     .await;
-    if result.is_err() {
-        active_runs.finish();
-    }
     result
 }
 
@@ -824,7 +777,7 @@ fn main() {
                 app.path().app_config_dir()?,
                 app.path().app_local_data_dir()?,
             ));
-            app.manage(ActiveRuns::default());
+            app.manage(ActiveOperations::default());
             app.manage(Session::default());
             Ok(())
         })
@@ -874,10 +827,10 @@ mod tests {
 
     #[test]
     fn cancellation_handoff_discards_a_late_accepted_output() {
-        let active = ActiveRuns::default();
-        let _cancellation = active.begin().unwrap();
+        let active = ActiveOperations::default();
+        let operation = active.begin().unwrap();
         assert!(active.cancel());
-        let output = finalize_output(
+        let output = operation.accept_output(
             opencode::RunOutput {
                 contract_version: opencode::CONTRACT_VERSION,
                 lifecycle: "completed",
@@ -889,7 +842,6 @@ mod tests {
                 documents: None,
                 diagnostics: Vec::new(),
             },
-            active.complete(),
         );
         assert_eq!(
             (output.lifecycle, output.outcome),
@@ -916,7 +868,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
-            .manage(ActiveRuns::default())
+            .manage(ActiveOperations::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
@@ -1109,7 +1061,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
-            .manage(ActiveRuns::default())
+            .manage(ActiveOperations::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,

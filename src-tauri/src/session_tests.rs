@@ -1,11 +1,12 @@
 use super::*;
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
 fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
     tauri::test::mock_builder()
         .manage(Store::new(root.join("app"), root.join("webview")))
         .manage(Session::default())
-        .manage(ActiveRuns::default())
+        .manage(ActiveOperations::default())
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
@@ -296,8 +297,7 @@ fn direct_documents_need_no_evaluation_database_or_decision_engine() {
         }
     }
     assert_eq!(disk(root.path()), before, "drafts must not change sources or persist history");
-    assert!(app.state::<ActiveRuns>().begin().is_ok(), "generation must release the active slot");
-    app.state::<ActiveRuns>().finish();
+    assert!(app.state::<ActiveOperations>().begin().is_ok(), "generation must release the active slot");
 }
 
 #[test]
@@ -317,10 +317,11 @@ fn document_command_rejections_do_not_claim_existing_content() {
     let mut config = setup::tests::fixture(root.path());
     config.db_port = 1;
     assert_eq!(call(&window, "save_config", json!({"config": config})).unwrap()["status"], "ready");
-    app.state::<ActiveRuns>().begin().unwrap();
+    let active = app.state::<ActiveOperations>();
+    let operation = active.begin().unwrap();
     let conflict = call(&window, "generate_documents", request).unwrap_err();
-    assert!(app.state::<ActiveRuns>().begin().is_err(), "a rejected request must not release another operation's slot");
-    app.state::<ActiveRuns>().finish();
+    assert!(active.begin().is_err(), "a rejected request must not release another operation's slot");
+    drop(operation);
     std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
     for (error, code) in [(unavailable, "opencode_unavailable"), (configuration, "configuration"), (invalid, "invalid"), (conflict, "conflict")] {
         assert_eq!(error["code"], code);
