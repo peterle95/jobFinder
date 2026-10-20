@@ -9,86 +9,20 @@ mod secrets;
 mod sources;
 mod storage;
 mod command_store;
+mod active_operation;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod operation_tests;
 
 use command_store::{CommandStore, Session};
+use active_operation::{ActiveRuns, finalize_output};
 use setup::{Config, Diagnostic, Loaded, Store};
+#[cfg(test)]
 use std::sync::Mutex;
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::watch;
-
-#[derive(Default)]
-struct ActiveRuns(Mutex<Option<ActiveRun>>);
-
-struct ActiveRun {
-    sender: watch::Sender<bool>,
-    cancelled: bool,
-}
-
-fn finalize_output(
-    output: opencode::RunOutput,
-    completed_without_cancellation: bool,
-) -> opencode::RunOutput {
-    if completed_without_cancellation {
-        output
-    } else {
-        let mut cancelled = jev::output("cancelled");
-        cancelled.diagnostics = output.diagnostics;
-        cancelled
-    }
-}
-
-impl ActiveRuns {
-    fn begin(&self) -> Result<watch::Receiver<bool>, storage::StorageError> {
-        let mut active = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.is_some() {
-            return Err(storage::StorageError {
-                code: "conflict",
-                message: "Another operation is already active. Cancel it or wait for its terminal outcome before starting another.",
-            });
-        }
-        let (sender, receiver) = watch::channel(false);
-        *active = Some(ActiveRun {
-            sender,
-            cancelled: false,
-        });
-        Ok(receiver)
-    }
-
-    fn cancel(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-            .is_some_and(|active| {
-                active.cancelled = true;
-                active.sender.send_replace(true);
-                true
-            })
-    }
-
-    fn complete(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .is_some_and(|active| !active.cancelled)
-    }
-
-    fn finish(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-    }
-}
 
 #[tauri::command]
 fn load_config(store: tauri::State<'_, Store>) -> Loaded {
@@ -1344,7 +1278,7 @@ mod tests {
             for kinds in [json!(["cv"]), json!(["cover_letter"]), json!(["cv", "cover_letter"])] {
                 let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false}})).unwrap_err();
                 if unavailable["code"] != "opencode_unavailable"
-                    || unavailable["message"] != "Connect OpenCode to generate documents"
+                    || unavailable["message"] != "OpenCode test adapter."
                 {
                     return Err(
                         "missing OpenCode did not return clean document-only guidance".into(),
