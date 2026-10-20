@@ -70,7 +70,7 @@ pub(crate) async fn execute(
         } else {
             output.report = report.clone();
         }
-        let _ = on_event.send(opencode::finished_event(&output));
+        let terminal_event = opencode::finished_event(&output);
         backend.append(
             storage::PersistRunRequest {
                 evaluation_id: evaluation.id.clone(),
@@ -95,7 +95,11 @@ pub(crate) async fn execute(
             Some((evaluation_lifecycle, report)),
         )
         .await?;
-        backend.load(&evaluation.id).await
+        let loaded = backend.load(&evaluation.id).await?;
+        // Engine completion is not terminal acceptance. Announce only a recorded,
+        // reloadable result (in memory for Session, committed for PostgreSQL).
+        let _ = on_event.send(terminal_event);
+        Ok(loaded)
     }
     .await;
     result

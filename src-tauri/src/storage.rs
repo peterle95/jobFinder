@@ -674,8 +674,8 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
 }
 
 /// Atomic terminal write: one Run plus its diagnostics and the owning
-/// Evaluation lifecycle/accepted report commit together, so a valid report is
-/// never stored without its completed Run and vice versa.
+/// Evaluation lifecycle/accepted report and its producing Run identity commit
+/// together, so first acceptance never relies on a historical Run guess.
 pub async fn append_run_and_set_evaluation(
     pool: &PgPool,
     request: PersistRunRequest,
@@ -695,10 +695,11 @@ pub async fn append_run_and_set_evaluation(
     let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, None).await?;
     // A recovery Run must not erase the Evaluation's prior accepted report.
     // Its own terminal state and diagnostics remain visible in the appended Run.
-    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report) WHERE id = $3")
+    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report), accepted_run_id = CASE WHEN accepted_report IS NULL AND $2 IS NOT NULL THEN $4 ELSE accepted_run_id END WHERE id = $3")
         .bind(evaluation_lifecycle)
         .bind(report.map(sqlx::types::Json))
         .bind(evaluation_id)
+        .bind(id(&run.id)?)
         .execute(&mut *transaction)
         .await
         .map_err(operation_error)?;

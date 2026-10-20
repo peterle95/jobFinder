@@ -82,7 +82,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(ActiveOperations::default())
         .invoke_handler(tauri::generate_handler![
             save_config, start_evaluation, retry_evaluation, cancel_active_evaluation,
-            recalculate_evaluation, create_evaluation, load_evaluation,
+            recalculate_evaluation, create_evaluation, persist_run, load_evaluation, list_evaluations,
             generate_documents, generate_documents_direct, save_generated_document,
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap()
@@ -117,6 +117,10 @@ impl Fixture {
 
     fn save_config(&self) {
         assert_eq!(self.call("save_config", json!({"config": self.config})).unwrap()["status"], "ready");
+    }
+
+    fn take_events(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.app.state::<Events>().0.lock().unwrap())
     }
 }
 
@@ -202,6 +206,102 @@ fn generate(evaluation: &Value, replace: bool) -> Value {
 fn submit() -> Value {
     json!({"posting": "Requirements:\nRust systems experience", "paths": [],
         "timeout_ms": null, "on_event": "__CHANNEL__:1"})
+}
+
+fn assert_terminal_record(fixture: &Fixture, result: &Value, lifecycle: &str, outcome: &str) -> Value {
+    let events = fixture.take_events();
+    assert_eq!(events.first().unwrap()["type"], "started");
+    assert_eq!(events.iter().filter(|event| event["type"] == "finished").count(), 1);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "finished");
+    assert_eq!(terminal["contractVersion"], evaluation::CONTRACT_VERSION);
+    assert_eq!(terminal["lifecycle"], lifecycle);
+    assert_eq!(terminal["outcome"], outcome);
+    let run = result["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(run["lifecycle"], lifecycle);
+    assert_eq!(run["model"], terminal["resolvedModel"].as_str().unwrap_or("unresolved"));
+    assert_eq!(run["effort"], terminal["effort"].as_str().unwrap_or("unresolved"));
+    assert_eq!(run["promptVersion"], evaluation::PROMPT_VERSION);
+    assert_eq!(run["contractVersion"], evaluation::CONTRACT_VERSION);
+    assert!(run["startedAt"].is_string() && run["finishedAt"].is_string());
+    assert!(!run["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": result["id"]})).unwrap(), *result);
+    terminal.clone()
+}
+
+fn terminal_outcomes(fixture: &Fixture) {
+    let mut accepted = Value::Null;
+    for (mode, posting, lifecycle, outcome) in [
+        ("success", "Requirements:\nRust systems experience", "completed", "completed"),
+        ("success", "Requirements:\nAge under 30", "failed", "rejected_output"),
+        ("malformed", "Requirements:\nRust systems experience", "failed", "malformed_output"),
+        ("failure", "Requirements:\nRust systems experience", "failed", "unavailable"),
+        ("incomplete", "Requirements:\nRust systems experience", "incomplete", "incomplete_output"),
+        ("cancel", "Requirements:\nRust systems experience", "cancelled", "cancelled"),
+    ] {
+        std::env::set_var("JOBFINDER_FAKE_JEV", if mode == "cancel" { "success" } else { mode });
+        let mut request = submit();
+        request["posting"] = json!(posting);
+        let result = if mode == "cancel" {
+            let gate = Gate::new(&fixture.config, Phase::OutputReady);
+            let operation = pending(&fixture.window, "start_evaluation", request);
+            gate.wait();
+            fixture.call("cancel_active_evaluation", json!({})).unwrap();
+            gate.open();
+            operation.join().unwrap().unwrap()
+        } else {
+            fixture.call("start_evaluation", request).unwrap()
+        };
+        let terminal = assert_terminal_record(fixture, &result, lifecycle, outcome);
+        assert_eq!(terminal["report"], result["acceptedReport"]);
+        if lifecycle == "completed" {
+            assert_eq!(result["lifecycle"], "accepted");
+            assert_eq!(result["reportRunId"], result["runs"][0]["id"]);
+            assert_eq!(result["acceptedReport"]["score"], 0);
+            accepted = result;
+        } else {
+            assert_eq!(result["lifecycle"], lifecycle);
+            assert!(result["acceptedReport"].is_null() && result["reportRunId"].is_null());
+        }
+    }
+    for (mode, lifecycle, outcome) in [
+        ("malformed", "failed", "malformed_output"),
+        ("failure", "failed", "unavailable"),
+        ("incomplete", "incomplete", "incomplete_output"),
+        ("cancel", "cancelled", "cancelled"),
+    ] {
+        std::env::set_var("JOBFINDER_FAKE_JEV", if mode == "cancel" { "success" } else { mode });
+        let result = if mode == "cancel" {
+            let gate = Gate::new(&fixture.config, Phase::OutputReady);
+            let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
+            gate.wait();
+            fixture.call("cancel_active_evaluation", json!({})).unwrap();
+            gate.open();
+            operation.join().unwrap().unwrap()
+        } else {
+            fixture.call("retry_evaluation", retry(&accepted)).unwrap()
+        };
+        let terminal = assert_terminal_record(fixture, &result, lifecycle, outcome);
+        assert!(terminal["report"].is_null(), "an unsuccessful retry has no new accepted report");
+        assert_eq!(result["lifecycle"], "accepted");
+        assert_eq!(result["acceptedReport"], accepted["acceptedReport"]);
+        assert_eq!(result["reportRunId"], accepted["reportRunId"]);
+        assert_eq!(result["runs"][0], accepted["runs"][0]);
+        accepted = result;
+    }
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+}
+
+#[test]
+fn session_terminal_outcomes_agree_with_events_and_reload() {
+    terminal_outcomes(&Fixture::new());
+}
+
+#[test]
+fn postgres_terminal_outcomes_agree_with_events_and_reload() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    terminal_outcomes(&fixture);
 }
 
 fn direct() -> Value {
@@ -402,7 +502,7 @@ fn postgres_evaluation_owns_the_slot_while_terminal_persistence_is_blocked() {
 }
 
 #[test]
-fn postgres_terminal_event_precedes_recording_characterization() {
+fn postgres_terminal_events_follow_recording_and_are_absent_on_rollback() {
     let mut fixture = Fixture::new();
     let Some(database) = TestDatabase::new(&mut fixture) else { return; };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
@@ -413,13 +513,19 @@ fn postgres_terminal_event_precedes_recording_characterization() {
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
     database.wait_for_blocked_write();
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
-    assert_eq!(events.last().unwrap()["type"], "finished");
-    assert_eq!(events.last().unwrap()["lifecycle"], "completed");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), accepted,
-        "characterize the success announcement before its Run is retained");
+    let before_commit = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
     tauri::async_runtime::block_on(transaction.commit()).unwrap();
     let retained = operation.join().unwrap().unwrap();
+    assert_eq!(events.first().unwrap()["type"], "started");
+    assert!(events.iter().all(|event| event["type"] != "finished"),
+        "no terminal event may announce an uncommitted Run: {events:?}");
+    assert_eq!(before_commit, accepted,
+        "the pending Run must not be visible before commit");
     assert_eq!(retained["runs"].as_array().unwrap().len(), 2);
+    let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
+    assert_eq!(events.iter().filter(|event| event["type"] == "finished").count(), 1);
+    assert_eq!(events.last().unwrap()["lifecycle"], "completed");
+    assert_eq!(events.last().unwrap()["report"], retained["acceptedReport"]);
 
     // Fail after the Run insert, while recording its diagnostics in the same transaction.
     database.sql("CREATE FUNCTION reject_test_diagnostic() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_diagnostic BEFORE INSERT ON diagnostics FOR EACH ROW EXECUTE FUNCTION reject_test_diagnostic()");
@@ -428,11 +534,126 @@ fn postgres_terminal_event_precedes_recording_characterization() {
     assert_eq!(error["code"], "unavailable");
     assert!(!error.to_string().contains("PRIVATE"));
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
-    assert_eq!(events.last().unwrap()["type"], "finished");
-    assert_eq!(events.last().unwrap()["lifecycle"], "completed",
-        "characterize the success announcement even when terminal recording rolls back");
+    assert_eq!(events.first().unwrap()["type"], "started");
+    assert!(events.iter().all(|event| event["type"] != "finished"),
+        "rolled-back Runs must not have a terminal announcement: {events:?}");
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), retained);
     assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+}
+
+#[test]
+fn postgres_first_acceptance_selects_its_producing_run_not_older_completed_activity() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let created = fixture.call("create_evaluation", submit()).unwrap();
+    let older = fixture.call("persist_run", json!({"request": {
+        "evaluationId": created["id"], "priorRunId": null,
+        "prompt": "Older completed activity without an accepted report",
+        "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
+        "model": "older-model", "effort": "structured-decision", "lifecycle": "completed",
+    }})).unwrap();
+    let result = fixture.call("retry_evaluation", json!({
+        "evaluation_id": created["id"], "prior_run_id": older["id"],
+        "timeout_ms": null, "on_event": "__CHANNEL__:2",
+    })).unwrap();
+    assert_eq!(result["lifecycle"], "accepted");
+    assert_eq!(result["reportRunId"], result["runs"][1]["id"],
+        "first acceptance must record its actual producing Run, not use the legacy earliest-Run fallback");
+    assert_ne!(result["reportRunId"], older["id"]);
+    assert_eq!(result["runs"][1]["priorRunId"], older["id"]);
+    assert_eq!(result["runs"][1]["model"], "fake-jev");
+    assert_eq!(result["runs"][0], older);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": created["id"]})).unwrap(), result);
+    let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
+    assert_eq!(events.last().unwrap()["report"], result["acceptedReport"]);
+}
+
+#[test]
+fn postgres_commit_failure_rolls_back_first_acceptance_for_start_and_retry() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    let mut request = submit();
+    request["paths"] = json!([source]);
+    // A deferred failure runs at COMMIT, after the Run, diagnostics and acceptance write.
+    database.sql("CREATE FUNCTION reject_test_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE commit detail'; END $$; CREATE CONSTRAINT TRIGGER reject_test_commit AFTER UPDATE ON evaluations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.accepted_report IS NOT NULL) EXECUTE FUNCTION reject_test_commit()");
+    let error = fixture.call("start_evaluation", request.clone()).unwrap_err();
+    assert_eq!(error, json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."}));
+    let events = fixture.take_events();
+    assert_eq!(events.first().unwrap()["type"], "started");
+    assert!(events.iter().all(|event| event["type"] != "finished"));
+    let history = fixture.call("list_evaluations", json!({})).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    let submitted = fixture.call("load_evaluation", json!({"evaluation_id": history[0]["id"]})).unwrap();
+    assert_eq!(submitted["lifecycle"], "submitted");
+    assert!(submitted["acceptedReport"].is_null() && submitted["reportRunId"].is_null());
+    assert_eq!(submitted["runs"], json!([]));
+    assert_eq!(submitted["snapshots"][0]["content"], json!(b"Rust systems experience"));
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+
+    let prior = fixture.call("persist_run", json!({"request": {
+        "evaluationId": submitted["id"], "priorRunId": null, "prompt": "Earlier unsuccessful Run",
+        "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
+        "model": "unresolved", "effort": "structured-decision", "lifecycle": "failed",
+    }})).unwrap();
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap();
+    let request = json!({"evaluation_id": submitted["id"], "prior_run_id": prior["id"],
+        "timeout_ms": null, "on_event": "__CHANNEL__:2"});
+    assert_eq!(fixture.call("retry_evaluation", request.clone()).unwrap_err(), error);
+    assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"));
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap(), before,
+        "neither the new Run/diagnostics nor first report/provenance may survive failed COMMIT");
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    database.sql("DROP TRIGGER reject_test_commit ON evaluations; DROP FUNCTION reject_test_commit()");
+    let recovered = fixture.call("retry_evaluation", request).unwrap();
+    assert_eq!(recovered["acceptedReport"]["score"], 100);
+    assert_eq!(recovered["reportRunId"], recovered["runs"][1]["id"]);
+    assert_eq!(recovered["runs"][0], prior);
+    assert!(!recovered["runs"][1]["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(fixture.take_events().last().unwrap()["report"], recovered["acceptedReport"]);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap(), recovered);
+    assert_eq!(std::fs::read(source).unwrap(), b"Rust systems experience");
+}
+
+#[test]
+fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.take_events();
+    for has_completed_run in [true, false] {
+        let legacy = fixture.call("create_evaluation", submit()).unwrap();
+        let mut older = Value::Null;
+        if has_completed_run {
+            older = fixture.call("persist_run", json!({"request": {
+                "evaluationId": legacy["id"], "priorRunId": null, "prompt": "Legacy completed Run",
+                "promptVersion": "evaluation.jev.v2", "contractVersion": evaluation::CONTRACT_VERSION,
+                "model": "legacy-model", "effort": "structured-decision", "lifecycle": "completed",
+            }})).unwrap();
+        }
+        // Seed the old persisted shape: a sealed report with no explicit accepted_run_id.
+        // Verify it only through the production load/retry commands, not SQL reads.
+        tauri::async_runtime::block_on(sqlx::query("UPDATE evaluations SET lifecycle = 'accepted', accepted_report = $1 WHERE id = $2")
+            .bind(sqlx::types::Json(accepted["acceptedReport"].clone()))
+            .bind(legacy["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&database.pool)).unwrap();
+        let loaded = fixture.call("load_evaluation", json!({"evaluation_id": legacy["id"]})).unwrap();
+        assert_eq!(loaded["acceptedReport"], accepted["acceptedReport"]);
+        if has_completed_run {
+            assert_eq!(loaded["reportRunId"], older["id"]);
+            assert_eq!(loaded["runs"][0], older);
+            std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+            let retried = fixture.call("retry_evaluation", retry(&loaded)).unwrap();
+            assert_eq!(retried["acceptedReport"], loaded["acceptedReport"]);
+            assert_eq!(retried["reportRunId"], older["id"]);
+            assert_eq!(retried["runs"][0], older);
+            assert_terminal_record(&fixture, &retried, "failed", "unavailable");
+        } else {
+            assert!(loaded["reportRunId"].is_null(), "unknown legacy provenance must stay unknown");
+            assert_eq!(loaded["runs"], json!([]));
+        }
+    }
 }
 
 #[test]
@@ -508,6 +729,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
 fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     let mut fixture = Fixture::new();
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.take_events();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
     gate.wait();
@@ -520,6 +742,8 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
     gate.open();
     assert_eq!(operation.join().unwrap().unwrap_err()["code"], "not_found");
+    assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"),
+        "a discarded Session cannot announce a retained terminal result");
     fixture.config.db_port = 1;
     fixture.save_config();
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
