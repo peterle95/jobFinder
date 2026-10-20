@@ -54,7 +54,8 @@ pub(crate) async fn execute(
     origin: Origin<'_>,
     kinds: &[String],
     operation: &Operation<'_>,
-) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
+) -> Result<storage::CompletedGeneration, storage::StorageError> {
+    let started = std::time::Instant::now();
     let (posting, report, snapshots, prefix): (_, _, Vec<(&str, &[u8])>, _) = match &origin {
         Origin::Evaluation { posting, report, snapshots } => (*posting, Some(*report),
             snapshots.iter().map(|s| (s.source_path.as_str(), s.content.as_slice())).collect(), "jobfinder-frozen-documents-"),
@@ -70,7 +71,10 @@ pub(crate) async fn execute(
         None => opencode::documents_prompt_direct(posting, &directory, &mapping, kinds),
     };
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
+    let prompt_build_ms = started.elapsed().as_millis() as i64;
+    let model_started = std::time::Instant::now();
     let run_result = opencode::run_trusted(config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
+    let model_run_ms = model_started.elapsed().as_millis() as i64;
     #[cfg(test)]
     operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
     let completed_without_cancellation = operation.begin_acceptance();
@@ -90,15 +94,29 @@ pub(crate) async fn execute(
     if output.outcome == "provider_error" {
         return Err(origin.error(Failure::Provider));
     }
+    let normalization_started = std::time::Instant::now();
     let documents = output.documents.ok_or_else(|| origin.error(Failure::Output))?;
     if output.lifecycle != "completed" || documents.len() != kinds.len()
         || documents.iter().any(|document| !kinds.contains(&document.kind))
     {
         return Err(origin.error(Failure::Output));
     }
-    Ok(documents.into_iter().map(|document| storage::GeneratedDocumentInput {
+    let documents = documents.into_iter().map(|document| storage::GeneratedDocumentInput {
         kind: document.kind, content: document.content,
-    }).collect())
+    }).collect();
+    Ok(storage::CompletedGeneration {
+        documents, prompt,
+        model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
+        effort: output.effort.unwrap_or_else(|| "inherited".into()),
+        diagnostics: output.diagnostics.into_iter().map(|diagnostic| storage::DiagnosticInput {
+            kind: diagnostic.stream.into(), content: diagnostic.content,
+        }).collect(),
+        duration_ms: started.elapsed().as_millis() as i64,
+        stage_timings: storage::StageTimings {
+            prompt_build_ms, model_run_ms, normalization_ms: normalization_started.elapsed().as_millis() as i64,
+            persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
+        },
+    })
 }
 
 fn materialize(

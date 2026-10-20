@@ -313,6 +313,13 @@ async fn retry_evaluation(
             message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
         });
     }
+    if evaluation.runs.iter().any(|run| run.id == prior_run_id && run.purpose != "evaluation") {
+        backend.close().await;
+        return Err(storage::StorageError {
+            code: "conflict",
+            message: "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again.",
+        });
+    }
     let result = evaluation_run::execute(
         &backend,
         &config,
@@ -371,6 +378,10 @@ async fn generate_documents(
                 message: "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
             });
         }
+        let report_run_id = evaluation.report_run_id.as_deref().ok_or(storage::StorageError {
+            code: "conflict",
+            message: "The accepted report's producing Run is unavailable. Reload local history and choose an accepted Evaluation with its producing Run.",
+        })?;
         if !request.replace_existing
             && storage::generated_documents_exist(&pool, &request.evaluation_id, &kinds).await?
         {
@@ -385,6 +396,7 @@ async fn generate_documents(
         storage::persist_generated_documents(
             &pool,
             &request.evaluation_id,
+            report_run_id,
             documents,
             request.replace_existing,
         )
@@ -418,7 +430,7 @@ async fn generate_documents_direct(
     let operation = active_runs.begin()?;
     frozen_documents::execute(&config, frozen_documents::Origin::Direct {
         posting: &request.posting, snapshots: &snapshots,
-    }, &kinds, &operation).await
+    }, &kinds, &operation).await.map(|result| result.documents)
 }
 
 #[tauri::command]

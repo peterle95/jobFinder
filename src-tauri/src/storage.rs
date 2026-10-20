@@ -101,6 +101,27 @@ pub struct GeneratedDocumentInput {
     pub content: String,
 }
 
+/// Native-only validated execution result; direct drafts discard its metadata.
+#[derive(Debug)]
+pub(crate) struct CompletedGeneration {
+    pub documents: Vec<GeneratedDocumentInput>,
+    pub prompt: String,
+    pub model: String,
+    pub effort: String,
+    pub diagnostics: Vec<DiagnosticInput>,
+    pub duration_ms: i64,
+    pub stage_timings: StageTimings,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTimings {
+    pub prompt_build_ms: i64,
+    pub model_run_ms: i64,
+    pub normalization_ms: i64,
+    pub persistence_ms: i64,
+}
+
 #[derive(Debug)]
 pub struct CreateEvaluationRequest {
     pub posting: String,
@@ -164,6 +185,9 @@ pub struct Snapshot {
 pub struct Run {
     pub id: String,
     pub prior_run_id: Option<String>,
+    pub purpose: String,
+    pub duration_ms: Option<i64>,
+    pub stage_timings: Option<StageTimings>,
     pub prompt: String,
     pub prompt_version: String,
     pub contract_version: String,
@@ -197,6 +221,7 @@ pub struct GeneratedDocument {
     pub generated_content: String,
     pub content: String,
     pub updated_at: String,
+    pub generation_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
@@ -384,6 +409,7 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
     if !request.endpoint.is_empty()
         && (request.endpoint.len() > 2048
             || !(request.endpoint == "local"
+                || (request.provider == "opencode" && request.endpoint == "unknown")
                 || request.endpoint.starts_with("http://")
                 || request.endpoint.starts_with("https://")))
     {
@@ -563,15 +589,17 @@ async fn check_evaluation_link(
         ));
     }
     if let Some(prior_run_id) = prior_run_id {
-        let linked = sqlx::query("SELECT id FROM runs WHERE evaluation_id = $1 AND id = $2")
+        let purpose = sqlx::query_scalar::<_, String>("SELECT purpose FROM runs WHERE evaluation_id = $1 AND id = $2")
             .bind(evaluation_id)
             .bind(prior_run_id)
             .fetch_optional(&mut **transaction)
             .await
-            .map_err(operation_error)?
-            .is_some();
-        if !linked {
+            .map_err(operation_error)?;
+        if purpose.is_none() {
             return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
+        }
+        if purpose.as_deref() != Some("evaluation") {
+            return Err(error("conflict", "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again."));
         }
     }
     Ok(())
@@ -582,6 +610,7 @@ async fn insert_run(
     evaluation_id: i64,
     prior_run_id: Option<i64>,
     request: PersistRunRequest,
+    purpose: &str,
     duration_ms: Option<i64>,
 ) -> Result<Run, StorageError> {
     let terminal = matches!(
@@ -599,7 +628,7 @@ async fn insert_run(
     } else {
         request.endpoint.clone()
     };
-    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN clock_timestamp() END, CASE WHEN $12 THEN clock_timestamp() END, $13) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
+    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, started_at, finished_at, purpose, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN clock_timestamp() END, CASE WHEN $12 THEN clock_timestamp() END, $13, $14) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
         .bind(evaluation_id)
         .bind(prior_run_id)
         .bind(&request.prompt)
@@ -612,6 +641,7 @@ async fn insert_run(
         .bind(&request.lifecycle)
         .bind(started)
         .bind(terminal)
+        .bind(purpose)
         .bind(duration_ms)
         .fetch_one(&mut **transaction)
         .await
@@ -643,6 +673,9 @@ async fn insert_run(
     Ok(Run {
         id: run_number,
         prior_run_id: request.prior_run_id,
+        purpose: purpose.into(),
+        duration_ms,
+        stage_timings: None,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,
@@ -668,7 +701,7 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         "FOR KEY SHARE",
     )
     .await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, None).await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "evaluation", None).await?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(run)
 }
@@ -692,7 +725,7 @@ pub async fn append_run_and_set_evaluation(
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, None).await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "evaluation", None).await?;
     // Only first acceptance selects an engine report. Later retries retain their
     // own Run/diagnostics without rewriting the original or a recalculated report.
     sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL THEN 'accepted' ELSE $1 END, accepted_report = COALESCE(accepted_report, $2), accepted_run_id = CASE WHEN accepted_report IS NULL AND $2 IS NOT NULL THEN $4 ELSE accepted_run_id END WHERE id = $3")
@@ -769,7 +802,7 @@ pub async fn recalculate_evaluation(
             .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
         remember_qualification_on(&mut *transaction, statement, confirmation.verdict).await?;
     }
-    let run = insert_run(&mut transaction, evaluation_number, Some(prior_number), request, Some(started.elapsed().as_millis() as i64)).await?;
+    let run = insert_run(&mut transaction, evaluation_number, Some(prior_number), request, "evaluation", Some(started.elapsed().as_millis() as i64)).await?;
     sqlx::query("INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)")
         .bind(evaluation_number).bind(id(&run.id)?).bind(sqlx::types::Json(report))
         .execute(&mut *transaction).await.map_err(operation_error)?;
@@ -797,13 +830,23 @@ pub async fn generated_documents_exist(
     .map_err(operation_error)
 }
 
-pub async fn persist_generated_documents(
+pub(crate) async fn persist_generated_documents(
     pool: &PgPool,
     evaluation_id: &str,
-    documents: Vec<GeneratedDocumentInput>,
+    report_run_id: &str,
+    generation: CompletedGeneration,
     replace_existing: bool,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
-    let evaluation_id = id(evaluation_id)?;
+    let persistence_started = std::time::Instant::now();
+    let CompletedGeneration { documents, prompt, model, effort, diagnostics, duration_ms, stage_timings } = generation;
+    let request = PersistRunRequest {
+        evaluation_id: evaluation_id.into(), prior_run_id: Some(report_run_id.into()),
+        prompt, prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
+        contract_version: crate::opencode::CONTRACT_VERSION.into(),
+        model, effort, provider: "opencode".into(), endpoint: "unknown".into(),
+        lifecycle: "completed".into(), diagnostics,
+    };
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let kinds = validate_document_inputs(&documents)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     let accepted = sqlx::query(
@@ -820,6 +863,13 @@ pub async fn persist_generated_documents(
             "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
         ));
     }
+    // This is the captured report producer, not the newest activity. A report
+    // selection change during execution is handled by the dependent #69 slice.
+    let report_run = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM runs WHERE evaluation_id = $1 AND id = $2 AND purpose = 'evaluation' AND lifecycle = 'completed')")
+        .bind(evaluation_id).bind(prior_run_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
+    if !report_run {
+        return Err(error("conflict", "The accepted report's producing Run is unavailable. Reload local history and choose an accepted Evaluation with its producing Run."));
+    }
     if !replace_existing
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2))",
@@ -832,12 +882,15 @@ pub async fn persist_generated_documents(
     {
         return Err(error("document_exists", DOCUMENT_EXISTS_MESSAGE));
     }
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(duration_ms)).await?;
+    let generation_run_id = id(&run.id)?;
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
-        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, $2, $3, $3) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
+        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content, generation_run_id) VALUES ($1, $2, $3, $3, $4) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, generation_run_id = EXCLUDED.generation_run_id, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
             .bind(evaluation_id)
             .bind(&document.kind)
             .bind(&document.content)
+            .bind(generation_run_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(operation_error)?;
@@ -847,8 +900,13 @@ pub async fn persist_generated_documents(
             generated_content: row.get(2),
             content: row.get(3),
             updated_at: row.get(4),
+            generation_run_id: row.get(5),
         });
     }
+    sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(generation_run_id).bind(stage_timings.prompt_build_ms).bind(stage_timings.model_run_ms)
+        .bind(stage_timings.normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
+        .execute(&mut *transaction).await.map_err(operation_error)?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(persisted)
 }
@@ -862,7 +920,7 @@ pub async fn save_generated_document(
     let (evaluation_id, document_id) =
         validate_document_edit(evaluation_id, document_id, &content)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text")
+    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
         .bind(content)
         .bind(document_id)
         .bind(evaluation_id)
@@ -877,6 +935,7 @@ pub async fn save_generated_document(
         generated_content: row.get(2),
         content: row.get(3),
         updated_at: row.get(4),
+        generation_run_id: row.get(5),
     })
 }
 
@@ -913,7 +972,7 @@ async fn load_evaluation_on(
         .fetch_all(&mut *connection)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT r.id, r.id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, created_at::text, started_at::text, finished_at::text, purpose, duration_ms, t.prompt_build_ms, t.model_run_ms, t.normalization_ms, t.persistence_ms FROM runs r LEFT JOIN run_stage_timings t ON t.run_id = r.id WHERE evaluation_id = $1 ORDER BY r.created_at, r.id")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -929,6 +988,11 @@ async fn load_evaluation_on(
         runs.push(Run {
             id: run_row.get(1),
             prior_run_id: run_row.get(2),
+            purpose: run_row.get(14),
+            duration_ms: run_row.get(15),
+            stage_timings: run_row.get::<Option<i64>, _>(16).map(|prompt_build_ms| StageTimings {
+                prompt_build_ms, model_run_ms: run_row.get(17), normalization_ms: run_row.get(18), persistence_ms: run_row.get(19),
+            }),
             prompt: run_row.get(3),
             prompt_version: run_row.get(4),
             contract_version: run_row.get(5),
@@ -951,7 +1015,7 @@ async fn load_evaluation_on(
                 .collect(),
         });
     }
-    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
+    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text, generation_run_id::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -982,6 +1046,7 @@ async fn load_evaluation_on(
                 generated_content: document.get(2),
                 content: document.get(3),
                 updated_at: document.get(4),
+                generation_run_id: document.get(5),
             })
             .collect(),
     })
@@ -1077,6 +1142,14 @@ mod tests {
                 kind: "raw".into(),
                 content: vec![0, 255, b'\n'],
             }],
+        }
+    }
+
+    fn generation(documents: Vec<GeneratedDocumentInput>) -> CompletedGeneration {
+        CompletedGeneration {
+            documents, prompt: "Frozen document fixture".into(), model: "fixture-model".into(), effort: "inherited".into(),
+            diagnostics: vec![DiagnosticInput { kind: "stdout".into(), content: b"fixture".to_vec() }], duration_ms: 12,
+            stage_timings: StageTimings { prompt_build_ms: 1, model_run_ms: 10, normalization_ms: 1, persistence_ms: 0 },
         }
     }
 
@@ -1444,10 +1517,11 @@ mod tests {
             let persisted = persist_generated_documents(
                 &exercise_pool,
                 &first.id,
-                vec![GeneratedDocumentInput {
+                &first_run.id,
+                generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "generated CV".into(),
-                }],
+                }]),
                 false,
             )
             .await
@@ -1465,10 +1539,11 @@ mod tests {
                 persist_generated_documents(
                     &exercise_pool,
                     &first.id,
-                    vec![GeneratedDocumentInput {
+                    &first_run.id,
+                    generation(vec![GeneratedDocumentInput {
                         kind: "cv".into(),
                         content: "generated CV retry".into(),
-                    }],
+                    }]),
                     false,
                 )
                 .await
@@ -1481,10 +1556,11 @@ mod tests {
             let replaced = persist_generated_documents(
                 &exercise_pool,
                 &first.id,
-                vec![GeneratedDocumentInput {
+                &first_run.id,
+                generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "replacement CV".into(),
-                }],
+                }]),
                 true,
             )
             .await
@@ -1539,7 +1615,7 @@ mod tests {
             let loaded = load_evaluation(&restarted, &first.id).await.unwrap();
             assert_eq!(loaded.posting, "immutable posting one");
             assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
-            assert_eq!(loaded.runs.len(), 2);
+            assert_eq!(loaded.runs.len(), 4);
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
             assert_eq!(loaded.documents.len(), 1);
             assert_eq!(loaded.documents[0].kind, "cv");

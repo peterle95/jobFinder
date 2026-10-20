@@ -205,7 +205,7 @@ fn append_session(
     if request
         .prior_run_id
         .as_ref()
-        .is_some_and(|id| !evaluation.runs.iter().any(|r| &r.id == id))
+        .is_some_and(|id| !evaluation.runs.iter().any(|r| &r.id == id && r.purpose == "evaluation"))
     {
         return Err(error(
             "conflict",
@@ -226,6 +226,9 @@ fn append_session(
     let run = Run {
         id: session_id()?,
         prior_run_id: request.prior_run_id,
+        purpose: "evaluation".into(),
+        duration_ms: None,
+        stage_timings: None,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,

@@ -311,7 +311,7 @@ mod tests {
     async fn replay_records_executed_transport_not_historical_provider_or_custom_endpoint() {
         for (provider, endpoint) in [("local", "http://127.0.0.1:8080/v1/systemone"),
             ("laya", "https://community.example/v1/systemone"), ("jev", "https://custom.example/v1/systemone")] {
-            let original = storage::Run { id: "old-run".into(), prior_run_id: None, prompt: String::new(),
+            let original = storage::Run { id: "old-run".into(), prior_run_id: None, purpose: "evaluation".into(), duration_ms: None, stage_timings: None, prompt: String::new(),
                 prompt_version: String::new(), contract_version: String::new(), model: "old-model".into(),
                 provider: provider.into(), endpoint: endpoint.into(), effort: "structured-decision".into(),
                 lifecycle: "completed".into(), created_at: String::new(), started_at: None, finished_at: None, diagnostics: vec![] };
