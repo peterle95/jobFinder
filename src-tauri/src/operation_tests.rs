@@ -122,6 +122,15 @@ impl Fixture {
     fn take_events(&self) -> Vec<Value> {
         std::mem::take(&mut *self.app.state::<Events>().0.lock().unwrap())
     }
+
+    fn cancel_after_output(&self, command: &'static str, request: Value) -> Value {
+        let gate = Gate::new(&self.config, Phase::OutputReady);
+        let operation = pending(&self.window, command, request);
+        gate.wait();
+        self.call("cancel_active_evaluation", json!({})).unwrap();
+        gate.open();
+        operation.join().unwrap().unwrap()
+    }
 }
 
 impl Drop for Fixture {
@@ -243,12 +252,7 @@ fn terminal_outcomes(fixture: &Fixture) {
         let mut request = submit();
         request["posting"] = json!(posting);
         let result = if mode == "cancel" {
-            let gate = Gate::new(&fixture.config, Phase::OutputReady);
-            let operation = pending(&fixture.window, "start_evaluation", request);
-            gate.wait();
-            fixture.call("cancel_active_evaluation", json!({})).unwrap();
-            gate.open();
-            operation.join().unwrap().unwrap()
+            fixture.cancel_after_output("start_evaluation", request)
         } else {
             fixture.call("start_evaluation", request).unwrap()
         };
@@ -272,12 +276,7 @@ fn terminal_outcomes(fixture: &Fixture) {
     ] {
         std::env::set_var("JOBFINDER_FAKE_JEV", if mode == "cancel" { "success" } else { mode });
         let result = if mode == "cancel" {
-            let gate = Gate::new(&fixture.config, Phase::OutputReady);
-            let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
-            gate.wait();
-            fixture.call("cancel_active_evaluation", json!({})).unwrap();
-            gate.open();
-            operation.join().unwrap().unwrap()
+            fixture.cancel_after_output("retry_evaluation", retry(&accepted))
         } else {
             fixture.call("retry_evaluation", retry(&accepted)).unwrap()
         };
