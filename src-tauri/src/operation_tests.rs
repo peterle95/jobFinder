@@ -601,6 +601,25 @@ fn direct() -> Value {
     json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
 }
 
+#[test]
+fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
+    let edited = fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# My saved edit"})).unwrap();
+    assert_eq!(edited["generatedContent"], documents[0]["generatedContent"]);
+    let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    // Characterize the shipped mismatch before repairing it: SQL does not
+    // record a generation Run or change generation_run_id during replacement.
+    assert!(documents[0]["generationRunId"].is_null());
+    assert_eq!(saved["runs"], accepted["runs"]);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap_err()["code"], "unavailable");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+}
+
 fn assert_frozen_document(fixture: &Fixture, document: &Value, bytes: &[u8], kinds: &[&str], score: Option<u8>, source: &std::path::Path) {
     let echoed: Value = serde_json::from_str(document["content"].as_str().unwrap()).unwrap();
     assert_eq!(echoed["snapshots"], json!([bytes]));
