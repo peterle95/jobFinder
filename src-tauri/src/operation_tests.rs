@@ -303,6 +303,50 @@ fn postgres_terminal_outcomes_agree_with_events_and_reload() {
     terminal_outcomes(&fixture);
 }
 
+fn changed_retry_characterization(fixture: &Fixture, postgres: bool) {
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    let mut request = submit();
+    request["paths"] = json!([source]);
+    let accepted = fixture.call("start_evaluation", request).unwrap();
+    assert_eq!(accepted["acceptedReport"]["score"], 100);
+    fixture.take_events();
+    std::fs::remove_file(source).unwrap();
+    // The existing adapter classifies r0 as a responsibility, producing a valid
+    // but different report with no scoreable requirements, using frozen inputs.
+    std::env::set_var("JOBFINDER_FAKE_JEV", "classification_mix");
+    let result = fixture.call("retry_evaluation", retry(&accepted));
+    if postgres {
+        assert_eq!(result.unwrap_err()["code"], "unavailable",
+            "characterize changed-result retry attempting to overwrite the sealed report");
+        assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"));
+        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), accepted);
+    } else {
+        let retained = result.unwrap();
+        for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
+            assert_eq!(retained[field], accepted[field]);
+        }
+        assert_eq!(retained["runs"][0], accepted["runs"][0]);
+        assert_eq!(retained["runs"][1]["priorRunId"], accepted["reportRunId"]);
+        let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
+        assert_eq!(terminal["report"]["score"], 0);
+        assert_eq!(terminal["report"]["criteria"][0]["title"], "Available evidence");
+        assert_ne!(terminal["report"], retained["acceptedReport"]);
+    }
+}
+
+#[test]
+fn session_changed_result_retry_characterization() {
+    changed_retry_characterization(&Fixture::new(), false);
+}
+
+#[test]
+fn postgres_changed_result_retry_characterization() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    changed_retry_characterization(&fixture, true);
+}
+
 fn direct() -> Value {
     json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
 }
