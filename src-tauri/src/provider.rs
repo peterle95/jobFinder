@@ -290,9 +290,10 @@ pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
 
 fn credential_fields(value: Option<&str>) -> bool {
     value.is_some_and(|value| url::form_urlencoded::parse(value.as_bytes()).any(|(name, _)| {
-        matches!(name.to_ascii_lowercase().replace('-', "_").as_str(),
-            "key" | "api_key" | "apikey" | "token" | "access_token" | "auth" | "authorization"
-            | "password" | "secret" | "client_secret" | "credential" | "sig" | "signature")
+        matches!(name.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+            "key" | "apikey" | "token" | "apitoken" | "accesstoken" | "refreshtoken" | "authtoken" | "bearertoken"
+            | "auth" | "authorization" | "password" | "passwd" | "pwd" | "secret" | "apisecret" | "clientsecret"
+            | "credential" | "credentials" | "sig" | "signature")
     }))
 }
 

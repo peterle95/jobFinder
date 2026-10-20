@@ -100,6 +100,8 @@ fn credential_bearing_endpoint_urls_are_rejected_at_configuration_and_request_bo
     for endpoint in [
         "https://user:private-url-credential@custom.example/v1/systemone",
         "https://custom.example/v1/systemone?token=private-url-credential",
+        "https://custom.example/v1/systemone?api%5Ftoken=private-url-credential",
+        "https://custom.example/v1/systemone?accessToken=private-url-credential",
         "https://custom.example/v1/systemone#token=private-url-credential",
     ] {
         config.decision_endpoint = endpoint.into();
