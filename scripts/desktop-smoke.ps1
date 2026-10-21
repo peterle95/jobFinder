@@ -2,6 +2,9 @@
 # Build with a disposable identifier: Windows Known Folders ignore APPDATA env overrides.
 # Restore the normal build afterward; never load the user's jobFinder configuration.
 $ErrorActionPreference = 'Stop'
+if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) {
+    throw 'Desktop smoke is unavailable in this noninteractive Windows session. Run npm run desktop:smoke from an interactive Windows desktop; no UI checks ran.'
+}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $exe = Join-Path $PSScriptRoot '../src-tauri/target/debug/jobfinder.exe'
