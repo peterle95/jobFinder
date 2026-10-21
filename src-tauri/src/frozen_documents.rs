@@ -54,7 +54,7 @@ pub(crate) async fn execute(
     origin: Origin<'_>,
     kinds: &[String],
     operation: &Operation<'_>,
-) -> Result<storage::CompletedGeneration, storage::StorageError> {
+) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
     let (posting, report, snapshots, prefix): (_, _, Vec<(&str, &[u8])>, _) = match &origin {
         Origin::Evaluation { posting, report, snapshots } => (*posting, Some(*report),
@@ -80,43 +80,45 @@ pub(crate) async fn execute(
     let completed_without_cancellation = operation.begin_acceptance();
     #[cfg(test)]
     operation_tests::pause(config, operation_tests::Phase::Accepting).await;
-    temporary.close().map_err(|_| origin.error(Failure::WorkingDirectory))?;
-    if !completed_without_cancellation {
-        return Err(origin.error(Failure::Cancelled));
-    }
+    let cleanup = temporary.close().map_err(|_| origin.error(Failure::WorkingDirectory));
+    // Adapter request rejection occurs before execution, so it fabricates no Run.
     let output = run_result.map_err(|_| origin.error(Failure::Request))?;
-    if output.lifecycle == "cancelled" {
-        return Err(origin.error(Failure::Cancelled));
-    }
-    if matches!(output.outcome, "unavailable" | "incompatible_version") {
-        return Err(origin.error(Failure::OpenCode));
-    }
-    if output.outcome == "provider_error" {
-        return Err(origin.error(Failure::Provider));
-    }
     let normalization_started = std::time::Instant::now();
-    let documents = output.documents.ok_or_else(|| origin.error(Failure::Output))?;
-    if output.lifecycle != "completed" || documents.len() != kinds.len()
-        || documents.iter().any(|document| !kinds.contains(&document.kind))
-    {
-        return Err(origin.error(Failure::Output));
-    }
-    let documents = documents.into_iter().map(|document| storage::GeneratedDocumentInput {
+    let valid = output.lifecycle == "completed" && output.documents.as_ref().is_some_and(|documents|
+        documents.len() == kinds.len() && documents.iter().all(|document| kinds.contains(&document.kind)));
+    let documents = output.documents.unwrap_or_default().into_iter().map(|document| storage::GeneratedDocumentInput {
         kind: document.kind, content: document.content,
     }).collect();
-    Ok(storage::CompletedGeneration {
-        documents, prompt,
+    let mut attempt = storage::GenerationAttempt {
+        result: Ok(documents), lifecycle: "completed", prompt,
         model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
         effort: output.effort.unwrap_or_else(|| "inherited".into()),
         diagnostics: output.diagnostics.into_iter().map(|diagnostic| storage::DiagnosticInput {
             kind: diagnostic.stream.into(), content: diagnostic.content,
         }).collect(),
-        duration_ms: started.elapsed().as_millis() as i64,
+        duration_ms: 0,
         stage_timings: storage::StageTimings {
-            prompt_build_ms, model_run_ms, normalization_ms: normalization_started.elapsed().as_millis() as i64,
+            prompt_build_ms, model_run_ms, normalization_ms: 0,
             persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
         },
-    })
+    };
+    if !completed_without_cancellation || output.lifecycle == "cancelled" {
+        attempt.reject("cancelled", "cancelled", origin.error(Failure::Cancelled));
+    } else if matches!(output.outcome, "unavailable" | "incompatible_version") {
+        attempt.reject("failed", output.outcome, origin.error(Failure::OpenCode));
+    } else if output.outcome == "provider_error" {
+        attempt.reject("failed", output.outcome, origin.error(Failure::Provider));
+    } else if !valid {
+        let lifecycle = if output.lifecycle == "incomplete" { "incomplete" } else { "failed" };
+        let outcome = if output.outcome == "completed" { "invalid_documents" } else { output.outcome };
+        attempt.reject(lifecycle, outcome, origin.error(Failure::Output));
+    }
+    if let Err(error) = cleanup {
+        attempt.reject("failed", "cleanup_failed", error);
+    }
+    attempt.duration_ms = started.elapsed().as_millis() as i64;
+    attempt.stage_timings.normalization_ms = normalization_started.elapsed().as_millis() as i64;
+    Ok(attempt)
 }
 
 fn materialize(

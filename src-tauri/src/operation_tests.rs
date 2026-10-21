@@ -179,13 +179,17 @@ impl TestDatabase {
     }
 
     fn wait_for_blocked_write(&self) {
+        self.wait_for_blocked_writes(1);
+    }
+
+    fn wait_for_blocked_writes(&self, count: i64) {
         // Observe only the fixture's scheduling, not product data. Content assertions use IPC.
         tauri::async_runtime::block_on(async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')")
+                    let blocked: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")
                         .fetch_one(&self.pool).await.unwrap();
-                    if blocked { break; }
+                    if blocked >= count { break; }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.expect("command did not reach the locked storage write");
@@ -601,6 +605,35 @@ fn direct() -> Value {
     json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
 }
 
+fn assert_rejected_generation(fixture: &Fixture, before: &Value, lifecycle: &str, outcome: &str) -> Value {
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": before["id"]})).unwrap();
+    for field in ["posting", "snapshots", "lifecycle", "acceptedReport", "reportRunId", "documents"] {
+        assert_eq!(loaded[field], before[field], "generation rejection changed {field}");
+    }
+    let count = before["runs"].as_array().unwrap().len();
+    let runs = loaded["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), count + 1);
+    assert_eq!(&runs[..count], before["runs"].as_array().unwrap());
+    let run = &runs[count];
+    assert_eq!(run["purpose"], "document_generation");
+    assert_eq!(run["priorRunId"], before["reportRunId"]);
+    assert_eq!(run["lifecycle"], lifecycle);
+    assert_eq!(run["provider"], "opencode");
+    assert_eq!(run["endpoint"], "unknown");
+    assert!(run["startedAt"].is_string() && run["finishedAt"].is_string());
+    assert!(run["durationMs"].as_i64().unwrap() >= 0);
+    for field in ["promptBuildMs", "modelRunMs", "normalizationMs", "persistenceMs"] {
+        assert!(run["stageTimings"][field].as_i64().unwrap() >= 0);
+    }
+    assert_eq!(run["diagnostics"].as_array().unwrap().len(), 1, "raw rejected output must not be retained");
+    assert_eq!(run["diagnostics"][0]["kind"], "generation_outcome");
+    let bytes = serde_json::from_value::<Vec<u8>>(run["diagnostics"][0]["content"].clone()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE"));
+    let diagnostic: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(diagnostic["outcome"], outcome);
+    loaded
+}
+
 #[test]
 fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
     let mut fixture = Fixture::new();
@@ -697,30 +730,40 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
         let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
         request["request"]["replaceExisting"] = json!(replace);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
-        for (install, remove) in [
+        for (install, remove, retained) in [
             // cv has already been inserted/replaced when the second kind fails.
             ("CREATE FUNCTION reject_test_kind() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.kind = 'cover_letter' THEN RAISE EXCEPTION 'PRIVATE second-kind failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_test_kind BEFORE INSERT ON generated_documents FOR EACH ROW EXECUTE FUNCTION reject_test_kind()",
-             "DROP TRIGGER reject_test_kind ON generated_documents; DROP FUNCTION reject_test_kind()"),
+             "DROP TRIGGER reject_test_kind ON generated_documents; DROP FUNCTION reject_test_kind()", true),
+            ("CREATE FUNCTION reject_test_stdout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE diagnostic failure'; END $$; CREATE TRIGGER reject_test_stdout BEFORE INSERT ON diagnostics FOR EACH ROW WHEN (NEW.kind = 'stdout') EXECUTE FUNCTION reject_test_stdout()",
+             "DROP TRIGGER reject_test_stdout ON diagnostics; DROP FUNCTION reject_test_stdout()", true),
             // Both documents, Run and diagnostics have been written before timings.
             ("CREATE FUNCTION reject_test_timings() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE timing failure'; END $$; CREATE TRIGGER reject_test_timings BEFORE INSERT ON run_stage_timings FOR EACH ROW EXECUTE FUNCTION reject_test_timings()",
-             "DROP TRIGGER reject_test_timings ON run_stage_timings; DROP FUNCTION reject_test_timings()"),
+             "DROP TRIGGER reject_test_timings ON run_stage_timings; DROP FUNCTION reject_test_timings()", false),
             // Check COMMIT failure after every insert, including stage timings.
             ("CREATE FUNCTION reject_test_generation_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE commit failure'; END $$; CREATE CONSTRAINT TRIGGER reject_test_generation_commit AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.purpose = 'document_generation') EXECUTE FUNCTION reject_test_generation_commit()",
-             "DROP TRIGGER reject_test_generation_commit ON runs; DROP FUNCTION reject_test_generation_commit()"),
+             "DROP TRIGGER reject_test_generation_commit ON runs; DROP FUNCTION reject_test_generation_commit()", false),
+            ("CREATE FUNCTION reject_test_success_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE successful COMMIT failure'; END $$; CREATE CONSTRAINT TRIGGER reject_test_success_commit AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.purpose = 'document_generation' AND NEW.lifecycle = 'completed') EXECUTE FUNCTION reject_test_success_commit()",
+             "DROP TRIGGER reject_test_success_commit ON runs; DROP FUNCTION reject_test_success_commit()", true),
         ] {
+            let prior = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
             database.sql(install);
             let error = fixture.call("generate_documents", request.clone()).unwrap_err();
             assert_eq!(error, json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."}));
-            assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), before,
-                "no partial documents, Run, diagnostics or timings may survive failure");
+            if retained {
+                assert_rejected_generation(&fixture, &prior, "failed", "persistence_failed");
+            } else {
+                assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), prior,
+                    "a failure affecting terminal storage cannot claim retained history");
+            }
             assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
             assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
             database.sql(remove);
         }
+        let prior = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
         let documents = fixture.call("generate_documents", request.clone()).unwrap();
         let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
         let generation = saved["runs"].as_array().unwrap().last().unwrap();
-        assert_eq!(saved["runs"].as_array().unwrap().len(), before["runs"].as_array().unwrap().len() + 1);
+        assert_eq!(saved["runs"].as_array().unwrap().len(), prior["runs"].as_array().unwrap().len() + 1);
         assert_eq!(generation["purpose"], "document_generation");
         assert_eq!(generation["priorRunId"], accepted["reportRunId"]);
         assert!(generation["stageTimings"].is_object());
@@ -813,36 +856,42 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
     let kinds = ["cover_letter", "cv"];
+    let request = json!({"request": {"evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false}});
+    let documents = fixture.call("generate_documents", request.clone()).unwrap();
+    for document in documents.as_array().unwrap() {
+        assert_frozen_document(&fixture, document, b"Rust systems experience, frozen", &kinds, Some(0), &source);
+        fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+            "documentId": document["id"], "content": format!("Saved {} edits", document["kind"])})).unwrap();
+    }
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let generation = pending(&fixture.window, "generate_documents", json!({"request": {
-        "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false,
+        "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": true,
     }}));
     gate.wait();
     let recalculated = fixture.call("recalculate_evaluation", recalculate(&accepted,
         json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap();
     gate.open();
-    let documents = generation.join().unwrap().unwrap();
+    let conflict = generation.join().unwrap().unwrap_err();
+    assert_eq!(conflict, json!({"code": "conflict", "message": "The accepted report changed during document generation. Reload this Evaluation and generate again; existing documents and edits are preserved."}));
     assert_eq!(recalculated["acceptedReport"]["score"], 100);
-    assert_eq!(documents.as_array().unwrap().len(), 2);
-    for document in documents.as_array().unwrap() {
-        assert_frozen_document(&fixture, document, b"Rust systems experience, frozen", &kinds, Some(0), &source);
-    }
     let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
-    for document in documents.as_array().unwrap() {
-        assert!(loaded["documents"].as_array().unwrap().contains(document));
-    }
+    assert_eq!(loaded["documents"], before["documents"], "a stale result must not replace either kind or saved edits");
     for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
         assert_eq!(loaded[field], recalculated[field]);
     }
-    assert_eq!(&loaded["runs"].as_array().unwrap()[..2], recalculated["runs"].as_array().unwrap());
-    assert_eq!(loaded["runs"][2]["purpose"], "document_generation");
-    assert_eq!(loaded["runs"][2]["priorRunId"], accepted["reportRunId"], "generation links to its captured report, not the newer selection");
-    assert_eq!(documents[0]["generationRunId"], loaded["runs"][2]["id"]);
-    assert_eq!(documents[1]["generationRunId"], loaded["runs"][2]["id"]);
+    assert_eq!(&loaded["runs"].as_array().unwrap()[..3], recalculated["runs"].as_array().unwrap());
+    assert_eq!(loaded["runs"].as_array().unwrap().len(), 4);
+    let stale = &loaded["runs"][3];
+    assert_eq!(stale["purpose"], "document_generation");
+    assert_eq!(stale["lifecycle"], "failed");
+    assert_eq!(stale["priorRunId"], accepted["reportRunId"], "failed generation links to its captured report, not the newer selection");
+    let prompt_report: Value = serde_json::from_str(stale["prompt"].as_str().unwrap().split_once("\nAccepted report:\n").unwrap().1.lines().next().unwrap()).unwrap();
+    assert_eq!(prompt_report["score"], 0);
+    let diagnostic: Value = serde_json::from_slice(&serde_json::from_value::<Vec<u8>>(stale["diagnostics"][0]["content"].clone()).unwrap()).unwrap();
+    assert_eq!(diagnostic["outcome"], "stale_report");
     assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
     assert!(!source.exists());
-    // #68 records the captured producer. #69 adds stale-report rejection;
-    // this test retains the characterized concurrent-report behavior until then.
     assert_ne!(loaded["reportRunId"], accepted["reportRunId"]);
     assert!(fixture.take_events().is_empty());
 
@@ -864,24 +913,25 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
 
 fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
     let command = if evaluation.is_some() { "generate_documents" } else { "generate_documents_direct" };
-    let before = evaluation.map(|evaluation|
+    let mut before = evaluation.map(|evaluation|
         fixture.call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).unwrap());
-    for (mode, kinds, code) in [
-        ("missing", vec!["cv"], "opencode_unavailable"),
-        ("failure", vec!["cv"], "invalid"),
-        ("incomplete", vec!["cv"], "invalid"),
-        ("documents_malformed", vec!["cv"], "invalid"),
-        ("documents_wrong_kind", vec!["cv"], "invalid"),
-        ("documents_missing_kind", vec!["cv", "cover_letter"], "invalid"),
-        ("documents_extra_kind", vec!["cv"], "invalid"),
-        ("documents_cancelled", vec!["cv"], "cancelled"),
-        ("documents_provider_error", vec!["cv"], "provider_error"),
-        ("documents_unavailable", vec!["cv"], "opencode_unavailable"),
-        ("documents_incompatible_version", vec!["cv"], "opencode_unavailable"),
+    for (mode, kinds, code, lifecycle, outcome) in [
+        ("missing", vec!["cv"], "opencode_unavailable", "", ""),
+        ("failure", vec!["cv"], "invalid", "failed", "process_failed"),
+        ("incomplete", vec!["cv"], "invalid", "incomplete", "incomplete_output"),
+        ("documents_malformed", vec!["cv"], "invalid", "failed", "malformed_output"),
+        ("documents_wrong_kind", vec!["cv"], "invalid", "failed", "invalid_documents"),
+        ("documents_missing_kind", vec!["cv", "cover_letter"], "invalid", "failed", "invalid_documents"),
+        ("documents_extra_kind", vec!["cv"], "invalid", "failed", "invalid_documents"),
+        ("documents_cancelled", vec!["cv"], "cancelled", "cancelled", "cancelled"),
+        ("documents_provider_error", vec!["cv"], "provider_error", "failed", "provider_error"),
+        ("documents_unavailable", vec!["cv"], "opencode_unavailable", "failed", "unavailable"),
+        ("documents_incompatible_version", vec!["cv"], "opencode_unavailable", "failed", "incompatible_version"),
     ] {
         let mut request = evaluation.map_or_else(direct, |evaluation| generate(evaluation, true));
         request["request"]["kinds"] = json!(kinds);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
+        let disk = session_tests::disk(fixture._root.path());
         let error = fixture.call(command, request).unwrap_err();
         assert_eq!(error["code"], code, "{command}, {mode}: {error}");
         let message = match (mode, code, evaluation.is_some()) {
@@ -899,8 +949,13 @@ fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
         assert_eq!(error["message"], message);
         assert!(!error.to_string().contains("PRIVATE"));
         assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
-        if let Some(before) = &before {
-            assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": before["id"]})).unwrap(), *before);
+        assert_eq!(session_tests::disk(fixture._root.path()), disk, "execution must not write inputs or durable draft history");
+        if let Some(prior) = &before {
+            if mode == "missing" {
+                assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": prior["id"]})).unwrap(), *prior);
+            } else {
+                before = Some(assert_rejected_generation(fixture, prior, lifecycle, outcome));
+            }
         }
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
@@ -923,6 +978,10 @@ fn postgres_document_execution_classifies_outcomes_without_changing_saved_conten
     fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
         "documentId": documents[0]["id"], "content": "# Saved user edits"})).unwrap();
     document_execution_outcomes(&fixture, Some(&accepted));
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    document_execution_outcomes(&fixture, None);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), before,
+        "direct outcomes stay ephemeral even with connected PostgreSQL");
 }
 
 fn pending(window: &tauri::WebviewWindow<tauri::test::MockRuntime>, command: &'static str, body: Value)
@@ -1288,6 +1347,49 @@ fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
 }
 
 #[test]
+fn postgres_failed_generation_retains_safe_terminal_history_without_replacing_edits() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
+    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Keep my saved edit"})).unwrap();
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_provider_error");
+    let error = fixture.call("generate_documents", generate(&accepted, true)).unwrap_err();
+    assert_eq!(error["code"], "provider_error");
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    assert_eq!(loaded["documents"], before["documents"]);
+    assert_eq!(loaded["acceptedReport"], before["acceptedReport"]);
+    assert_eq!(loaded["reportRunId"], before["reportRunId"]);
+    assert_eq!(&loaded["runs"].as_array().unwrap()[..2], before["runs"].as_array().unwrap());
+    assert_eq!(loaded["runs"].as_array().unwrap().len(), 3, "executed failures must remain inspectable");
+    let failed = &loaded["runs"][2];
+    assert_eq!(failed["purpose"], "document_generation");
+    assert_eq!(failed["lifecycle"], "failed");
+    assert_eq!(failed["priorRunId"], accepted["reportRunId"]);
+    assert_eq!(failed["provider"], "opencode");
+    assert_eq!(failed["endpoint"], "unknown");
+    assert_eq!(failed["model"], "unresolved");
+    assert!(failed["durationMs"].as_i64().unwrap() >= 0);
+    assert!(failed["stageTimings"].is_object());
+    assert_eq!(failed["diagnostics"][0]["kind"], "generation_outcome");
+    let diagnostic: Value = serde_json::from_slice(&serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap()).unwrap();
+    assert_eq!(diagnostic["outcome"], "provider_error");
+    assert_eq!(diagnostic["code"], "provider_error");
+    assert_eq!(diagnostic["message"], error["message"]);
+    assert!(!String::from_utf8(serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap()).unwrap().contains("PRIVATE"));
+    assert_eq!(fixture.call("retry_evaluation", json!({"evaluation_id": accepted["id"],
+        "prior_run_id": failed["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})).unwrap_err()["code"], "conflict");
+    let restarted = app(fixture._root.path());
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
+    assert_eq!(session_tests::call(&window, "load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), loaded);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap()[0]["kind"], "cv");
+    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
+}
+
+#[test]
 fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_release_ownership() {
     let mut fixture = Fixture::new();
     let Some(database) = TestDatabase::new(&mut fixture) else { return; };
@@ -1299,7 +1401,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
     let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
     fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
         "documentId": documents[0]["id"], "content": "# User's saved edits"})).unwrap();
-    let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let mut saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
     let unaccepted = fixture.call("create_evaluation", submit()).unwrap();
     for (request, code) in [
         (generate(&accepted, false), "document_exists"),
@@ -1313,14 +1415,24 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
     let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
     gate.wait();
     fixture.call("cancel_active_evaluation", json!({})).unwrap();
+    let mut recording_lock = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
+    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *recording_lock)).unwrap();
     gate.open();
-    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "cancelled");
+    database.wait_for_blocked_write();
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict",
+        "cancelled generation must retain ownership until terminal recording settles");
+    assert_eq!(fixture.call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+    tauri::async_runtime::block_on(recording_lock.commit()).unwrap();
+    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "cancelled");
+    saved = assert_rejected_generation(&fixture, &saved, "cancelled", "cancelled");
+    assert_eq!(saved["runs"].as_array().unwrap().last().unwrap()["model"], "fake-model", "retain observed metadata from discarded valid late output");
     assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    for mode in ["failure", "incomplete"] {
+    for (mode, lifecycle, outcome) in [("failure", "failed", "process_failed"), ("incomplete", "incomplete", "incomplete_output")] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
         assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap_err()["code"], "invalid");
-        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+        saved = assert_rejected_generation(&fixture, &saved, lifecycle, outcome);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
     }
@@ -1334,7 +1446,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
         gate.open();
         assert_eq!(generation.join().unwrap().unwrap_err()["code"], "unavailable");
         drop(locked);
-        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+        saved = assert_rejected_generation(&fixture, &saved, "failed", "cleanup_failed");
         assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
     }
     // A genuine database error after generation must retain the saved content and free only this owner.
@@ -1350,10 +1462,82 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
     let error = generation.join().unwrap().unwrap_err();
     assert_eq!(error["code"], "unavailable");
     assert!(!error.to_string().contains("PRIVATE"));
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+    assert_rejected_generation(&fixture, &saved, "failed", "persistence_failed");
     assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
     database.sql("DROP TRIGGER reject_test_document ON generated_documents; DROP FUNCTION reject_test_document()");
     assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn postgres_report_change_queued_before_acceptance_rejects_initial_generation() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let gate = Gate::new(&fixture.config, Phase::OutputReady);
+    let generation = pending(&fixture.window, "generate_documents", json!({"request": {
+        "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+    }}));
+    gate.wait();
+    let mut lock = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
+    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *lock)).unwrap();
+    // Queue recalculation first, then let generation wait behind it. Its locking
+    // statement starts before the new report commits; the comparison must not.
+    let recalculation = pending(&fixture.window, "recalculate_evaluation", recalculate(&accepted,
+        json!([{"criterionIndex": 0, "verdict": "have"}])));
+    database.wait_for_blocked_write();
+    gate.open();
+    database.wait_for_blocked_writes(2);
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+    tauri::async_runtime::block_on(lock.commit()).unwrap();
+    let recalculated = recalculation.join().unwrap().unwrap();
+    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "conflict");
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    assert_eq!(loaded["documents"], json!([]));
+    assert_eq!(loaded["acceptedReport"], recalculated["acceptedReport"]);
+    assert_eq!(loaded["reportRunId"], recalculated["reportRunId"]);
+    assert_eq!(&loaded["runs"].as_array().unwrap()[..2], recalculated["runs"].as_array().unwrap());
+    assert_eq!(loaded["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(loaded["runs"][2]["lifecycle"], "failed");
+    assert_eq!(loaded["runs"][2]["priorRunId"], accepted["reportRunId"]);
+    let documents = fixture.call("generate_documents", generate(&recalculated, false)).unwrap();
+    let recovered = fixture.call("retry_evaluation", retry(&recalculated)).unwrap();
+    assert_eq!(documents[0]["generationRunId"], recovered["runs"][3]["id"]);
+    assert_eq!(recovered["runs"][3]["priorRunId"], recalculated["reportRunId"]);
+}
+
+#[test]
+fn postgres_generation_outage_returns_no_acceptance_or_retained_history_claim() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
+    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved before outage"})).unwrap();
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    for mode in ["success", "documents_provider_error"] {
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
+        let gate = Gate::new(&fixture.config, Phase::OutputReady);
+        let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+        gate.wait();
+        // Deny reconnects and terminate ONLY this disposable database's clients.
+        tauri::async_runtime::block_on(async {
+            sqlx::query(&format!("ALTER DATABASE \"{}\" ALLOW_CONNECTIONS false", database.name))
+                .execute(&database.admin).await.unwrap();
+            sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
+                .bind(&database.name).execute(&database.admin).await.unwrap();
+        });
+        gate.open();
+        let error = generation.join().unwrap().unwrap_err();
+        assert_eq!(error, json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."}));
+        tauri::async_runtime::block_on(sqlx::query(&format!("ALTER DATABASE \"{}\" ALLOW_CONNECTIONS true", database.name))
+            .execute(&database.admin)).unwrap();
+        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), before);
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    }
+    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap()[0]["kind"], "cv");
+    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
 }
 
 #[test]

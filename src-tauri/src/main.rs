@@ -390,14 +390,15 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
-        let documents = frozen_documents::execute(&config, frozen_documents::Origin::Evaluation {
+        let generation = frozen_documents::execute(&config, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
         }, &kinds, &operation).await?;
-        storage::persist_generated_documents(
+        storage::persist_generation(
             &pool,
             &request.evaluation_id,
             report_run_id,
-            documents,
+            accepted_report,
+            generation,
             request.replace_existing,
         )
         .await
@@ -430,7 +431,7 @@ async fn generate_documents_direct(
     let operation = active_runs.begin()?;
     frozen_documents::execute(&config, frozen_documents::Origin::Direct {
         posting: &request.posting, snapshots: &snapshots,
-    }, &kinds, &operation).await.map(|result| result.documents)
+    }, &kinds, &operation).await?.result
 }
 
 #[tauri::command]

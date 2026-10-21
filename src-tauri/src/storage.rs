@@ -18,6 +18,7 @@ const OPERATION_MESSAGE: &str = "The Evaluation storage operation could not comp
 const INVALID_MESSAGE: &str = "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.";
 const DOCUMENT_EXISTS_MESSAGE: &str = "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.";
 const DOCUMENT_OWNER_MESSAGE: &str = "The requested Generated Document does not belong to this Evaluation. Reload local history and retry.";
+const STALE_GENERATION_MESSAGE: &str = "The accepted report changed during document generation. Reload this Evaluation and generate again; existing documents and edits are preserved.";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StorageError {
@@ -56,7 +57,7 @@ pub struct PersistRunRequest {
     pub diagnostics: Vec<DiagnosticInput>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiagnosticInput {
     pub kind: String,
@@ -101,16 +102,28 @@ pub struct GeneratedDocumentInput {
     pub content: String,
 }
 
-/// Native-only validated execution result; direct drafts discard its metadata.
+/// Native-only terminal execution; direct drafts discard its metadata.
 #[derive(Debug)]
-pub(crate) struct CompletedGeneration {
-    pub documents: Vec<GeneratedDocumentInput>,
+pub(crate) struct GenerationAttempt {
+    pub result: Result<Vec<GeneratedDocumentInput>, StorageError>,
+    pub lifecycle: &'static str,
     pub prompt: String,
     pub model: String,
     pub effort: String,
     pub diagnostics: Vec<DiagnosticInput>,
     pub duration_ms: i64,
     pub stage_timings: StageTimings,
+}
+
+impl GenerationAttempt {
+    pub(crate) fn reject(&mut self, lifecycle: &'static str, outcome: &'static str, error: StorageError) {
+        self.lifecycle = lifecycle;
+        // Failed output may contain arbitrary provider bodies or credentials.
+        // Retain only a fixed product-owned diagnostic, never raw failed streams.
+        self.diagnostics = vec![DiagnosticInput { kind: "generation_outcome".into(),
+            content: serde_json::json!({"outcome": outcome, "code": error.code, "message": error.message}).to_string().into_bytes() }];
+        self.result = Err(error);
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -830,22 +843,71 @@ pub async fn generated_documents_exist(
     .map_err(operation_error)
 }
 
+fn generation_request(evaluation_id: &str, report_run_id: &str, generation: &GenerationAttempt) -> PersistRunRequest {
+    PersistRunRequest {
+        evaluation_id: evaluation_id.into(), prior_run_id: Some(report_run_id.into()),
+        prompt: generation.prompt.clone(), prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
+        contract_version: crate::opencode::CONTRACT_VERSION.into(),
+        model: generation.model.clone(), effort: generation.effort.clone(), provider: "opencode".into(), endpoint: "unknown".into(),
+        lifecycle: generation.lifecycle.into(), diagnostics: generation.diagnostics.clone(),
+    }
+}
+
+/// Successful acceptance is atomic with documents. Rejections record only the
+/// captured attempt, after any failed document transaction has rolled back.
+pub(crate) async fn persist_generation(
+    pool: &PgPool,
+    evaluation_id: &str,
+    report_run_id: &str,
+    report: &serde_json::Value,
+    mut generation: GenerationAttempt,
+    replace_existing: bool,
+) -> Result<Vec<GeneratedDocument>, StorageError> {
+    let result = match &generation.result {
+        Ok(_) => persist_generated_documents(pool, evaluation_id, report_run_id, report, &generation, replace_existing).await,
+        Err(error) => Err(error.clone()),
+    };
+    if let Err(error) = &result {
+        if generation.result.is_ok() {
+            let outcome = if error.message == STALE_GENERATION_MESSAGE { "stale_report" }
+                else if error.code == "document_exists" { "document_exists" } else { "persistence_failed" };
+            generation.reject("failed", outcome, error.clone());
+        }
+        persist_generation_outcome(pool, evaluation_id, report_run_id, &generation).await?;
+    }
+    result
+}
+
+async fn persist_generation_outcome(
+    pool: &PgPool,
+    evaluation_id: &str,
+    report_run_id: &str,
+    generation: &GenerationAttempt,
+) -> Result<(), StorageError> {
+    let started = std::time::Instant::now();
+    let request = generation_request(evaluation_id, report_run_id, generation);
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(generation.duration_ms)).await?;
+    sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id(&run.id)?).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
+        .bind(generation.stage_timings.normalization_ms).bind(started.elapsed().as_millis() as i64)
+        .execute(&mut *transaction).await.map_err(operation_error)?;
+    transaction.commit().await.map_err(operation_error)
+}
+
 pub(crate) async fn persist_generated_documents(
     pool: &PgPool,
     evaluation_id: &str,
     report_run_id: &str,
-    generation: CompletedGeneration,
+    report: &serde_json::Value,
+    generation: &GenerationAttempt,
     replace_existing: bool,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
     let persistence_started = std::time::Instant::now();
-    let CompletedGeneration { documents, prompt, model, effort, diagnostics, duration_ms, stage_timings } = generation;
-    let request = PersistRunRequest {
-        evaluation_id: evaluation_id.into(), prior_run_id: Some(report_run_id.into()),
-        prompt, prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
-        contract_version: crate::opencode::CONTRACT_VERSION.into(),
-        model, effort, provider: "opencode".into(), endpoint: "unknown".into(),
-        lifecycle: "completed".into(), diagnostics,
-    };
+    let documents = generation.result.as_ref().map_err(Clone::clone)?;
+    let request = generation_request(evaluation_id, report_run_id, generation);
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let kinds = validate_document_inputs(&documents)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
@@ -863,8 +925,15 @@ pub(crate) async fn persist_generated_documents(
             "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
         ));
     }
-    // This is the captured report producer, not the newest activity. A report
-    // selection change during execution is handled by the dependent #69 slice.
+    // Read AFTER acquiring the Evaluation lock: a recalculation that committed
+    // while this writer waited must be visible, not the locking statement's snapshot.
+    let selected = sqlx::query("SELECT run_id, report FROM current_evaluation_reports WHERE evaluation_id = $1")
+        .bind(evaluation_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
+    if selected.get::<Option<i64>, _>(0) != prior_run_id
+        || selected.get::<Option<serde_json::Value>, _>(1).as_ref() != Some(report)
+    {
+        return Err(error("conflict", STALE_GENERATION_MESSAGE));
+    }
     let report_run = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM runs WHERE evaluation_id = $1 AND id = $2 AND purpose = 'evaluation' AND lifecycle = 'completed')")
         .bind(evaluation_id).bind(prior_run_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
     if !report_run {
@@ -882,7 +951,7 @@ pub(crate) async fn persist_generated_documents(
     {
         return Err(error("document_exists", DOCUMENT_EXISTS_MESSAGE));
     }
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(duration_ms)).await?;
+    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(generation.duration_ms)).await?;
     let generation_run_id = id(&run.id)?;
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
@@ -904,8 +973,8 @@ pub(crate) async fn persist_generated_documents(
         });
     }
     sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
-        .bind(generation_run_id).bind(stage_timings.prompt_build_ms).bind(stage_timings.model_run_ms)
-        .bind(stage_timings.normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
+        .bind(generation_run_id).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
+        .bind(generation.stage_timings.normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
         .execute(&mut *transaction).await.map_err(operation_error)?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(persisted)
@@ -1145,9 +1214,9 @@ mod tests {
         }
     }
 
-    fn generation(documents: Vec<GeneratedDocumentInput>) -> CompletedGeneration {
-        CompletedGeneration {
-            documents, prompt: "Frozen document fixture".into(), model: "fixture-model".into(), effort: "inherited".into(),
+    fn generation(documents: Vec<GeneratedDocumentInput>) -> GenerationAttempt {
+        GenerationAttempt {
+            result: Ok(documents), lifecycle: "completed", prompt: "Frozen document fixture".into(), model: "fixture-model".into(), effort: "inherited".into(),
             diagnostics: vec![DiagnosticInput { kind: "stdout".into(), content: b"fixture".to_vec() }], duration_ms: 12,
             stage_timings: StageTimings { prompt_build_ms: 1, model_run_ms: 10, normalization_ms: 1, persistence_ms: 0 },
         }
@@ -1518,7 +1587,8 @@ mod tests {
                 &exercise_pool,
                 &first.id,
                 &first_run.id,
-                generation(vec![GeneratedDocumentInput {
+                &serde_json::json!({"score": 100}),
+                &generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "generated CV".into(),
                 }]),
@@ -1540,7 +1610,8 @@ mod tests {
                     &exercise_pool,
                     &first.id,
                     &first_run.id,
-                    generation(vec![GeneratedDocumentInput {
+                    &serde_json::json!({"score": 100}),
+                    &generation(vec![GeneratedDocumentInput {
                         kind: "cv".into(),
                         content: "generated CV retry".into(),
                     }]),
@@ -1557,7 +1628,8 @@ mod tests {
                 &exercise_pool,
                 &first.id,
                 &first_run.id,
-                generation(vec![GeneratedDocumentInput {
+                &serde_json::json!({"score": 100}),
+                &generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "replacement CV".into(),
                 }]),

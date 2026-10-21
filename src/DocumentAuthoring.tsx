@@ -120,15 +120,18 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     } catch (error) {
       if (!isResetVersionCurrent()) return;
       const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      let failureNotice: string;
       if (code === 'opencode_unavailable' || code === 'provider_error') {
-        setNotice(code === 'opencode_unavailable' ? opencodeUnavailableNotice
-          : `The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry${origin === 'saved' ? '; existing documents and edits are preserved.' : '.'}`);
+        failureNotice = code === 'opencode_unavailable' ? opencodeUnavailableNotice
+          : `The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry${origin === 'saved' ? '; existing documents and edits are preserved.' : '.'}`;
         void refreshReadiness().catch(() => {});
       } else if (code === 'cancelled') {
-        setNotice(origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. Existing drafts remain unchanged.');
+        failureNotice = origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. Existing drafts remain unchanged.';
       } else if (origin === 'saved' && code === 'document_exists' && !replaceExisting) {
         setReplaceKinds(kinds);
-        setNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
+        failureNotice = 'Existing generated content is protected. Choose Replace only to explicitly replace saved edits.';
+      } else if (origin === 'saved' && code === 'unavailable') {
+        failureNotice = 'Generation acceptance or history could not be confirmed. Check storage and the working directory in Settings, then reload local history before retrying. Local drafts are preserved.';
       } else {
         const recovery = code === 'configuration' ? 'Open Settings and save valid settings before retrying.'
           : code === 'not_found' ? 'Reload local history and choose an accepted Evaluation, then retry.'
@@ -136,7 +139,17 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
           : code === 'conflict' ? 'Wait for active work to finish or reload an accepted Evaluation, then retry.'
           : code === 'unavailable' || code === 'missing' || code === 'migration' ? 'Check storage and the working directory in Settings, then retry.'
           : 'Check OpenCode readiness and the source boundary in Settings, then retry.';
-        setNotice(`${origin === 'saved' ? 'Generated Documents' : 'Tailored documents'} could not be ${code === 'invalid' ? 'validated' : 'generated'}. ${recovery} Existing content and drafts are preserved.`);
+        failureNotice = `${origin === 'saved' ? 'Generated Documents' : 'Tailored documents'} could not be ${code === 'invalid' ? 'validated' : 'generated'}. ${recovery} Existing content and drafts are preserved.`;
+      }
+      setNotice(failureNotice);
+      if (origin === 'saved' && code !== 'document_exists') {
+        const revision = noticeVersions.current[contextKey];
+        try { await refreshActivity?.(evaluation!.id); }
+        catch {
+          if (noticeVersions.current[contextKey] === revision) {
+            setNotice(`${failureNotice} Activity could not be refreshed; reload local history to check whether the attempt was recorded.`);
+          }
+        }
       }
     } finally { finish(request); }
   }

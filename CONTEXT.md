@@ -9,7 +9,7 @@ The immutable record of one submitted job posting, its selected input-file snaps
 _Avoid_: Job, request, session
 
 **Run**:
-One attempt to evaluate, recalculate, or generate documents for an Evaluation, retaining its purpose, request description, model identity, lifecycle, and diagnostics. An Evaluation retry links to an Evaluation Run; document generation links to the report-producing Run it used.
+One attempt to evaluate, recalculate, or generate documents for an Evaluation, retaining its purpose, request description, model identity, lifecycle, and diagnostics. An Evaluation retry links to an Evaluation Run; document generation links to the report-producing Run it used. A generation Run can record an unsuccessful terminal outcome without producing or replacing a Generated Document.
 _Avoid_: Evaluation attempt, execution
 
 **Generated Document**:
