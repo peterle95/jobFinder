@@ -42,6 +42,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $names = @()
+    $openedSettings = $false
     do {
         if ($process.HasExited) { throw "Desktop exited early: $($process.ExitCode)" }
         $process.Refresh()
@@ -49,11 +50,20 @@ try {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
             $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
             $names = @($elements | ForEach-Object { $_.Current.Name })
+            # The production shell starts on the Evaluation desk; open Settings
+            # through the real control rather than assuming the old startup page.
+            if (-not $openedSettings) {
+                $settings = $elements | Where-Object { $_.Current.Name -eq 'Settings' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button } | Select-Object -First 1
+                if ($settings) {
+                    ([System.Windows.Automation.InvokePattern]$settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+                    $openedSettings = $true
+                }
+            }
             if (($names -contains 'Make yourself at home') -and ($names -match 'Save valid local settings before verifying Evaluation storage')) { break }
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'General information repository', 'Jev API key', 'Career-material files', 'Advanced local settings')) {
+    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'General information repository', 'Decision-engine key', 'Career-material files', 'Advanced local settings')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
     foreach ($expected in @('No saved configuration', 'OpenCode was not found', 'Save the repository and career materials first', 'Save valid local settings before verifying Evaluation storage')) {
