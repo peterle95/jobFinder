@@ -1507,6 +1507,92 @@ fn postgres_report_change_queued_before_acceptance_rejects_initial_generation() 
 }
 
 #[test]
+fn postgres_lost_commit_acknowledgement_does_not_invent_a_failed_generation() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
+    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved before lost acknowledgement"})).unwrap();
+    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let original = fixture.config.clone();
+    let password = secrets::get(&secrets::database(&original)).unwrap().unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let drop_ack = armed.clone();
+    // A loopback wire proxy forwards the real database, but drops one COMMIT
+    // acknowledgement AFTER PostgreSQL has committed. No storage mock or gate
+    // pretends that a successful write rolled back.
+    let (port, proxy) = tauri::async_runtime::block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = (original.db_host.clone(), original.db_port);
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    client = listener.accept() => {
+                        let (client, _) = client.unwrap();
+                        let upstream = upstream.clone();
+                        let drop_ack = drop_ack.clone();
+                        connections.spawn(async move {
+                            let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                            let (mut client_read, mut client_write) = client.into_split();
+                            let (mut server_read, mut server_write) = server.into_split();
+                            let responses = async {
+                                loop {
+                                    let mut header = [0; 5];
+                                    server_read.read_exact(&mut header).await?;
+                                    let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+                                    assert!((4..=16 * 1024 * 1024).contains(&length));
+                                    let mut body = vec![0; length - 4];
+                                    server_read.read_exact(&mut body).await?;
+                                    if header[0] == b'C' && body == b"COMMIT\0" && drop_ack.swap(false, Ordering::SeqCst) { break; }
+                                    client_write.write_all(&header).await?;
+                                    client_write.write_all(&body).await?;
+                                }
+                                Ok::<_, std::io::Error>(())
+                            };
+                            tokio::select! {
+                                _ = tokio::io::copy(&mut client_read, &mut server_write) => {},
+                                _ = responses => {},
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                }
+            }
+        });
+        (port, task)
+    });
+    struct Proxy(tokio::task::JoinHandle<()>);
+    impl Drop for Proxy { fn drop(&mut self) { self.0.abort(); } }
+    let _proxy = Proxy(proxy);
+    fixture.config.db_port = port;
+    secrets::set(&secrets::database(&fixture.config), &password).unwrap();
+    fixture.save_config();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    let gate = Gate::new(&fixture.config, Phase::OutputReady);
+    let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+    gate.wait();
+    armed.store(true, Ordering::SeqCst);
+    gate.open();
+    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "unavailable");
+    assert!(!armed.load(Ordering::SeqCst), "the proxy must actually drop a committed acknowledgement");
+    fixture.config = original;
+    fixture.save_config();
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    assert_eq!(loaded["runs"].as_array().unwrap().len(), before["runs"].as_array().unwrap().len() + 1,
+        "an unknown acknowledgement must not invent a second, failed terminal Run");
+    let completed = loaded["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(completed["lifecycle"], "completed");
+    assert_eq!(loaded["documents"][0]["generationRunId"], completed["id"]);
+    assert_ne!(loaded["documents"][0]["generatedContent"], before["documents"][0]["generatedContent"]);
+    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
+}
+
+#[test]
 fn postgres_generation_outage_returns_no_acceptance_or_retained_history_claim() {
     let mut fixture = Fixture::new();
     let Some(database) = TestDatabase::new(&mut fixture) else { return; };

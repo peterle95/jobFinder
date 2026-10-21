@@ -868,6 +868,11 @@ pub(crate) async fn persist_generation(
         Err(error) => Err(error.clone()),
     };
     if let Err(error) = &result {
+        if error.code == "unconfirmed_commit" {
+            // PostgreSQL may already have accepted the completed Run/documents.
+            // Do not invent a second terminal outcome after a lost acknowledgement.
+            return Err(StorageError { code: "unavailable", message: OPERATION_MESSAGE });
+        }
         if generation.result.is_ok() {
             let outcome = if error.message == STALE_GENERATION_MESSAGE { "stale_report" }
                 else if error.code == "document_exists" { "document_exists" } else { "persistence_failed" };
@@ -976,7 +981,16 @@ pub(crate) async fn persist_generated_documents(
         .bind(generation_run_id).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
         .bind(generation.stage_timings.normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
         .execute(&mut *transaction).await.map_err(operation_error)?;
-    transaction.commit().await.map_err(operation_error)?;
+    transaction.commit().await.map_err(|failure| {
+        match &failure {
+            // A server-reported rejection confirms rollback. Connection/shutdown
+            // errors and missing responses leave acceptance unknown, even if a
+            // subsequent connection succeeds. This internal code never crosses IPC.
+            sqlx::Error::Database(database) if database.code().is_some_and(|code|
+                !code.starts_with("08") && !code.starts_with("57")) => operation_error(failure),
+            _ => error("unconfirmed_commit", OPERATION_MESSAGE),
+        }
+    })?;
     Ok(persisted)
 }
 
