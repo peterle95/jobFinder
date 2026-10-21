@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
+import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic, type Report, type Run } from './App';
+import type { GeneratedDocument } from './DocumentAuthoring';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -1242,6 +1243,139 @@ test.each([null, undefined])('unknown legacy report producer stays unknown indep
     evaluation_id: '40', prior_run_id: '41', timeout_ms: null, on_event: {},
   }));
   expect(screen.getByText('Evaluation · Run —')).toBeTruthy();
+});
+
+test('upgraded history composes manual Provider selection, retry, Confirmations and current-draft exports', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'clef-omni', decisionEndpoint: 'https://saved-recipient.example/v1/systemone?tenant=legacy' };
+  const legacyRun: Run = { id: '41', priorRunId: null, lifecycle: 'completed', model: 'legacy-jev',
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const legacyCorrection: Run = { ...legacyRun, id: '42', priorRunId: '41', model: 'jobfinder.local', effort: 'user-confirmation',
+    diagnostics: [{ position: 0, kind: 'confirmations', content: Array.from(new TextEncoder().encode('[{"criterionIndex":0,"verdict":"partially_have"}]')), recordedAt: 'then' }] };
+  const legacyReport: Report = { score: 25, recommendation: 'Weak match', criteria: [
+    { title: 'Rust systems experience', weight: 50, status: 'partially_meets', rationale: 'Confirmed by you.', evidence: [],
+      qualification: { verdict: 'partially_have', source: 'confirmed_by_you' } },
+    { title: 'German B2', weight: 50, status: 'unknown', rationale: 'No evidence.', evidence: [] },
+  ], strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  let currentReport = legacyReport;
+  let reportRunId = '42';
+  let runs = [legacyRun, legacyCorrection];
+  let documents: GeneratedDocument[] = [{ id: '50', kind: 'cv', generatedContent: '# Legacy generated CV', content: '# Legacy saved edits', updatedAt: 'then' }];
+  const evaluation = () => ({ id: '40', posting: 'Legacy Rust posting', lifecycle: 'accepted', acceptedReport: currentReport,
+    reportRunId, createdAt: 'then', snapshots: [], runs, documents });
+  const clipboard = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { ...missing, status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'list_remembered_qualifications') return [{ normalizedStatement: 'rust systems experience', verdict: 'partially_have', updatedAt: 'then' }];
+    if (command === 'list_evaluations') return [{ id: '40', title: 'Legacy Rust posting', lifecycle: 'accepted', createdAt: 'then', score: currentReport.score, recommendation: currentReport.recommendation }];
+    if (command === 'load_evaluation') return evaluation();
+    if (command === 'retry_evaluation') {
+      runs = [...runs, { ...legacyRun, id: '43', priorRunId: '42', purpose: 'evaluation', provider: 'local',
+        endpoint: 'http://127.0.0.1:8080/v1/systemone?tenant=current', model: 'upgrade-current-model' }];
+      return evaluation();
+    }
+    if (command === 'recalculate_evaluation') {
+      reportRunId = '44';
+      currentReport = { ...legacyReport, score: 75, recommendation: 'Good match', uncertainty: [], strengths: ['German B2'],
+        criteria: [legacyReport.criteria[0], { ...legacyReport.criteria[1], status: 'meets', rationale: 'Confirmed by you.',
+          qualification: { source: 'confirmed_by_you', verdict: 'have' } }] };
+      runs = [...runs, { ...legacyCorrection, id: '44', priorRunId: '42', purpose: 'evaluation', provider: 'local', endpoint: 'local',
+        diagnostics: [{ position: 0, kind: 'confirmations', content: Array.from(new TextEncoder().encode('[{"criterionIndex":1,"verdict":"have"}]')), recordedAt: 'now' }] }];
+      return evaluation();
+    }
+    if (command === 'generate_documents') {
+      const { request } = args as { request: { kinds: GeneratedDocument['kind'][]; replaceExisting: boolean } };
+      if (request.kinds.includes('cv') && !request.replaceExisting) throw { code: 'document_exists' };
+      const id = request.replaceExisting ? '46' : '45';
+      runs = [...runs, { ...legacyRun, id, priorRunId: '44', purpose: 'document_generation', provider: 'opencode', endpoint: 'unknown', model: 'document-model' }];
+      const generated = request.kinds.map((kind): GeneratedDocument => ({ id: kind === 'cv' ? '50' : '51', kind,
+        content: `# ${kind} from Run ${id}`, generatedContent: `# ${kind} from Run ${id}`, generationRunId: id, updatedAt: 'now' }));
+      documents = [...documents.filter(document => !request.kinds.includes(document.kind)), ...generated];
+      return generated;
+    }
+    if (command === 'save_generated_document') {
+      const { documentId, content } = args as { documentId: string; content: string };
+      documents = documents.map(document => document.id === documentId ? { ...document, content } : document);
+      return documents.find(document => document.id === documentId);
+    }
+    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Ephemeral tailored CV' }];
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  const view = render(<App />);
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  await waitFor(() => expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('clef-omni'));
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://saved-recipient.example/v1/systemone?tenant=legacy');
+  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'local' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: 'http://127.0.0.1:8080/v1/systemone?tenant=current' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(persisted?.decisionProvider).toBe('local');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  fireEvent.click(await screen.findByRole('button', { name: /Legacy Rust posting.*accepted/ }));
+  await screen.findByDisplayValue('# Legacy saved edits');
+  expect(screen.getByText('Evaluation · Run 42')).toBeTruthy();
+  expect(screen.getByText('Generation Run unavailable for this older document.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await screen.findByRole('heading', { name: 'Run 43' });
+  expect(invoke).toHaveBeenCalledWith('retry_evaluation', { evaluation_id: '40', prior_run_id: '42', timeout_ms: null, on_event: {} });
+  expect(screen.getByText('Evaluation · Run 42')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 25 out of 100' })).toBeTruthy();
+  fireEvent.click(within(screen.getByRole('group', { name: 'Uncertainty: German B2' })).getByRole('button', { name: 'I have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run 44. Your qualifications are remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: '40', prior_run_id: '42', confirmations: [{ criterionIndex: 1, verdict: 'have' }] });
+  expect(screen.getByText('Evaluation · Run 44')).toBeTruthy();
+  expect(within(screen.getByRole('heading', { name: 'Run 44' }).closest('li')!).getByText('recalculates Run 42')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 75 out of 100' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByDisplayValue('# cover_letter from Run 45');
+  await screen.findByRole('heading', { name: 'Run 45' });
+  expect(screen.getByDisplayValue('# Legacy saved edits')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Replace both' }));
+  await screen.findByDisplayValue('# cv from Run 46');
+  await screen.findByRole('heading', { name: 'Run 46' });
+  expect(screen.getAllByText('Generated by Run 46.')).toHaveLength(2);
+  for (const id of ['45', '46']) {
+    const card = screen.getByRole('heading', { name: `Run ${id}` }).closest('li')!;
+    expect(within(card).getByText('uses report from Run 44')).toBeTruthy();
+    expect(within(card).queryByRole('button', { name: /Retry/ })).toBeNull();
+  }
+  expect(screen.getByText('Evaluation · Run 44')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Upgraded saved edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  await screen.findByText(/CV submitted edits saved/);
+  expect(documents.find(document => document.kind === 'cv')).toMatchObject({ content: '# Upgraded saved edit', generatedContent: '# cv from Run 46', generationRunId: '46' });
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newest unsaved export' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
+  await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Newest unsaved export'));
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Newest unsaved export');
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByDisplayValue('# Ephemeral tailored CV');
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Ephemeral tailored CV');
+  expect(screen.queryByRole('button', { name: 'Save CV' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Legacy Rust posting' } });
+  expect(screen.getByDisplayValue('# Newest unsaved export')).toBeTruthy();
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Newest unsaved export');
+  expect(legacyReport.score).toBe(25);
+  view.unmount();
+  window.location.hash = '';
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(0);
 });
 
 test('saved generation and explicit replacement refresh activity while ordinary saves retain provenance', async () => {

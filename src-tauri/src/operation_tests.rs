@@ -81,7 +81,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(Session::default())
         .manage(ActiveOperations::default())
         .invoke_handler(tauri::generate_handler![
-            save_config, start_evaluation, retry_evaluation, cancel_active_evaluation,
+            load_config, save_config, run_diagnostics, start_evaluation, retry_evaluation, cancel_active_evaluation,
             recalculate_evaluation, create_evaluation, persist_run, load_evaluation, list_evaluations,
             remember_qualification, list_remembered_qualifications,
             generate_documents, generate_documents_direct, save_generated_document,
@@ -149,6 +149,13 @@ struct TestDatabase {
 
 impl TestDatabase {
     fn new(fixture: &mut Fixture) -> Option<Self> {
+        let database = Self::unmigrated(fixture)?;
+        let pool = tauri::async_runtime::block_on(storage::connect(&fixture.config)).unwrap();
+        tauri::async_runtime::block_on(pool.close());
+        Some(database)
+    }
+
+    fn unmigrated(fixture: &mut Fixture) -> Option<Self> {
         let Ok(admin_url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
             eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; PostgreSQL operation IPC scenarios were not run.");
             return None;
@@ -170,7 +177,8 @@ impl TestDatabase {
         // This is the existing in-memory credential stand-in, never the user's OS store.
         secrets::set(&secrets::database(&fixture.config), parsed.password().unwrap_or("")).unwrap();
         fixture.save_config();
-        let pool = tauri::async_runtime::block_on(storage::connect(&fixture.config)).unwrap();
+        let pool = tauri::async_runtime::block_on(sqlx::postgres::PgPoolOptions::new().max_connections(5)
+            .connect_with(setup::postgres_options(&fixture.config).unwrap())).unwrap();
         Some(Self { admin, pool, name })
     }
 
@@ -1296,6 +1304,165 @@ fn postgres_commit_failure_rolls_back_first_acceptance_for_start_and_retry() {
 }
 
 #[test]
+fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring() {
+    let mut fixture = Fixture::new();
+    let Some(database) = TestDatabase::unmigrated(&mut fixture) else { return; };
+    // Start with shipped schema/history before Provider provenance was added.
+    // Production load must apply the remaining migration, not a test shortcut.
+    let mut migrations = sqlx::migrate!("./migrations");
+    migrations.migrations = migrations.iter().filter(|migration| migration.version < 202610080010)
+        .cloned().collect::<Vec<_>>().into();
+    tauri::async_runtime::block_on(migrations.run(&database.pool)).unwrap();
+    let previously_applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(&database.pool)).unwrap();
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "CHANGED_CAREER must not replace frozen history").unwrap();
+    let original = json!({"score": 0, "recommendation": "Insufficient evidence", "criteria": [
+        {"title": "Rust systems experience", "weight": 50, "status": "unknown", "rationale": "No evidence.", "evidence": []},
+        {"title": "German B2", "weight": 50, "status": "unknown", "rationale": "No evidence.", "evidence": []}
+    ], "strengths": [], "gaps": [], "uncertainty": ["Rust systems experience", "German B2"],
+        "conflicts": [], "actions": [], "sources": []});
+    let mut corrected = original.clone();
+    corrected["score"] = json!(25);
+    corrected["recommendation"] = json!("Weak match");
+    corrected["criteria"][0]["status"] = json!("partially_meets");
+    corrected["criteria"][0]["qualification"] = json!({"source": "confirmed_by_you", "verdict": "partially_have"});
+    corrected["uncertainty"] = json!(["German B2"]);
+    let (evaluation_id, original_run, corrected_run) = tauri::async_runtime::block_on(async {
+        let mut tx = database.pool.begin().await.unwrap();
+        let id: i64 = sqlx::query_scalar("INSERT INTO evaluations (posting, lifecycle, accepted_report) VALUES ($1, 'accepted', $2) RETURNING id")
+            .bind("Requirements:\nRust systems experience\nGerman B2").bind(sqlx::types::Json(&original)).fetch_one(&mut *tx).await.unwrap();
+        let frozen = b"FROZEN_CAREER Rust systems experience";
+        sqlx::query("INSERT INTO source_snapshots (evaluation_id, position, source_path, content, byte_length) VALUES ($1, 0, $2, $3, $4)")
+            .bind(id).bind(source.to_str().unwrap()).bind(frozen.as_slice()).bind(frozen.len() as i64).execute(&mut *tx).await.unwrap();
+        let run: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, prompt, prompt_version, contract_version, model, effort, lifecycle) VALUES ($1, 'Legacy Evaluation', 'evaluation.jev.v2', 'jobfinder.jev.v1', 'legacy-jev', 'structured-decision', 'completed') RETURNING id")
+            .bind(id).fetch_one(&mut *tx).await.unwrap();
+        let correction: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, effort, lifecycle) VALUES ($1, $2, 'Legacy Confirmation', 'evaluation.jev.v2', 'jobfinder.jev.v1', 'jobfinder.local', 'user-confirmation', 'completed') RETURNING id")
+            .bind(id).bind(run).fetch_one(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)")
+            .bind(id).bind(correction).bind(sqlx::types::Json(&corrected)).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO diagnostics (evaluation_id, run_id, position, kind, content) VALUES ($1, $2, 0, 'confirmations', $3)")
+            .bind(id).bind(correction).bind(br#"[{"criterionIndex":0,"verdict":"partially_have"}]"#.as_slice()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, 'cv', '# Legacy generated CV', '# Legacy saved edits')")
+            .bind(id).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ('rust systems experience', 'partially_have')")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE evaluations SET inputs_sealed = TRUE WHERE id = $1").bind(id).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        (id.to_string(), run.to_string(), correction.to_string())
+    });
+    // A pre-refactor saved selection/custom recipient is loaded, not replaced by defaults.
+    let mut legacy_config = serde_json::to_value(&fixture.config).unwrap();
+    legacy_config["decisionProvider"] = json!("clef-omni");
+    legacy_config["decisionEndpoint"] = json!("https://saved-recipient.example/v1/systemone?tenant=legacy");
+    legacy_config.as_object_mut().unwrap().remove("communityConsentEndpoint");
+    let config_path = fixture._root.path().join("app/config.json");
+    let config_bytes = serde_json::to_vec(&legacy_config).unwrap();
+    std::fs::write(&config_path, &config_bytes).unwrap();
+    let config = fixture.call("load_config", json!({})).unwrap();
+    assert_eq!(config["diagnostic"]["status"], "ready");
+    for field in ["decisionProvider", "decisionEndpoint", "dbName", "repository"] {
+        assert_eq!(config["config"][field], legacy_config[field]);
+    }
+    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap();
+    assert_eq!(loaded["acceptedReport"], corrected);
+    assert_eq!(loaded["reportRunId"], corrected_run);
+    assert!(loaded["documents"][0]["generationRunId"].is_null());
+    for run in loaded["runs"].as_array().unwrap() {
+        assert_eq!(run["purpose"], "evaluation");
+        assert_eq!(run["provider"], "jev", "migration defaults do not reinterpret historical recipients");
+        assert!(run["durationMs"].is_null() && run["stageTimings"].is_null());
+    }
+    assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes, "reading v2 settings must not rewrite them");
+    // Migration checksums/history are infrastructure assertions; all workflow reads use IPC.
+    let applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(&database.pool)).unwrap();
+    assert_eq!(applied.len(), 10);
+    assert_eq!(&applied[..9], previously_applied.as_slice(), "upgrade must retain applied migration checksums");
+    assert_eq!(applied[9].0, 202610080010);
+
+    // Manually switch and save the current Provider; retry must use frozen bytes.
+    std::env::remove_var("JOBFINDER_FAKE_JEV");
+    let (endpoint, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("upgrade-current-model"));
+    fixture.config.decision_provider = "local".into();
+    fixture.config.decision_endpoint = format!("{endpoint}?tenant=upgrade");
+    fixture.save_config();
+    let retried = fixture.call("retry_evaluation", retry(&loaded)).unwrap();
+    let terminal = assert_terminal_record(&fixture, &retried, "completed", "completed");
+    assert_ne!(terminal["report"], corrected);
+    for field in ["posting", "snapshots", "acceptedReport", "reportRunId", "documents"] {
+        assert_eq!(retried[field], loaded[field]);
+    }
+    assert_eq!(&retried["runs"].as_array().unwrap()[..2], loaded["runs"].as_array().unwrap());
+    let current = &retried["runs"][2];
+    assert_eq!(current["purpose"], "evaluation");
+    assert_eq!(current["priorRunId"], corrected_run);
+    assert_eq!(current["provider"], "local");
+    assert_eq!(current["endpoint"], fixture.config.decision_endpoint);
+    assert_eq!(current["model"], "upgrade-current-model");
+    let requests = tauri::async_runtime::block_on(server).unwrap();
+    assert!(requests.iter().all(|request| request.starts_with("POST /v1/systemone?tenant=upgrade ") && !request.contains("CHANGED_CAREER")));
+    assert!(requests.iter().any(|request| request.contains("FROZEN_CAREER")));
+    std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
+    let failed = fixture.call("retry_evaluation", retry(&retried)).unwrap();
+    assert_terminal_record(&fixture, &failed, "failed", "unavailable");
+    assert_eq!(failed["acceptedReport"], corrected);
+    assert_eq!(failed["reportRunId"], corrected_run);
+
+    let recalculated = fixture.call("recalculate_evaluation", recalculate(&failed,
+        json!([{"criterionIndex": 1, "verdict": "have"}]))).unwrap();
+    assert_eq!(recalculated["acceptedReport"]["score"], 75);
+    assert_eq!(recalculated["acceptedReport"]["criteria"][0]["qualification"]["verdict"], "partially_have");
+    let producer = &recalculated["runs"][4];
+    assert_eq!(producer["id"], recalculated["reportRunId"]);
+    assert_eq!(producer["priorRunId"], corrected_run);
+    assert_eq!(producer["purpose"], "evaluation");
+    assert_eq!(producer["effort"], "user-confirmation");
+    let letter = fixture.call("generate_documents", json!({"request": {
+        "evaluationId": evaluation_id, "kinds": ["cover_letter"], "replaceExisting": false,
+    }})).unwrap();
+    assert!(!letter[0]["generationRunId"].is_null());
+    assert_eq!(fixture.call("generate_documents", generate(&loaded, false)).unwrap_err()["code"], "document_exists");
+    let mut replacement = generate(&loaded, true);
+    replacement["request"]["kinds"] = json!(["cv", "cover_letter"]);
+    let replaced = fixture.call("generate_documents", replacement).unwrap();
+    assert_eq!(replaced[0]["generationRunId"], replaced[1]["generationRunId"]);
+    assert_ne!(replaced[0]["generationRunId"], letter[0]["generationRunId"]);
+    let cv = replaced.as_array().unwrap().iter().find(|document| document["kind"] == "cv").unwrap();
+    assert_eq!(cv["id"], loaded["documents"][0]["id"]);
+    let edited = fixture.call("save_generated_document", json!({"evaluationId": evaluation_id,
+        "documentId": cv["id"], "content": "# Upgraded saved edit"})).unwrap();
+    assert_eq!(edited["generationRunId"], cv["generationRunId"]);
+    assert_eq!(edited["generatedContent"], cv["generatedContent"]);
+    let final_state = fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap();
+    assert_eq!(final_state["acceptedReport"], recalculated["acceptedReport"]);
+    assert_eq!(final_state["reportRunId"], producer["id"]);
+    assert_eq!(final_state["documents"].as_array().unwrap().iter().find(|document| document["kind"] == "cv").unwrap(), &edited);
+    for run in &final_state["runs"].as_array().unwrap()[5..] {
+        assert_eq!(run["purpose"], "document_generation");
+        assert_eq!(run["priorRunId"], producer["id"]);
+        assert_eq!(run["provider"], "opencode");
+        assert_eq!(fixture.call("retry_evaluation", json!({"evaluation_id": evaluation_id,
+            "prior_run_id": run["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})).unwrap_err()["code"], "conflict");
+    }
+    // The existing public sealed-report reader also retains both old versions.
+    for (run, expected) in [(&original_run, &original), (&corrected_run, &corrected)] {
+        assert_eq!(tauri::async_runtime::block_on(storage::load_run_report(&database.pool, &evaluation_id, run)).unwrap().as_ref(), Some(expected));
+    }
+    let restarted = app(fixture._root.path());
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
+    assert_eq!(session_tests::call(&window, "load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap(), final_state);
+    assert_eq!(tauri::async_runtime::block_on(sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(&database.pool)).unwrap(), applied, "repeated production connections must not rewrite migration history");
+    // A checksum mismatch must block storage, not silently enter Session mode or repair metadata.
+    database.sql("UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = 202610080010");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap_err()["code"], "migration");
+    tauri::async_runtime::block_on(sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 202610080010")
+        .bind(&applied[9].1).execute(&database.pool)).unwrap();
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap(), final_state);
+}
+
+#[test]
 fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
     let mut fixture = Fixture::new();
     let Some(database) = TestDatabase::new(&mut fixture) else { return; };
@@ -1632,24 +1799,47 @@ fn postgres_generation_outage_returns_no_acceptance_or_retained_history_claim() 
 #[test]
 fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     let mut fixture = Fixture::new();
-    let accepted = fixture.call("start_evaluation", submit()).unwrap();
+    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let connected = fixture.config.clone();
+    let durable = fixture.call("start_evaluation", submit()).unwrap();
+    fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": "have"})).unwrap();
+    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    fixture.config.db_port = 1;
+    fixture.save_config();
+    let session = fixture.call("start_evaluation", submit()).unwrap();
+    assert!(session["id"].as_str().unwrap().starts_with("session-"));
+    assert_eq!(session["acceptedReport"]["score"], 0, "fallback must not reuse durable qualifications");
+    let accepted = fixture.call("recalculate_evaluation", recalculate(&session,
+        json!([{"criterionIndex": 0, "verdict": "partially_have"}]))).unwrap();
+    assert_eq!(accepted["acceptedReport"]["score"], 50);
+    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
+    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
+    assert_eq!(fixture.call("start_evaluation", submit()).unwrap()["acceptedReport"]["score"], 0,
+        "Session Confirmations must not become reusable qualifications");
+    let disk = session_tests::disk(fixture._root.path());
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(session_tests::disk(fixture._root.path()), disk, "direct drafts and Session data stay off disk");
     fixture.take_events();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
     gate.wait();
-    let Some(_database) = TestDatabase::new(&mut fixture) else {
-        gate.open();
-        operation.join().unwrap().unwrap();
-        return;
-    };
-    // Resolving the now-connected storage through IPC discards Session data.
+    fixture.config = connected;
+    fixture.save_config();
+    // The production readiness command discards Session work while retry is in flight.
+    let checks = fixture.call("run_diagnostics", json!({})).unwrap();
+    assert!(checks.as_array().unwrap().iter().any(|check| check["id"] == "migrations" && check["status"] == "ready"));
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]), "Session work must not migrate on connect");
-    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
+    let history = fixture.call("list_evaluations", json!({})).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 1, "Session work must not migrate on connect");
+    assert_eq!(history[0]["id"], durable["id"]);
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": durable["id"]})).unwrap(), durable);
+    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
     gate.open();
     assert_eq!(operation.join().unwrap().unwrap_err()["code"], "not_found");
     assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"),
         "a discarded Session cannot announce a retained terminal result");
+    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": durable["id"]})).unwrap(), durable);
     fixture.config.db_port = 1;
     fixture.save_config();
     assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");

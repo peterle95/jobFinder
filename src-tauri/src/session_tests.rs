@@ -89,6 +89,73 @@ fn saved_provider_defaults_never_inherit_the_jev_recipient() {
 }
 
 #[test]
+fn pre_refactor_configuration_preserves_selections_without_granting_community_consent() {
+    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+    for (provider, endpoint) in [
+        (None, None),
+        (Some("jev"), Some("https://jev.example/v1/systemone?tenant=legacy")),
+        (Some("clef-flash"), Some("https://clef.example/v1/systemone")),
+        (Some("clef-omni"), Some("https://omni.example/v1/systemone")),
+        (Some("local"), Some("http://localhost:8080/v1/systemone?tenant=legacy")),
+        (Some("custom"), Some("https://gateway.example/v1/systemone?api-version=2026")),
+        (Some("laya"), Some("https://community.example/v1/systemone")),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = setup::tests::fixture(root.path());
+        let app = app(root.path());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let mut legacy = serde_json::to_value(&config).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("communityConsentEndpoint");
+        if let Some(provider) = provider {
+            fields.insert("decisionProvider".into(), json!(provider));
+            fields.insert("decisionEndpoint".into(), json!(endpoint.unwrap()));
+            if provider == "laya" { fields.insert("communityConsentEndpoint".into(), json!(endpoint)); }
+        } else {
+            // The original eight-key shape migrates its passwordless config once.
+            for field in ["schemaVersion", "careerMaterialPaths", "decisionProvider", "decisionEndpoint"] { fields.remove(field); }
+            fields.insert("passwordEnv".into(), json!(""));
+        }
+        let path = root.path().join("app/config.json");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = call(&window, "load_config", json!({})).unwrap();
+        assert_eq!(loaded["diagnostic"]["status"], "ready");
+        assert_eq!(loaded["config"]["schemaVersion"], 2);
+        assert_eq!(loaded["config"]["decisionProvider"], provider.unwrap_or("jev"));
+        assert_eq!(loaded["config"]["decisionEndpoint"], endpoint.unwrap_or("https://api.typesafe.ai/v1/systemone"));
+        for field in ["repository", "workingDirectory", "dbHost", "dbPort", "dbName", "dbUser"] {
+            assert_eq!(loaded["config"][field], legacy[field]);
+        }
+        assert!(loaded["config"].get("passwordEnv").is_none());
+        if provider.is_none() {
+            assert_eq!(std::fs::read(path.with_extension("json.bak")).unwrap(), bytes);
+        } else {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "v2 compatibility does not rewrite saved settings");
+        }
+        if provider == Some("laya") {
+            for consent in [Value::Null, json!("https://old-community.example/v1/systemone")] {
+                legacy["communityConsentEndpoint"] = consent;
+                let bytes = serde_json::to_vec(&legacy).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                let rejected = call(&window, "load_config", json!({})).unwrap();
+                assert!(rejected["config"].is_null());
+                assert_eq!(rejected["diagnostic"]["status"], "invalid");
+                assert_eq!(rejected["diagnostic"]["message"], "Accept the community stored-data warning in Settings for this exact endpoint before checking or evaluating.");
+                let checks = call(&window, "run_diagnostics", json!({})).unwrap();
+                assert!(checks.as_array().unwrap().iter().all(|check| check["id"] != "jev" && check["id"] != "laya"));
+                assert_eq!(call(&window, "start_evaluation", json!({"posting": "Rust experience", "paths": [],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:1"})).unwrap_err()["code"], "configuration");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+}
+
+#[test]
 fn credential_bearing_endpoint_urls_are_rejected_at_configuration_and_request_boundaries() {
     let root = tempfile::tempdir().unwrap();
     let mut config = setup::tests::fixture(root.path());
