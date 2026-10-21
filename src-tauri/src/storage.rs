@@ -983,11 +983,11 @@ pub(crate) async fn persist_generated_documents(
         .execute(&mut *transaction).await.map_err(operation_error)?;
     transaction.commit().await.map_err(|failure| {
         match &failure {
-            // A server-reported rejection confirms rollback. Connection/shutdown
-            // errors and missing responses leave acceptance unknown, even if a
-            // subsequent connection succeeds. This internal code never crosses IPC.
+            // A server-reported rejection, including query_canceled (57014),
+            // confirms rollback. Connection/shutdown errors and missing responses
+            // leave acceptance unknown. This internal code never crosses IPC.
             sqlx::Error::Database(database) if database.code().is_some_and(|code|
-                !code.starts_with("08") && !code.starts_with("57")) => operation_error(failure),
+                !code.starts_with("08") && (!code.starts_with("57") || code == "57014")) => operation_error(failure),
             _ => error("unconfirmed_commit", OPERATION_MESSAGE),
         }
     })?;

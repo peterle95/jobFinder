@@ -744,6 +744,9 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
              "DROP TRIGGER reject_test_generation_commit ON runs; DROP FUNCTION reject_test_generation_commit()", false),
             ("CREATE FUNCTION reject_test_success_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE successful COMMIT failure'; END $$; CREATE CONSTRAINT TRIGGER reject_test_success_commit AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.purpose = 'document_generation' AND NEW.lifecycle = 'completed') EXECUTE FUNCTION reject_test_success_commit()",
              "DROP TRIGGER reject_test_success_commit ON runs; DROP FUNCTION reject_test_success_commit()", true),
+            // query_canceled is a confirmed COMMIT rollback, not a lost response.
+            ("CREATE FUNCTION cancel_test_success_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57014', MESSAGE = 'PRIVATE cancellation during COMMIT'; END $$; CREATE CONSTRAINT TRIGGER cancel_test_success_commit AFTER INSERT ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.purpose = 'document_generation' AND NEW.lifecycle = 'completed') EXECUTE FUNCTION cancel_test_success_commit()",
+             "DROP TRIGGER cancel_test_success_commit ON runs; DROP FUNCTION cancel_test_success_commit()", true),
         ] {
             let prior = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
             database.sql(install);
