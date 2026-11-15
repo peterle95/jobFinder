@@ -68,6 +68,7 @@ fn saved_provider_defaults_never_inherit_the_jev_recipient() {
     let app = app(root.path());
     let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
     for (provider, endpoint) in [
+        ("gemini", "https://generativelanguage.googleapis.com/v1beta/decisions"),
         ("jev", "https://api.typesafe.ai/v1/systemone"),
         ("clef-flash", "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash"),
         ("clef-omni", "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni"),
@@ -124,8 +125,8 @@ fn pre_refactor_configuration_preserves_selections_without_granting_community_co
         let loaded = call(&window, "load_config", json!({})).unwrap();
         assert_eq!(loaded["diagnostic"]["status"], "ready");
         assert_eq!(loaded["config"]["schemaVersion"], 2);
-        assert_eq!(loaded["config"]["decisionProvider"], provider.unwrap_or("jev"));
-        assert_eq!(loaded["config"]["decisionEndpoint"], endpoint.unwrap_or("https://api.typesafe.ai/v1/systemone"));
+        assert_eq!(loaded["config"]["decisionProvider"], provider.unwrap_or("gemini"));
+        assert_eq!(loaded["config"]["decisionEndpoint"], endpoint.unwrap_or("https://generativelanguage.googleapis.com/v1beta/decisions"));
         for field in ["repository", "workingDirectory", "dbHost", "dbPort", "dbName", "dbUser"] {
             assert_eq!(loaded["config"][field], legacy[field]);
         }
@@ -528,7 +529,7 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     std::env::remove_var("JOBFINDER_FAKE_JEV");
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
     let checks = call(&window, "run_diagnostics", json!({})).unwrap();
-    for id in ["jev", "postgres", "opencode"] {
+    for id in ["gemini", "postgres", "opencode"] {
         assert_eq!(
             checks
                 .as_array()

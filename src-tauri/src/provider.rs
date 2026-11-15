@@ -6,6 +6,9 @@ use std::time::Duration;
 
 pub const DECISION_PROVIDER_JEV: &str = "jev";
 pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
+pub const DECISION_PROVIDER_GEMINI: &str = "gemini";
+pub const DECISION_ENDPOINT_GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+pub const DECISION_MODEL_GEMINI: &str = "gemini-decision-1";
 pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 pub const DECISION_ENDPOINT_CLEF: &str =
     "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
@@ -17,11 +20,12 @@ pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemon
 pub const DECISION_PROVIDER_LOCAL: &str = "local";
 pub const DECISION_ENDPOINT_LOCAL: &str = "http://127.0.0.1:8080/v1/systemone";
 
-pub(crate) fn default_decision_provider() -> String { DECISION_PROVIDER_JEV.into() }
-pub(crate) fn default_decision_endpoint() -> String { DECISION_ENDPOINT_JEV.into() }
+pub(crate) fn default_decision_provider() -> String { DECISION_PROVIDER_GEMINI.into() }
+pub(crate) fn default_decision_endpoint() -> String { DECISION_ENDPOINT_GEMINI.into() }
 
 fn default_endpoint(provider: &str) -> &'static str {
     match provider {
+        DECISION_PROVIDER_GEMINI => DECISION_ENDPOINT_GEMINI,
         DECISION_PROVIDER_JEV => DECISION_ENDPOINT_JEV,
         DECISION_PROVIDER_CLEF => DECISION_ENDPOINT_CLEF,
         DECISION_PROVIDER_CLEF_OMNI => DECISION_ENDPOINT_CLEF_OMNI,
@@ -129,6 +133,7 @@ fn account_setup_required(endpoint: &str) -> bool {
 
 pub(crate) fn credential_account(provider: &str) -> Option<&'static str> {
     match provider {
+        DECISION_PROVIDER_GEMINI => Some(crate::secrets::GEMINI),
         DECISION_PROVIDER_JEV => Some(crate::secrets::JEV),
         DECISION_PROVIDER_CLEF | DECISION_PROVIDER_CLEF_OMNI => Some(crate::secrets::CLEF),
         _ => None,
@@ -137,6 +142,7 @@ pub(crate) fn credential_account(provider: &str) -> Option<&'static str> {
 
 fn resolve_key(provider: &str) -> Result<String, PolicyError> {
     let result = match credential_account(provider) {
+        Some(crate::secrets::GEMINI) => crate::secrets::gemini(),
         Some(crate::secrets::JEV) => crate::secrets::jev(),
         Some(crate::secrets::CLEF) => crate::secrets::clef(),
         // Community, local and custom endpoints carry no managed secret.
@@ -148,6 +154,8 @@ fn resolve_key(provider: &str) -> Result<String, PolicyError> {
 
 fn credential_error(provider: &str, code: &'static str) -> PolicyError {
     let message = match (provider, code) {
+        (DECISION_PROVIDER_GEMINI, "missing_key") => "Enter your Gemini API key in setup. Create one in Google AI Studio; it is saved in the OS credential manager, never in config.json.",
+        (DECISION_PROVIDER_GEMINI, _) => "Unlock the OS credential manager and retry the Gemini check.",
         (DECISION_PROVIDER_JEV, "missing_key") => "Enter your Jev API key in setup. It is saved in the OS credential manager; OpenCode is optional for documents.",
         (DECISION_PROVIDER_CLEF_OMNI, "missing_key") => "Enter your clef-omni key in setup (same Cloudflare API token as clef-flash). It is saved in the OS credential manager; the free tier needs no card.",
         (_, "missing_key") => "Enter your clef-flash key in setup. It is saved in the OS credential manager; the free tier needs no card.",
@@ -180,6 +188,7 @@ pub(crate) fn save_key(provider: &str, key: &str) -> Diagnostic {
 pub(crate) fn provider_id(provider: &str) -> &'static str {
     let provider = if provider.trim().is_empty() { DECISION_PROVIDER_JEV } else { provider };
     match provider {
+        DECISION_PROVIDER_GEMINI => "gemini",
         DECISION_PROVIDER_JEV => "jev",
         DECISION_PROVIDER_CLEF => "clef-flash",
         DECISION_PROVIDER_CLEF_OMNI => "clef-omni",
@@ -198,8 +207,18 @@ pub(crate) fn native_cloudflare_model(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// The native Workers AI route selects its wire envelope/model. Compatible
-/// custom endpoints retain the System One contract, regardless of their label.
+#[derive(Clone, Copy)]
+pub(crate) enum Wire { SystemOne, Cloudflare(&'static str), Gemini }
+
+/// Selected wire envelope. Gemini selects its own envelope by Provider because
+/// its endpoint has no account-specific placeholder; the native Workers AI route
+/// selects by path; compatible custom endpoints keep the System One contract.
+pub(crate) fn wire(provider: &str, endpoint: &str) -> Wire {
+    if provider == DECISION_PROVIDER_GEMINI { Wire::Gemini }
+    else if let Some(model) = wire_model(endpoint) { Wire::Cloudflare(model) }
+    else { Wire::SystemOne }
+}
+
 pub(crate) fn wire_model(endpoint: &str) -> Option<&'static str> {
     url::Url::parse(endpoint).ok().and_then(|url|
         ["clef-flash", "clef-omni"].into_iter().find(|model|
@@ -242,17 +261,20 @@ pub(crate) fn redacted_response(bytes: Vec<u8>, key: &str) -> Vec<u8> {
 pub(crate) fn readiness_result(provider: &str, result: Result<(), &'static str>) -> Diagnostic {
     let id = provider_id(provider);
     match (provider, result) {
+        (DECISION_PROVIDER_GEMINI, Ok(())) => Diagnostic { id, status: "ready", message: "Gemini Decision 1 authenticated successfully. Hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping." },
         (DECISION_PROVIDER_JEV, Ok(())) => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
         (DECISION_PROVIDER_LAYA, Ok(())) => Diagnostic { id, status: "ready", message: "laya community endpoint answered the connection check. Community endpoint: selected career text and retrieved saved statements leave the device; requests may be stored and are rate-limited per IP." },
         (DECISION_PROVIDER_LOCAL, Ok(())) => Diagnostic { id, status: "ready", message: "Local sidecar is ready. Career Materials stay on this device; no career text leaves the machine." },
         (DECISION_PROVIDER_CLEF_OMNI, Ok(())) => Diagnostic { id, status: "ready", message: "clef-omni authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         (DECISION_PROVIDER_CLEF, Ok(())) => Diagnostic { id, status: "ready", message: "clef-flash authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
         (_, Ok(())) => Diagnostic { id, status: "ready", message: "The configured decision engine answered the connection check. Evaluation sends selected career text to this recipient." },
+        (DECISION_PROVIDER_GEMINI, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "Gemini rejected the saved key. Replace it in setup; the key and server response are withheld." },
         (DECISION_PROVIDER_JEV, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "Jev rejected the saved key. Replace it in setup; the key and server response are withheld." },
         (DECISION_PROVIDER_LAYA, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "laya community endpoint rejected the connection check. Verify the community endpoint URL; requests are rate-limited per IP." },
         (DECISION_PROVIDER_CLEF_OMNI, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "clef-omni rejected the saved key. Replace it in setup; the key and server response are withheld." },
         (DECISION_PROVIDER_CLEF, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "clef-flash rejected the saved key. Replace it in setup; the key and server response are withheld." },
         (_, Err("invalid_key")) => Diagnostic { id, status: "invalid", message: "The configured decision engine rejected the connection check. Verify its endpoint; server details are withheld." },
+        (DECISION_PROVIDER_GEMINI, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "Gemini returned an incompatible structured contract. Check the supported Decisions API contract before retrying." },
         (DECISION_PROVIDER_JEV, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "Jev returned an incompatible structured contract. Check the supported API contract before retrying." },
         (DECISION_PROVIDER_LAYA, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "laya returned an incompatible structured contract. Check the supported API contract before retrying." },
         (DECISION_PROVIDER_LOCAL, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "The local sidecar returned an incompatible structured contract. Use a sidecar exposing the SystemOne shape before retrying." },
@@ -260,8 +282,10 @@ pub(crate) fn readiness_result(provider: &str, result: Result<(), &'static str>)
         (DECISION_PROVIDER_CLEF, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "clef-flash returned an incompatible structured contract. Check the supported API contract before retrying." },
         (_, Err("invalid_request" | "malformed_output" | "incomplete_output")) => Diagnostic { id, status: "invalid", message: "The configured decision engine returned an incompatible structured contract. Check the supported API contract before retrying." },
         (DECISION_PROVIDER_CLEF | DECISION_PROVIDER_CLEF_OMNI, Err("quota_exhausted")) => Diagnostic { id, status: "unavailable", message: "clef daily free allocation is spent (10,000 Neurons/day). Retry after the daily reset at 00:00 UTC; jobFinder will recheck automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
+        (DECISION_PROVIDER_GEMINI, Err("quota_exhausted")) => Diagnostic { id, status: "unavailable", message: "Gemini's daily request allowance for this key's project is spent. Retry after the daily reset at midnight Pacific time; jobFinder rechecks automatically while the window is visible. Or switch Provider: Evaluations stay retryable with frozen inputs." },
         (DECISION_PROVIDER_JEV, Err("payment_required")) => Diagnostic { id, status: "unavailable", message: "TypeSafe requires payment or available API credits (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider to the free-tier hosted option in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
         (_, Err("payment_required")) => Diagnostic { id, status: "unavailable", message: "The decision engine reported payment required (HTTP 402). Check billing/credits for the saved key's account, or switch the decision-engine Provider in Settings — frozen posting and snapshots are preserved for retry. jobFinder will recheck automatically while the window is visible." },
+        (DECISION_PROVIDER_GEMINI, Err(_)) => Diagnostic { id, status: "unavailable", message: "Gemini Decision 1 is unavailable or its bounded check failed. Check connectivity; jobFinder rechecks automatically while the window is visible." },
         (DECISION_PROVIDER_JEV, Err(_)) => Diagnostic { id, status: "unavailable", message: "Jev is unavailable or its bounded check failed. Check connectivity and retry after rate limits or service recovery." },
         (DECISION_PROVIDER_LAYA, Err(_)) => Diagnostic { id, status: "unavailable", message: "laya is unavailable or its bounded check failed. Check connectivity; community requests are rate-limited per IP and jobFinder will recheck automatically while the window is visible." },
         (DECISION_PROVIDER_LOCAL, Err(_)) => Diagnostic { id, status: "unavailable", message: "The local sidecar is unavailable. Start llama-server with Julia-1 using the download and launch instructions in Settings, and keep it running. Expected default endpoint: http://127.0.0.1:8080/v1/systemone; if you changed the port, verify the saved localhost endpoint. Select Check saved settings after startup; Evaluation start stays blocked until readiness recovers. jobFinder rechecks automatically while the window is visible." },
@@ -310,6 +334,7 @@ pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
 #[allow(dead_code)]
 pub fn provider_privacy(provider: &str) -> &'static str {
     match provider {
+        DECISION_PROVIDER_GEMINI => "Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.",
         DECISION_PROVIDER_JEV => "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.",
         DECISION_PROVIDER_CLEF | DECISION_PROVIDER_CLEF_OMNI => "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.",
         DECISION_PROVIDER_LAYA => "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.",

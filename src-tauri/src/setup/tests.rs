@@ -36,16 +36,16 @@ pub(crate) fn junction(link: &Path, target: &Path) {
 }
 
 #[test]
-fn new_users_start_on_jev_without_an_account_placeholder() {
+fn new_users_start_on_gemini_without_an_account_placeholder() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
     let defaults = store.defaults();
-    assert_eq!(defaults.decision_provider, super::DECISION_PROVIDER_JEV);
-    assert_eq!(defaults.decision_endpoint, super::DECISION_ENDPOINT_JEV);
+    assert_eq!(defaults.decision_provider, super::DECISION_PROVIDER_GEMINI);
+    assert_eq!(defaults.decision_endpoint, super::DECISION_ENDPOINT_GEMINI);
     assert!(!defaults.decision_endpoint.contains("ACCOUNT_ID"));
     assert!(super::provider_privacy(&defaults.decision_provider).contains("leave the device"));
-    // Saved Jev configurations keep working unchanged.
-    assert_eq!(super::default_decision_provider(), "jev");
+    // Saved provider selections keep working unchanged.
+    assert_eq!(super::default_decision_provider(), "gemini");
 }
 
 #[test]
@@ -81,16 +81,16 @@ fn https_and_loopback_http_endpoints_remain_supported() {
 }
 
 #[test]
-fn decision_engine_transport_defaults_to_jev_alongside_the_hardcoded_path() {
+fn decision_engine_transport_defaults_to_gemini_alongside_the_hardcoded_path() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
     let config = fixture(temp.path());
     assert_eq!(store.save(&config).status, "ready");
     let saved = serde_json::to_value(store.load().config.unwrap()).unwrap();
-    assert_eq!(saved["decisionProvider"], serde_json::json!("jev"));
+    assert_eq!(saved["decisionProvider"], serde_json::json!("gemini"));
     assert_eq!(
         saved["decisionEndpoint"],
-        serde_json::json!("https://api.typesafe.ai/v1/systemone")
+        serde_json::json!("https://generativelanguage.googleapis.com/v1beta/decisions")
     );
 }
 

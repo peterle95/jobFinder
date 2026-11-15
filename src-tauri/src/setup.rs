@@ -3,6 +3,7 @@ use sqlx::{postgres::PgConnectOptions, Connection, Executor, PgConnection};
 #[cfg(test)]
 pub(crate) use crate::provider::{DECISION_PROVIDER_JEV, DECISION_ENDPOINT_JEV,
     DECISION_PROVIDER_CLEF, DECISION_ENDPOINT_CLEF, DECISION_PROVIDER_CLEF_OMNI,
+    DECISION_PROVIDER_GEMINI, DECISION_ENDPOINT_GEMINI,
     DECISION_PROVIDER_LAYA, DECISION_ENDPOINT_LAYA, DECISION_PROVIDER_LOCAL, DECISION_ENDPOINT_LOCAL, provider_privacy};
 use crate::provider::{default_decision_provider, default_decision_endpoint, Transport};
 use std::{
@@ -266,8 +267,8 @@ fn validate_database(config: &Config) -> Result<(), Diagnostic> {
 
 impl Store {
     pub fn defaults(&self) -> Config {
-        // Use the configured Jev service until the user explicitly sets up
-        // another Provider. Clef's account-specific URL is only a template.
+        // New installations start on Gemini Decision 1; saved selections are kept.
+        // Clef's account-specific URL is only a template.
         Config {
             schema_version: 2,
             repository: String::new(),

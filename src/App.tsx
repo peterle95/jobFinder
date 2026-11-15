@@ -66,16 +66,18 @@ type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { 
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
-  decisionProvider: 'jev',
-  decisionEndpoint: 'https://api.typesafe.ai/v1/systemone',
+  decisionProvider: 'gemini',
+  decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
 };
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
+const jevEndpointDefault = 'https://api.typesafe.ai/v1/systemone';
 const layaEndpoint = 'https://api.laya.community/v1/systemone';
 const localEndpointDefault = 'http://127.0.0.1:8080/v1/systemone';
 const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
 const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
+  gemini: 'Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.',
   jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
   'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
@@ -85,6 +87,10 @@ const providerPrivacy: Record<string, string> = {
 const clefEndpointFor = (provider?: string) =>
   provider === 'clef-omni' ? clefOmniEndpointTemplate : clefEndpointTemplate;
 const isClefProvider = (provider?: string) => provider === 'clef-flash' || provider === 'clef-omni';
+// Each selectable Provider keeps its own default recipient.
+const providerEndpointDefault = (provider?: string) =>
+  provider === 'local' ? localEndpointDefault : isClefProvider(provider) ? clefEndpointFor(provider)
+  : provider === 'laya' ? layaEndpoint : provider === 'jev' ? jevEndpointDefault : defaults.decisionEndpoint;
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
 const isCommunityEndpoint = (endpoint?: string) => {
@@ -328,7 +334,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         decisionEndpoint: value === previous.decisionProvider ? previous.decisionEndpoint
           : savedConfig?.decisionProvider === value ? savedConfig.decisionEndpoint
           : value === 'local' ? localEndpointDefault
-          : isClefProvider(value) ? clefEndpointFor(value) : defaults.decisionEndpoint }));
+          : providerEndpointDefault(value) }));
     }
   }
 
@@ -376,7 +382,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       if (decisionKey && config.decisionProvider !== 'local') {
         const secret = decisionKey;
         setDecisionKey('');
-        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'jev', key: secret });
+        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'gemini', key: secret });
         if (result.status !== 'ready') { setNotice(result.message); return; }
       }
       const result = await invoke<Diagnostic>('save_config', { config });
@@ -471,8 +477,9 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
               <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="6" width="12" height="12" rx="3" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /><rect x="10" y="10" width="4" height="4" rx="1" /></svg></span>Decision engine
             </legend>
-              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'jev'}
+              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'gemini'}
                 onChange={event => pickProvider(event.target.value)}>
+                <option value="gemini">gemini-decision-1 (Google AI Studio)</option>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="clef-omni">clef-omni (free-tier hosted, larger)</option>
                 <option value="jev">jev (paid legacy)</option>
@@ -493,7 +500,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
               </>}
               {isClefProvider(config.decisionProvider) && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
-              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : isClefProvider(config.decisionProvider) ? clefEndpointFor(config.decisionProvider) : defaults.decisionEndpoint}
+              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={providerEndpointDefault(config.decisionProvider)}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
               <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
@@ -536,7 +543,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', gemini: 'Gemini Decision 1 (Google AI Studio)', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -639,7 +646,7 @@ function EvaluationApp() {
   const historyDeletion = useRef(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const desktop = isTauri();
-  const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
+  const engineReady = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const postgresReady = storageReady(diagnostics);
   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
@@ -758,7 +765,7 @@ function EvaluationApp() {
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
     };
-    const retry = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
+    const retry = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -889,7 +896,7 @@ function EvaluationApp() {
     </div>;
   }
 
-   const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
+   const billingSwitch = diagnostics.find(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
    const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
   const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);

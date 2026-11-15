@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import { useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
 
@@ -30,16 +30,48 @@ function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust eng
 beforeEach(() => vi.mocked(invoke).mockImplementation(async () => { throw new Error('Unexpected command'); }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
+test.each(['saved', 'direct'] as const)('%s authoring previews and exports a cover letter without a CV', async origin => {
+  vi.mocked(invoke).mockResolvedValue([{ kind: 'cover_letter', content: savedLetter.content }]);
+  const printedSheets: (string | null)[][] = [];
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {
+    printedSheets.push(Array.from(document.querySelectorAll('.document-print-sheet'), sheet => sheet.textContent));
+  });
+  render(<AuthoringDesk saved={origin === 'saved'} documents={[savedLetter]} />);
+  if (origin === 'direct') {
+    fireEvent.click(screen.getByRole('button', { name: 'Generate tailored cover letter' }));
+    await screen.findByDisplayValue(savedLetter.content);
+  }
+  const editor = screen.getByLabelText(origin === 'saved' ? 'cover letter' : 'Tailored cover letter');
+  fireEvent.change(editor, { target: { value: '# Unsaved cover letter' } });
+  expect(screen.getByRole('region', { name: 'cover letter page preview' }).textContent).toContain('Unsaved cover letter');
+  expect(screen.queryByRole('region', { name: 'CV page preview' })).toBeNull();
+  const button = screen.getByRole('button', { name: 'Print / Save as PDF' });
+  fireEvent.click(button);
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(printedSheets).toEqual([['Unsaved cover letter']]);
+  expect(screen.getByRole('status').textContent).toContain('save your cover letter');
+  expect(screen.getByRole('status').textContent).toContain(origin === 'saved' ? 'Save cover letter' : 'not saved in jobFinder');
+  print.mockImplementationOnce(() => { throw new Error('SECRET'); });
+  fireEvent.click(button);
+  expect(screen.getByRole('status').textContent).toContain(`Your ${origin === 'direct' ? 'tailored ' : ''}cover letter is still available`);
+  expect((editor as HTMLTextAreaElement).value).toBe('# Unsaved cover letter');
+  expect(document.body.textContent).not.toContain('SECRET');
+  fireEvent.change(editor, { target: { value: '   ' } });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(button);
+  expect(print).toHaveBeenCalledTimes(2);
+  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
+});
+
 test.each(['saved', 'direct'] as const)('%s authoring exports current drafts and retains edits after cancelled generation', async origin => {
   let rejectGeneration!: (error: unknown) => void;
   let generated = false;
   let cancellationFails = true;
   const clipboard = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  const printedSheets: (string | null)[][] = [];
   const print = vi.spyOn(window, 'print').mockImplementation(() => {
-    const sheets = document.querySelectorAll('.cv-print-sheet');
-    expect(sheets).toHaveLength(1);
-    expect(sheets[0].textContent).toBe('Unsaved working CV');
+    printedSheets.push(Array.from(document.querySelectorAll('.document-print-sheet'), sheet => sheet.textContent));
   });
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'generate_documents' || command === 'generate_documents_direct') {
@@ -67,15 +99,25 @@ test.each(['saved', 'direct'] as const)('%s authoring exports current drafts and
   clipboard.mockRejectedValueOnce(new Error('SECRET'));
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
   await screen.findByText('CV could not be copied. Select the text and copy it manually.');
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  const cvPrint = within(screen.getByLabelText(cvLabel).closest('.generated-document')!).getByRole('button', { name: 'Print / Save as PDF' });
+  const letterPrint = within(screen.getByLabelText(letterLabel).closest('.generated-document')!).getByRole('button', { name: 'Print / Save as PDF' });
+  fireEvent.click(cvPrint);
   expect(print).toHaveBeenCalledTimes(1);
+  fireEvent.click(letterPrint);
+  expect(print).toHaveBeenCalledTimes(2);
+  fireEvent.click(cvPrint);
+  expect(print).toHaveBeenCalledTimes(3);
+  expect(printedSheets).toEqual([['Unsaved working CV'], ['Unsaved letter'], ['Unsaved working CV']]);
   print.mockImplementationOnce(() => { throw new Error('SECRET'); });
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  fireEvent.click(cvPrint);
   expect(screen.getByText(/The print dialog could not open/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText(cvLabel), { target: { value: '   ' } });
-  expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((cvPrint as HTMLButtonElement).disabled).toBe(true);
+  expect((letterPrint as HTMLButtonElement).disabled).toBe(false);
   fireEvent.change(screen.getByLabelText(cvLabel), { target: { value: '# Unsaved working CV' } });
   fireEvent.click(screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' }));
+  expect((cvPrint as HTMLButtonElement).disabled).toBe(true);
+  expect((letterPrint as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(await screen.findByRole('button', { name: origin === 'saved' ? 'Cancel generation' : 'Cancel tailoring' }));
   await screen.findByText('Cancellation could not be requested. Wait for the current terminal outcome, then retry.');
   fireEvent.click(screen.getByRole('button', { name: origin === 'saved' ? 'Cancel generation' : 'Cancel tailoring' }));
@@ -212,8 +254,8 @@ test('a pending save acknowledges only submitted content while newer edits stay 
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Newer unsaved CV');
   expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
   expect(screen.getByRole('region', { name: 'CV page preview' }).textContent).toContain('Newer unsaved CV');
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Newer unsaved CV');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Newer unsaved CV');
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
   await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Newer unsaved CV'));
   fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
@@ -284,8 +326,8 @@ test.each(['saved', 'direct'] as const)('successful %s generation retains edits 
   await act(async () => finish([{ ...savedCv, content: '# Regenerated CV', generatedContent: '# Regenerated CV' }]));
   expect((screen.getByLabelText(cvLabel) as HTMLTextAreaElement).value).toBe('# Edit during generation');
   expect((screen.getByLabelText(letterLabel) as HTMLTextAreaElement).value).toBe('Keep sibling draft');
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Edit during generation');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Edit during generation');
 });
 
 test.each(['success', 'document_exists', 'provider_error'])('late generation %s and its recovery stay with the originating Evaluation', async outcome => {
@@ -396,34 +438,42 @@ test('a delayed copy notice cannot overwrite a newer generation outcome', async 
   expect(screen.queryByText('CV copied.')).toBeNull();
 });
 
-test('keeps saved and direct edits separate and mounts only the visible CV print sheet', async () => {
+test('keeps saved and direct edits separate and mounts only the selected document print sheet', async () => {
   vi.mocked(invoke).mockResolvedValue([ { kind: 'cv', content: '# Tailored CV' }, { kind: 'cover_letter', content: '# Tailored letter' } ]);
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {});
   const view = render(<AuthoringDesk saved documents={[savedCv]} />);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Saved-origin edit' } });
   view.rerender(<AuthoringDesk saved posting="Frontend engineer" />);
   expect(screen.queryByLabelText('CV')).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored both' }));
   await screen.findByDisplayValue('# Tailored CV');
   expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Frontend engineer', paths, kinds: ['cv', 'cover_letter'] } });
   fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Direct-origin edit' } });
   view.rerender(<AuthoringDesk saved posting="Frontend engineer" visible={false} />);
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
   view.rerender(<AuthoringDesk saved posting="Frontend engineer" />);
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Direct-origin edit');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Direct-origin edit');
+  const letterPrint = within(screen.getByLabelText('Tailored cover letter').closest('.generated-document')!).getByRole('button', { name: 'Print / Save as PDF' });
+  fireEvent.click(letterPrint);
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Tailored letter');
   view.rerender(<AuthoringDesk saved />);
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Saved-origin edit');
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Saved-origin edit');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Saved-origin edit');
   view.rerender(<AuthoringDesk saved posting="Another posting" />);
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
   expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
   view.rerender(<AuthoringDesk saved posting="Frontend engineer" />);
   expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Direct-origin edit');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Tailored letter');
   view.unmount();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
 });
 
 test('direct drafts stay bound to their posting across pending requests', async () => {
@@ -447,7 +497,7 @@ test('direct drafts stay bound to their posting across pending requests', async 
   await act(async () => finish([{ kind: 'cv', content: '# Second CV' }]));
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
   expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
   view.rerender(<AuthoringDesk posting="Second posting" />);
   expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Second CV');
   fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Second edit' } });
@@ -478,7 +528,7 @@ test.each(['provider_error', 'cancelled'])('a late direct %s cannot change anoth
   await act(async () => fail({ code, message: 'SECRET' }));
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(document.querySelector('.document-print-sheet')).toBeNull();
   view.rerender(<AuthoringDesk posting="First posting" />);
   expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Keep first edit');
   expect(screen.getByText(code === 'provider_error' ? /The OpenCode provider failed/ : /Document tailoring cancelled/)).toBeTruthy();

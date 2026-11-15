@@ -83,7 +83,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
-test('new users start on Jev and can explicitly configure the free-tier Provider', async () => {
+test('new users start on Gemini and can explicitly configure the free-tier Provider', async () => {
   window.location.hash = '#/settings';
   const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/clef-flash';
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -97,8 +97,8 @@ test('new users start on Jev and can explicitly configure the free-tier Provider
   render(<App />);
   await screen.findByText(checks[4].message);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
-  expect(provider.value).toBe('jev');
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  expect(provider.value).toBe('gemini');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
   fireEvent.change(provider, { target: { value: 'clef-flash' } });
   expect(provider.value).toBe('clef-flash');
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('ACCOUNT_ID');
@@ -316,7 +316,7 @@ test('Foundation separates sources from the engine and associates guidance with 
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
-  const expectedSaved = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
+  const expectedSaved = { ...config, decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
@@ -336,7 +336,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
-  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('gemini');
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
   await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
@@ -1354,20 +1354,20 @@ test('upgraded history composes manual Provider selection, retry, Confirmations 
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newest unsaved export' } });
   fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
   await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Newest unsaved export'));
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  fireEvent.click(within(screen.getByLabelText('CV').closest('.generated-document')!).getByRole('button', { name: 'Print / Save as PDF' }));
   expect(print).toHaveBeenCalledTimes(1);
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Newest unsaved export');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Newest unsaved export');
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
   await screen.findByDisplayValue('# Ephemeral tailored CV');
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Ephemeral tailored CV');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Ephemeral tailored CV');
   expect(screen.queryByRole('button', { name: 'Save CV' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Legacy Rust posting' } });
   expect(screen.getByDisplayValue('# Newest unsaved export')).toBeTruthy();
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
-  expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Newest unsaved export');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Newest unsaved export');
   expect(legacyReport.score).toBe(25);
   view.unmount();
   window.location.hash = '';
@@ -1375,7 +1375,7 @@ test('upgraded history composes manual Provider selection, retry, Confirmations 
   await screen.findByRole('heading', { name: 'From posting to perspective' });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(0);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(0);
 });
 
 test('saved generation and explicit replacement refresh activity while ordinary saves retain provenance', async () => {
@@ -2097,8 +2097,10 @@ test('keeps saved authoring drafts with their Evaluation across navigation and a
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
   expect(screen.queryByLabelText('CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Print / Save as PDF' })).toBeTruthy();
+  expect(screen.getByRole('region', { name: 'cover letter page preview' }).textContent).toContain('Generated letter');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Generated letter');
   expect(screen.queryByText(/Document generation cancelled/)).toBeNull();
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Local edit')).toBeTruthy();
@@ -2143,7 +2145,7 @@ test.each(['success', 'failure'])('pending save %s preserves newer edits across 
   await screen.findByDisplayValue('# Newer first edit');
   expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
   expect(screen.getByRole('region', { name: 'CV page preview' }).textContent).toContain('Newer first edit');
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(1);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
   await openEvaluationInMain('2');
   await screen.findByDisplayValue('# Unsaved second edit');
   expect(document.body.textContent).not.toContain('SECRET');
@@ -2833,7 +2835,8 @@ test.each([
   }));
   for (const kind of kinds) expect(await screen.findByDisplayValue(`# Frontend ${kind}`)).toBeTruthy();
   expect(screen.queryByRole('textbox', { name: 'CV' })).toBeNull();
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(kinds.includes('cv') ? 1 : 0);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(screen.getAllByRole('button', { name: 'Print / Save as PDF' })).toHaveLength(kinds.length);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'start_evaluation')).toHaveLength(1);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'generate_documents')).toHaveLength(1);
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();

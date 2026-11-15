@@ -18,7 +18,7 @@ use crate::provider::provider_id;
 /// both at existing gates; tied choices supply no scoring evidence. Apply only
 /// after recording raw responses, and never change legacy Jev semantics.
 fn scoring_answers(provider: &str, mut answers: BTreeMap<String, Answer>) -> BTreeMap<String, Answer> {
-    if matches!(provider, crate::provider::DECISION_PROVIDER_CLEF | crate::provider::DECISION_PROVIDER_CLEF_OMNI | crate::provider::DECISION_PROVIDER_LAYA | crate::provider::DECISION_PROVIDER_LOCAL) {
+    if matches!(provider, crate::provider::DECISION_PROVIDER_GEMINI | crate::provider::DECISION_PROVIDER_CLEF | crate::provider::DECISION_PROVIDER_CLEF_OMNI | crate::provider::DECISION_PROVIDER_LAYA | crate::provider::DECISION_PROVIDER_LOCAL) {
         for answer in answers.values_mut() {
             let selected = answer.probabilities[&answer.choice];
             let tied = answer.probabilities.iter().any(|(choice, probability)|
@@ -32,6 +32,29 @@ const MAX_REQUEST: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 // Token-limit rejections are split further; question count alone cannot bound tokens.
 const MAX_QUESTIONS_PER_REQUEST: usize = 50;
+/// Gemini meters input tokens per minute (50,000 on the no-cost tier), and a
+/// request above that allowance is rejected however long the Run waits. 64 KiB
+/// of serialized batch stays far below it at any plausible bytes-per-token
+/// ratio and lets several requests share one minute.
+const GEMINI_REQUEST_BUDGET: usize = 64 * 1024;
+/// Seconds to wait after each consecutive Gemini rate-limit rejection. The
+/// allowance only recovers as the minute window moves on, so the steps add up
+/// to more than one full window before the request is given up.
+const GEMINI_RATE_WAITS: [u64; 7] = [4, 8, 15, 15, 15, 15, 15];
+const RUN_TIMEOUT_MS: u64 = 240_000;
+/// A paced Gemini Run is bounded by the per-minute allowance, not by latency:
+/// a large saved profile needs several minute windows on the no-cost tier.
+const GEMINI_RUN_TIMEOUT_MS: u64 = 30 * 60_000;
+
+fn request_budget(provider: &str) -> usize {
+    if provider == crate::provider::DECISION_PROVIDER_GEMINI { GEMINI_REQUEST_BUDGET } else { MAX_REQUEST }
+}
+
+fn run_timeout(provider: &str, timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(
+        if provider == crate::provider::DECISION_PROVIDER_GEMINI { GEMINI_RUN_TIMEOUT_MS } else { RUN_TIMEOUT_MS },
+    ))
+}
 
 #[derive(Clone, Serialize)]
 pub struct Batch {
@@ -118,42 +141,71 @@ pub fn validate(bytes: &[u8], batch: &Batch) -> Result<Response, &'static str> {
     Ok(response)
 }
 
-/// Cloudflare documents HTTP 429 / 3036 as "Account limited":
-/// https://developers.cloudflare.com/workers-ai/platform/errors/
-/// The pricing docs specify reset at 00:00 UTC. Reads at most 8 KiB:
-/// an oversized or unreadable body stays on the transient path.
-async fn quota_exhausted(response: &mut reqwest::Response) -> bool {
-    const MAX_QUOTA_BODY: usize = 8192;
+/// The JSON body of a rejected request, used only to tell a spent allocation
+/// from a transient limit. Reads at most 8 KiB: an oversized or unreadable
+/// body stays on the transient path.
+async fn error_body(response: &mut reqwest::Response) -> Option<Value> {
+    const MAX_ERROR_BODY: usize = 8192;
     if response
         .content_length()
-        .is_some_and(|n| n > MAX_QUOTA_BODY as u64)
+        .is_some_and(|n| n > MAX_ERROR_BODY as u64)
     {
-        return false;
+        return None;
     }
     let mut bytes = Vec::new();
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(_) => return false,
-        };
-        if bytes.len() + chunk.len() > MAX_QUOTA_BODY {
-            return false;
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_ERROR_BODY {
+            return None;
         }
         bytes.extend_from_slice(&chunk);
     }
-    let Ok(error) = serde_json::from_slice::<Value>(&bytes) else { return false; };
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Cloudflare documents HTTP 429 / 3036 as "Account limited":
+/// https://developers.cloudflare.com/workers-ai/platform/errors/
+/// The pricing docs specify reset at 00:00 UTC.
+fn cloudflare_quota_exhausted(error: &Value) -> bool {
     error["success"] == false && error["errors"].as_array().is_some_and(|errors| {
         errors.iter().any(|error| error["code"] == 3036 || error["message"].as_str()
             .is_some_and(|message| message.to_lowercase().contains("you have used up your daily free allocation")))
     })
 }
 
+/// Gemini answers HTTP 429 for both limits: `rate_limit_exceeded` recovers
+/// within the minute window, `quota_exceeded` only at the daily reset.
+fn gemini_quota_exhausted(error: &Value) -> bool {
+    error["error"]["code"] == "quota_exceeded"
+}
+
+/// Providers may ask for a cooldown on a rejected request; cap it so one Run
+/// cannot sleep past its own timeout.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let seconds = response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds.min(30)))
+}
+
+/// One bounded request, as the readiness check needs it: a rate-limited
+/// Provider is reported after a short backoff instead of being waited out.
 async fn request(
     client: &reqwest::Client,
+    provider: &str,
     endpoint: &str,
     key: &str,
     batch: &Batch,
+) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
+    send(client, provider, endpoint, key, batch, false).await
+}
+
+/// `patient` is set for Evaluation requests: a Gemini rate-limit rejection is
+/// then waited out across the minute window rather than failing the Run.
+async fn send(
+    client: &reqwest::Client,
+    provider: &str,
+    endpoint: &str,
+    key: &str,
+    batch: &Batch,
+    patient: bool,
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     if !crate::provider::is_safe_decision_endpoint(endpoint) {
         return Err(("invalid_request", None));
@@ -163,21 +215,31 @@ async fn request(
     // Jev-compatible custom endpoints retain their existing wire contract.
     // The model selector follows the endpoint path so each hosted Provider
     // selects its own model; unknown paths stay on the Jev contract.
-    let cloudflare_model = crate::provider::wire_model(endpoint);
+    let wire = crate::provider::wire(provider, endpoint);
+    let cloudflare_model = match wire { crate::provider::Wire::Cloudflare(model) => Some(model), _ => None };
+    let gemini = matches!(wire, crate::provider::Wire::Gemini);
+    let mut gemini_keys: Option<BTreeMap<String, String>> = None;
     let cloudflare = cloudflare_model.is_some();
     let mut payload = serde_json::to_value(batch).map_err(|_| ("invalid", None))?;
     if let Some(model) = cloudflare_model { payload["model"] = json!(model); }
+    if gemini {
+        let (wire_payload, keys) = gemini_payload(batch);
+        payload = wire_payload;
+        gemini_keys = Some(keys);
+    }
     let body = serde_json::to_vec(&payload).map_err(|_| ("invalid", None))?;
     // Bounded serialized payload, including repeated per-question retrieval.
     if body.len() > MAX_REQUEST {
         return Err(("request_overflow", None));
     }
-    for attempt in 0..=3u32 {
+    let mut attempt = 0u32;
+    let mut rate_waits = 0usize;
+    loop {
         let request = client
             .post(endpoint)
             .header("Content-Type", "application/json")
             .body(body.clone());
-        let request = if key.is_empty() { request } else { request.bearer_auth(key) };
+        let request = if key.is_empty() { request } else if gemini { request.header("x-goog-api-key", key) } else { request.bearer_auth(key) };
         let mut response = request.send()
             .await
             .map_err(|_| ("unavailable", None))?;
@@ -185,32 +247,47 @@ async fn request(
         match status {
             401 => return Err(("invalid_key", None)),
             402 => return Err(("payment_required", None)),
+            403 if gemini => return Err(("invalid_key", None)),
             422 => return Err(("invalid_request", None)),
-            429 | 529 if attempt < 3 => {
+            429 | 529 => {
+                let requested = if gemini { retry_after(&response) } else { None };
+                let error = if status == 429 && (cloudflare || gemini) { error_body(&mut response).await } else { None };
+                drop(response);
                 // A spent daily allocation is not transient: report it at
                 // once instead of burning backoff retries against the quota.
-                if cloudflare && status == 429 && quota_exhausted(&mut response).await {
+                // Provider error bodies stay out of diagnostics either way.
+                if error.as_ref().is_some_and(|error| {
+                    if gemini { gemini_quota_exhausted(error) } else { cloudflare_quota_exhausted(error) }
+                }) {
                     return Err(("quota_exhausted", None));
                 }
-                let jitter = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_millis()
-                    % 200;
-                drop(response);
-                tokio::time::sleep(Duration::from_millis(
-                    250 * (1u64 << attempt) + u64::from(jitter),
-                ))
-                .await;
+                let wait = if gemini && patient && status == 429 {
+                    // Gemini's per-minute request and token allowances recover
+                    // only as the window moves on, and its rejections carry no
+                    // cooldown: sub-second backoff cannot outlast them. Wait
+                    // in steps that together cover more than a full minute.
+                    let Some(seconds) = GEMINI_RATE_WAITS.get(rate_waits) else {
+                        return Err(("unavailable", None));
+                    };
+                    rate_waits += 1;
+                    let unit = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_secs(1) };
+                    let step = unit * (*seconds as u32);
+                    requested.map_or(step, |requested| requested.max(step))
+                } else {
+                    if attempt >= 3 {
+                        return Err(("unavailable", None));
+                    }
+                    let jitter = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .subsec_millis()
+                        % 200;
+                    let backoff = Duration::from_millis(250 * (1u64 << attempt) + u64::from(jitter));
+                    attempt += 1;
+                    requested.unwrap_or(backoff)
+                };
+                tokio::time::sleep(wait).await;
                 continue;
-            }
-            // Final attempt: classify before giving up. Provider error
-            // bodies stay out of diagnostics either way.
-            429 | 529 => {
-                if cloudflare && status == 429 && quota_exhausted(&mut response).await {
-                    return Err(("quota_exhausted", None));
-                }
-                return Err(("unavailable", None));
             }
             200 | 400 => {}
             // Cloudflare documents HTTP 413 / 3006 as "Request too large":
@@ -218,6 +295,18 @@ async fn request(
             // Halving the batch and retrying is the correct response, the
             // same as a token-limit rejection.
             413 => return Err(("request_overflow", None)),
+            500..=599 if gemini && attempt < 3 => {
+                // Gemini can reject a heavy batch transiently; retrying keeps a
+                // large Evaluation from failing on one provider-side hiccup.
+                let requested = retry_after(&response);
+                drop(response);
+                tokio::time::sleep(requested.unwrap_or_else(|| {
+                    Duration::from_millis(500 * (1u64 << attempt))
+                }))
+                .await;
+                attempt += 1;
+                continue;
+            }
             _ => return Err(("unavailable", None)),
         }
         if response
@@ -257,9 +346,25 @@ async fn request(
                         })
                     })
                 });
-            return Err((if token_limit || cloudflare_overflow { "request_overflow" } else { "invalid_request" }, None));
+            // Gemini names the violated limit in an `error.message` instead of a
+            // token-limit shape. A limit can be answered by splitting the batch,
+            // so it must not be a terminal configuration error.
+            let gemini_overflow = gemini && !token_limit
+                && serde_json::from_slice::<Value>(&bytes).is_ok_and(|error| {
+                    error["error"]["message"].as_str().is_some_and(|message| {
+                        let message = message.to_lowercase();
+                        ["exceeds", "maximum", "too many", "too long", "too large", "context window", "token limit"]
+                            .iter().any(|marker| message.contains(marker))
+                    })
+                });
+            return Err((if token_limit || cloudflare_overflow || gemini_overflow { "request_overflow" } else { "invalid_request" }, None));
         }
-        let decision = if cloudflare {
+        let decision = if gemini {
+            let envelope: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| ("malformed_output", raw(bytes.clone())))?;
+            gemini_decision(&envelope, gemini_keys.as_ref())
+                .ok_or_else(|| ("malformed_output", raw(bytes.clone())))?
+        } else if cloudflare {
             let envelope: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| ("malformed_output", raw(bytes.clone())))?;
             if envelope["success"] != true {
@@ -276,7 +381,92 @@ async fn request(
         }
         return Ok(response);
     }
-    Err(("unavailable", None))
+}
+
+/// Gemini Decision 1 accepts text instructions only, so SystemOne's object
+/// instructions become a question line plus the state IDs it references.
+fn gemini_instructions(instructions: &Value) -> String {
+    let Value::Object(fields) = instructions else { return gemini_text(instructions); };
+    let mut text = fields.get("question").and_then(Value::as_str).unwrap_or_default().to_owned();
+    for (name, value) in fields.iter().filter(|(name, _)| name.as_str() != "question") {
+        text.push_str(&format!("\n{name}: {}", gemini_text(value)));
+    }
+    text
+}
+
+fn gemini_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        value => value.to_string(),
+    }
+}
+
+/// Question keys must match `[A-Za-z0-9_-]{1,64}`; saved-qualification IDs are
+/// prose, so map every batch ID to a safe unique key and map answers back.
+fn gemini_key(id: &str, taken: &mut BTreeSet<String>) -> String {
+    let base = id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(64).collect::<String>();
+    let base = if base.is_empty() { "question".to_owned() } else { base };
+    let mut key = base.clone();
+    let mut suffix = 1u32;
+    while taken.contains(&key) {
+        suffix += 1;
+        let tail = format!("_{suffix}");
+        key = format!("{}{tail}", base.chars().take(64 - tail.len()).collect::<String>());
+    }
+    taken.insert(key.clone());
+    key
+}
+
+/// Gemini takes one shared `input` and text-only questions, so the SystemOne
+/// `state` becomes that input and the batch `model` is replaced by its own ID.
+fn gemini_payload(batch: &Batch) -> (Value, BTreeMap<String, String>) {
+    let input = match &batch.state {
+        Value::String(text) => text.clone(),
+        state => format!("state = {state}"),
+    };
+    let mut taken = BTreeSet::new();
+    let mut keys = BTreeMap::new();
+    let mut questions = serde_json::Map::new();
+    for (id, question) in &batch.questions {
+        let key = gemini_key(id, &mut taken);
+        keys.insert(key.clone(), id.clone());
+        questions.insert(key, json!({
+            "type": "choice",
+            "instructions": gemini_instructions(&question.instructions),
+            "criteria": question.criteria.iter()
+                .map(|(choice, description)| (choice.clone(), gemini_text(description)))
+                .collect::<BTreeMap<String, String>>(),
+        }));
+    }
+    (json!({
+        "model": crate::provider::DECISION_MODEL_GEMINI,
+        "input": input,
+        "questions": questions,
+    }), keys)
+}
+
+/// Normalize the Decisions response into the validated SystemOne answer shape:
+/// re-key answers by batch ID and stamp the model identity the Run records.
+fn gemini_decision(envelope: &Value, keys: Option<&BTreeMap<String, String>>) -> Option<Vec<u8>> {
+    let answers = envelope.get("answers")?.as_object()?;
+    let mut mapped = serde_json::Map::new();
+    for (key, answer) in answers {
+        if !answer.is_object() { return None; }
+        let mut answer = answer.clone();
+        if answer.get("type").is_none() { answer["type"] = json!("choice"); }
+        let id = keys.and_then(|keys| keys.get(key)).cloned().unwrap_or_else(|| key.clone());
+        mapped.insert(id, answer);
+    }
+    let usage = envelope.get("usage").and_then(Value::as_object).map(|usage| usage.iter()
+        .filter_map(|(name, count)| count.as_u64().map(|count| (name.clone(), count)))
+        .collect::<BTreeMap<String, u64>>()).unwrap_or_default();
+    let model = envelope.get("model").and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or(crate::provider::DECISION_MODEL_GEMINI);
+    serde_json::to_vec(&json!({ "model": model, "answers": mapped, "usage": usage })).ok()
 }
 
 #[cfg(test)]
@@ -357,6 +547,7 @@ fn fake(batch: &Batch, mode: &str) -> Result<Response, (&'static str, Option<Vec
 
 async fn decide(
     client: &reqwest::Client,
+    provider: &str,
     endpoint: &str,
     key: &str,
     batch: &Batch,
@@ -364,7 +555,7 @@ async fn decide(
 ) -> Result<Response, (&'static str, Option<Vec<u8>>)> {
     match mode {
         Some(mode) => fake(batch, mode),
-        None => request(client, endpoint, key, batch).await,
+        None => send(client, provider, endpoint, key, batch, true).await,
     }
 }
 
@@ -391,27 +582,34 @@ fn scoped_batch(batch: &Batch, ids: &[String]) -> Batch {
     Batch { state, model: batch.model.clone(), questions }
 }
 
-fn request_batches(batch: &Batch) -> Result<Vec<Batch>, &'static str> {
+/// Packs questions in ID order into requests of at most
+/// `MAX_QUESTIONS_PER_REQUEST` questions and `budget` serialized bytes.
+fn request_batches(batch: &Batch, budget: usize) -> Result<Vec<Batch>, &'static str> {
     if batch.questions.is_empty() { return Ok(vec![batch.clone()]); }
-    let ids = batch.questions.keys().cloned().collect::<Vec<_>>();
-    let mut pending = ids.chunks(MAX_QUESTIONS_PER_REQUEST).map(|ids| ids.to_vec()).rev().collect::<Vec<_>>();
+    let size = |sub: &Batch| serde_json::to_vec(sub).map(|bytes| bytes.len()).map_err(|_| "invalid");
     let mut batches = Vec::new();
-    while let Some(ids) = pending.pop() {
-        let sub = scoped_batch(batch, &ids);
-        if serde_json::to_vec(&sub).map_err(|_| "invalid")?.len() > MAX_REQUEST {
-            if ids.len() == 1 { return Err("request_overflow"); }
-            let (first, second) = ids.split_at(ids.len() / 2);
-            pending.push(second.to_vec());
-            pending.push(first.to_vec());
-        } else {
-            batches.push(sub);
+    let mut ids: Vec<String> = Vec::new();
+    let mut current = None;
+    for id in batch.questions.keys() {
+        ids.push(id.clone());
+        let mut sub = scoped_batch(batch, &ids);
+        if ids.len() > 1 && (ids.len() > MAX_QUESTIONS_PER_REQUEST || size(&sub)? > budget) {
+            batches.extend(current.take());
+            ids = vec![id.clone()];
+            sub = scoped_batch(batch, &ids);
         }
+        // One question cannot be split: it is still sent above a smaller
+        // pacing budget, but never above the hard request cap.
+        if ids.len() == 1 && size(&sub)? > MAX_REQUEST { return Err("request_overflow"); }
+        current = Some(sub);
     }
+    batches.extend(current);
     Ok(batches)
 }
 
 async fn decide_batched(
     client: &reqwest::Client,
+    provider: &str,
     endpoint: &str,
     key: &str,
     batch: &Batch,
@@ -423,19 +621,26 @@ async fn decide_batched(
     // the rest and propagates exactly as the serial loop did: quota stops the
     // Run, overflow halves requeue, and nothing retries behind a spent quota.
     const MAX_CONCURRENT_REQUESTS: usize = 4;
+    // Gemini bills every request's shared input against a per-minute token
+    // budget, so overlapping requests can only overshoot it: send one at a time.
+    let in_flight_limit = if provider == crate::provider::DECISION_PROVIDER_GEMINI {
+        1
+    } else {
+        MAX_CONCURRENT_REQUESTS
+    };
     let mut answers = BTreeMap::new();
     let mut usage: BTreeMap<String, u64> = BTreeMap::new();
     let mut model: Option<String> = None;
-    let mut pending = request_batches(batch).map_err(|reason| (reason, None))?
+    let mut pending = request_batches(batch, request_budget(provider)).map_err(|reason| (reason, None))?
         .into_iter().rev().collect::<Vec<_>>();
     let mut in_flight = tokio::task::JoinSet::new();
     while !pending.is_empty() || !in_flight.is_empty() {
-        while !pending.is_empty() && in_flight.len() < MAX_CONCURRENT_REQUESTS {
+        while !pending.is_empty() && in_flight.len() < in_flight_limit {
             let sub = pending.pop().unwrap();
-            let (owned_client, owned_endpoint, owned_key, owned_mode) =
-                (client.clone(), endpoint.to_owned(), key.to_owned(), mode.map(str::to_owned));
+            let (owned_client, owned_provider, owned_endpoint, owned_key, owned_mode) =
+                (client.clone(), provider.to_owned(), endpoint.to_owned(), key.to_owned(), mode.map(str::to_owned));
             in_flight.spawn(async move {
-                let result = decide(&owned_client, &owned_endpoint, &owned_key, &sub, owned_mode.as_deref()).await;
+                let result = decide(&owned_client, &owned_provider, &owned_endpoint, &owned_key, &sub, owned_mode.as_deref()).await;
                 (sub, result)
             });
         }
@@ -570,6 +775,7 @@ where
 {
     publish(event(RunEventDetail::Started));
     let mut diagnostics = Vec::new();
+    let timeout = run_timeout(&transport.provider, timeout_ms);
     let work = async {
         let transport = &transport.validated().map_err(|error| error.code)?;
         let (mut requirements, filter) = evaluation::filter::prepare(posting);
@@ -590,6 +796,7 @@ where
         if !requirements.is_empty() {
             let response = match decide_batched(
                 &client,
+                &transport.provider,
                 &endpoint,
                 &key,
                 &evaluation::classification(&requirements),
@@ -625,7 +832,7 @@ where
                 diagnostics.push(RunDiagnostic { stream: "qualification_profile", content: serde_json::to_vec(&batch.state["saved_qualifications"]).unwrap() });
             }
             if !batch.questions.is_empty() {
-                let response = match decide_batched(&client, &endpoint, &key, &batch, mode.as_deref()).await
+                let response = match decide_batched(&client, &transport.provider, &endpoint, &key, &batch, mode.as_deref()).await
                 {
                     Ok(response) => response,
                     Err((reason, raw)) => {
@@ -668,7 +875,7 @@ where
                     evaluation::qualification_verification(&requirements, &classes, remembered, &matches)
                 };
                 if batch.questions.is_empty() { continue; }
-                let response = decide_batched(&client, &endpoint, &key, &batch, mode.as_deref()).await
+                let response = decide_batched(&client, &transport.provider, &endpoint, &key, &batch, mode.as_deref()).await
                     .map_err(|(reason, raw)| {
                         if let Some(bytes) = raw { diagnostics.push(RunDiagnostic { stream: provider_id(&transport.provider), content: bytes }); }
                         reason
@@ -689,7 +896,7 @@ where
     let mut result = tokio::select! {
         biased;
         _ = cancelled(&mut cancellation) => output("cancelled"),
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms.unwrap_or(240_000)), work) => match result {
+        result = tokio::time::timeout(timeout, work) => match result {
             Ok(Ok(output)) => output,
             Ok(Err(reason)) => output(reason),
             Err(_) => output("timed_out"),
@@ -716,7 +923,7 @@ pub async fn diagnostic_for(transport: &Transport) -> Diagnostic {
             Question::new(json!("Choose ready."), &[("ready", "Connection check"), ("not_ready", "Connection failed")]),
         )]),
     };
-    let result = request(&prepared.client, &prepared.transport.endpoint, &prepared.key, &batch).await;
+    let result = request(&prepared.client, &prepared.transport.provider, &prepared.transport.endpoint, &prepared.key, &batch).await;
     crate::provider::readiness_result(&prepared.transport.provider, result.map(|_| ()).map_err(|(reason, _)| reason))
 }
 
@@ -821,6 +1028,134 @@ pub(crate) mod tests {
         crate::secrets::set(crate::secrets::CLEF, "").unwrap();
     }
 
+    #[test]
+    fn gemini_wire_flattens_state_and_keeps_question_references() {
+        let mut batch = batch();
+        batch.questions.insert("r0_memory1_aws experience".into(),
+            Question::new(json!({"question": "Does it apply?", "memory_id": "aws experience"}),
+                &[("applies", "Yes"), ("unknown", "No")]));
+        let (payload, keys) = gemini_payload(&batch);
+        assert_eq!(payload["model"], "gemini-decision-1");
+        assert_eq!(payload["input"], "Rust");
+        assert_eq!(payload["questions"]["r0"]["instructions"], "Match?");
+        let key = keys.iter().find(|(_, id)| id.as_str() == "r0_memory1_aws experience").unwrap().0;
+        assert!(key.len() <= 64 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{key}");
+        let instructions = payload["questions"][key.as_str()]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Does it apply?") && instructions.contains("memory_id: aws experience"), "{instructions}");
+        assert_eq!(payload["questions"][key.as_str()]["criteria"]["applies"], "Yes");
+        // Object state is labelled so `state...` references in the prompts still read.
+        batch.state = json!({"posting_segments": {}});
+        assert_eq!(gemini_payload(&batch).0["input"], "state = {\"posting_segments\":{}}");
+    }
+
+    #[tokio::test]
+    async fn gemini_readiness_uses_decisions_wire_and_reports_hosted_privacy() {
+        let _guard = clef_key_lock().lock().unwrap();
+        crate::secrets::set(crate::secrets::GEMINI, "test-gemini-key").unwrap();
+        let ready = json!({"answers": {"check": {"choice": "ready",
+            "probabilities": {"ready": 1.0, "not_ready": 0.0}, "confidence": 1.0}}, "usage": {"input_tokens": 12}});
+        let (url, server) = server_replies(vec![(200, ready.to_string())], None).await;
+        let check = diagnostic_for(&Transport {
+            provider: crate::setup::DECISION_PROVIDER_GEMINI.into(),
+            endpoint: url, ..Transport::jev()
+        }).await;
+        assert_eq!((check.id, check.status), ("gemini", "ready"));
+        assert!(check.message.contains("leave the device"), "hosted privacy hidden: {}", check.message);
+        let requests = server.await.unwrap();
+        let sent = String::from_utf8_lossy(requests[0].as_bytes()).to_lowercase();
+        assert!(sent.contains("x-goog-api-key: test-gemini-key"), "missing Google auth header");
+        assert!(!sent.contains("authorization: bearer"));
+        let body: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model"], "gemini-decision-1");
+        assert_eq!(body["input"], "connection check");
+        assert_eq!(body["questions"]["check"]["instructions"], "Choose ready.");
+        assert!(body.get("state").is_none());
+        crate::secrets::set(crate::secrets::GEMINI, "").unwrap();
+    }
+
+    fn gemini_error(code: &str) -> String {
+        json!({"error": {"code": code, "message": "Limit reached."}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn gemini_evaluation_requests_wait_out_the_minute_rate_limit() {
+        let client = client().unwrap();
+        let answered = json!({"answers": {"r0": {"choice": "meets",
+            "probabilities": {"meets": 0.9, "unknown": 0.1}, "confidence": 0.8}}, "usage": {"input_tokens": 12}});
+        // Six rejections outlast the four attempts a transient error gets.
+        let mut replies = vec![(429, gemini_error("rate_limit_exceeded")); 6];
+        replies.push((200, answered.to_string()));
+        let (url, server) = server_replies(replies, None).await;
+        let response = decide(&client, "gemini", &url, "test-key", &batch(), None).await.unwrap();
+        assert_eq!(response.answers["r0"].choice, "meets");
+        assert_eq!(server.await.unwrap().len(), 7);
+        // The wait is bounded: a limit that never lifts still ends the Run.
+        let attempts = GEMINI_RATE_WAITS.len() + 1;
+        let (url, server) = server_replies(vec![(429, gemini_error("rate_limit_exceeded")); attempts], None).await;
+        assert_eq!(decide(&client, "gemini", &url, "test-key", &batch(), None).await.unwrap_err().0, "unavailable");
+        assert_eq!(server.await.unwrap().len(), attempts);
+        // The readiness check reports a rate-limited Provider instead of waiting.
+        let (url, server) = server_replies(vec![(429, gemini_error("rate_limit_exceeded")); 4], None).await;
+        assert_eq!(request(&client, "gemini", &url, "test-key", &batch()).await.unwrap_err().0, "unavailable");
+        assert_eq!(server.await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn gemini_spent_daily_quota_stops_without_retrying() {
+        let (url, server) = server_replies(vec![(429, gemini_error("quota_exceeded"))], None).await;
+        let (reason, raw) = decide(&client().unwrap(), "gemini", &url, "test-key", &batch(), None).await.unwrap_err();
+        assert_eq!((reason, raw), ("quota_exhausted", None));
+        assert_eq!(server.await.unwrap().len(), 1);
+        let check = crate::provider::readiness_result("gemini", Err("quota_exhausted"));
+        assert_eq!((check.id, check.status), ("gemini", "unavailable"));
+        assert!(check.message.contains("daily request allowance"), "{}", check.message);
+    }
+
+    #[tokio::test]
+    async fn gemini_matching_is_sized_and_paced_for_the_minute_token_allowance() {
+        let requirements = evaluation::requirements("Strong English communication skills");
+        let classes = fake(&evaluation::classification(&requirements), "success").unwrap().answers;
+        let remembered = (0..405).map(|index|
+            (format!("saved qualification {index} {}", "word ".repeat(60)), crate::storage::QualificationVerdict::Have)
+        ).collect::<BTreeMap<_, _>>();
+        let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
+        // Other Providers take this batch in one request; on Gemini that one
+        // request alone would exceed the per-minute allowance and never pass.
+        assert_eq!(request_batches(&batch, request_budget("jev")).unwrap().len(), 1);
+        assert!(serde_json::to_vec(&batch).unwrap().len() > 3 * GEMINI_REQUEST_BUDGET);
+        let batches = request_batches(&batch, request_budget("gemini")).unwrap();
+        assert!(batches.len() > 3);
+        for sub in &batches {
+            assert!(sub.questions.len() == 1 || serde_json::to_vec(sub).unwrap().len() <= GEMINI_REQUEST_BUDGET);
+        }
+        assert_eq!(batches.iter().flat_map(|sub| sub.questions.keys()).collect::<BTreeSet<_>>().len(), batch.questions.len());
+
+        // The mock meters like the hosted tier: an oversized request is never
+        // admitted, and every third call lands in an exhausted minute.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let (url, server) = server_dynamic(move |sent| {
+            let call = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if sent.to_string().len() > 2 * GEMINI_REQUEST_BUDGET || call % 3 == 1 {
+                return (429, gemini_error("rate_limit_exceeded"));
+            }
+            let answers = sent["questions"].as_object().unwrap().iter().map(|(key, question)| {
+                let options = question["criteria"].as_object().unwrap();
+                let choice = options.keys().next().unwrap().clone();
+                let probabilities = options.keys()
+                    .map(|option| (option.clone(), if *option == choice { 1.0 } else { 0.0 }))
+                    .collect::<BTreeMap<_, _>>();
+                (key.clone(), json!({"choice": choice, "probabilities": probabilities, "confidence": 0.9}))
+            }).collect::<BTreeMap<_, _>>();
+            (200, json!({"answers": answers, "usage": {"input_tokens": 100}}).to_string())
+        }, usize::MAX).await;
+        let merged = decide_batched(&client().unwrap(), "gemini", &url, "test-key", &batch, None).await.unwrap();
+        server.abort();
+        assert_eq!(merged.answers.len(), batch.questions.len());
+        assert_eq!(merged.model, "gemini-decision-1");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > batches.len(), "no request was rate limited");
+    }
+
     fn batch() -> Batch {
         Batch {
             state: json!("Rust"),
@@ -845,7 +1180,7 @@ pub(crate) mod tests {
             .resolve("remote.example", address)
             .timeout(Duration::from_millis(100)).build().unwrap();
         let endpoint = format!("http://remote.example:{}/v1/systemone", address.port());
-        let result = request(&client, &endpoint, "private-key", &batch()).await;
+        let result = request(&client, "jev", &endpoint, "private-key", &batch()).await;
         assert!(matches!(result, Err(("invalid_request", None))));
         assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
@@ -998,12 +1333,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn transport_defaults_to_jev_alongside_the_hardcoded_path() {
+    fn transport_defaults_to_gemini_alongside_the_hardcoded_path() {
         assert_eq!(
             Transport::jev(),
             Transport {
-                provider: "jev".into(),
-                endpoint: "https://api.typesafe.ai/v1/systemone".into(),
+                provider: "gemini".into(),
+                endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions".into(),
                 community_consent_endpoint: None,
             }
         );
@@ -1141,7 +1476,7 @@ pub(crate) mod tests {
         let client = client().unwrap();
         let (url, direct) = server(vec![429], quota.clone(), None).await;
         let url = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-        let (reason, raw) = request(&client, &url, "test-key", &batch()).await.unwrap_err();
+        let (reason, raw) = request(&client, "jev", &url, "test-key", &batch()).await.unwrap_err();
         assert_eq!(reason, "quota_exhausted");
         assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
         assert_eq!(direct.await.unwrap().len(), 1, "a spent daily allocation is not transient: no backoff retries");
@@ -1211,7 +1546,7 @@ pub(crate) mod tests {
         ] {
             let (url, task) = server(vec![status; count], body, None).await;
             let endpoint = if native { format!("{url}/ai/run/@cf/cloudflare/clef-flash") } else { url };
-            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            let (reason, raw) = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap_err();
             assert_eq!(reason, expected);
             assert!(raw.is_none());
             assert_eq!(task.await.unwrap().len(), count);
@@ -1224,7 +1559,7 @@ pub(crate) mod tests {
         // HTTP 413 (documented code 3006 "Request too large") is splittable.
         let (url, task) = server(vec![413], json!({"success": false, "errors": [{"code": 3006, "message": "Request is too large"}]}).to_string(), None).await;
         let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-        let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+        let (reason, raw) = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap_err();
         assert_eq!(reason, "request_overflow");
         assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
         task.await.unwrap();
@@ -1235,7 +1570,7 @@ pub(crate) mod tests {
         ] {
             let (url, task) = server(vec![400], body, None).await;
             let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            let (reason, raw) = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap_err();
             assert_eq!(reason, "request_overflow");
             assert!(raw.is_none());
             task.await.unwrap();
@@ -1247,7 +1582,7 @@ pub(crate) mod tests {
         ] {
             let (url, task) = server(vec![400], body, None).await;
             let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-            let (reason, raw) = request(&client, &endpoint, "test-key", &batch()).await.unwrap_err();
+            let (reason, raw) = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap_err();
             assert_eq!(reason, "invalid_request");
             assert!(raw.is_none());
             task.await.unwrap();
@@ -1272,7 +1607,7 @@ pub(crate) mod tests {
             }
         }, 3).await;
         let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-        let merged = decide_batched(&client, &endpoint, "test-key", &two, None).await.unwrap();
+        let merged = decide_batched(&client, "jev", &endpoint, "test-key", &two, None).await.unwrap();
         assert_eq!(merged.answers.len(), 2);
         assert!(merged.answers.contains_key("r0") && merged.answers.contains_key("r1"));
         assert_eq!(task.await.unwrap().len(), 3);
@@ -1318,7 +1653,7 @@ pub(crate) mod tests {
         decision["model"] = json!("clef-flash");
         let (url, task) = server(vec![200], json!({"success": true, "errors": [], "result": decision}).to_string(), None).await;
         let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-        let result = request(&client, &endpoint, "test-key", &batch()).await.unwrap();
+        let result = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap();
         assert_eq!(result.model, "clef-flash");
         let requests = task.await.unwrap();
         let sent: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -1327,7 +1662,7 @@ pub(crate) mod tests {
         assert_eq!(sent["questions"]["r0"]["type"], "choice");
         let (url, task) = server(vec![200], json!({"success": true, "result": {"model": "clef-flash", "answers": {}, "usage": {}}}).to_string(), None).await;
         let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-flash");
-        assert_eq!(request(&client, &endpoint, "test-key", &batch()).await.unwrap_err().0, "malformed_output");
+        assert_eq!(request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap_err().0, "malformed_output");
         task.await.unwrap();
     }
 
@@ -1338,7 +1673,7 @@ pub(crate) mod tests {
         decision["model"] = json!("clef-omni");
         let (url, task) = server(vec![200], json!({"success": true, "errors": [], "result": decision}).to_string(), None).await;
         let endpoint = format!("{url}/client/v4/accounts/test/ai/run/@cf/cloudflare/clef-omni");
-        let result = request(&client, &endpoint, "test-key", &batch()).await.unwrap();
+        let result = request(&client, "jev", &endpoint, "test-key", &batch()).await.unwrap();
         assert_eq!(result.model, "clef-omni");
         let requests = task.await.unwrap();
         let sent: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -1411,7 +1746,7 @@ pub(crate) mod tests {
             (vec![500], Some("unavailable")),
         ] {
             let (url, server) = server(statuses.clone(), response().to_string(), None).await;
-            let result = request(&client, &url, "test-key", &batch()).await;
+            let result = request(&client, "jev", &url, "test-key", &batch()).await;
             if let Some(expected) = expected {
                 assert_eq!(result.unwrap_err().0, expected);
             } else {
@@ -1432,7 +1767,7 @@ pub(crate) mod tests {
         }
         let (url, task) = server(vec![200], "x".into(), Some(MAX_RESPONSE + 1)).await;
         assert_eq!(
-            request(&client, &url, "key", &batch())
+            request(&client, "jev", &url, "key", &batch())
                 .await
                 .unwrap_err()
                 .0,
@@ -1440,7 +1775,7 @@ pub(crate) mod tests {
         );
         task.await.unwrap();
         let (url, task) = server(vec![200], "{bad".into(), None).await;
-        let (reason, raw) = request(&client, &url, "key", &batch()).await.unwrap_err();
+        let (reason, raw) = request(&client, "jev", &url, "key", &batch()).await.unwrap_err();
         assert_eq!(reason, "malformed_output");
         assert_eq!(raw.unwrap(), b"{bad");
         task.await.unwrap();
@@ -1451,7 +1786,7 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         assert_eq!(
-            request(&short_client, &format!("http://{address}"), "key", &batch())
+            request(&short_client, "jev", &format!("http://{address}"), "key", &batch())
                 .await
                 .unwrap_err()
                 .0,
@@ -1676,7 +2011,7 @@ pub(crate) mod tests {
                 }
             }
         }, 7).await;
-        let merged = decide_batched(&client().unwrap(), &url, "test-key", &batch, None).await.unwrap();
+        let merged = decide_batched(&client().unwrap(), "jev", &url, "test-key", &batch, None).await.unwrap();
         let requests = task.await.unwrap();
         assert_eq!(requests.len(), 7);
         assert_eq!(merged.answers.keys().cloned().collect::<Vec<_>>(), ids);
@@ -1699,7 +2034,7 @@ pub(crate) mod tests {
             (400, json!({"detail": {"error_type": "invalid_question"}}).to_string(), "invalid_request")] {
             let (url, server) = server(vec![status], body, None).await;
             let sub = scoped_batch(&batch, &ids[..if reason == "request_overflow" { 1 } else { 2 }]);
-            let (actual, raw) = decide_batched(&client().unwrap(), &url, "test-key", &sub, None).await.unwrap_err();
+            let (actual, raw) = decide_batched(&client().unwrap(), "jev", &url, "test-key", &sub, None).await.unwrap_err();
             assert_eq!(actual, reason);
             assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
             assert_eq!(server.await.unwrap().len(), 1);
@@ -1736,11 +2071,11 @@ pub(crate) mod tests {
             (200, serde_json::to_string(&composed).unwrap()),
         ], None).await;
         let client = client().unwrap();
-        let mut answers = decide_batched(&client, &url, "test-key", &discovery, None).await.unwrap().answers;
+        let mut answers = decide_batched(&client, "jev", &url, "test-key", &discovery, None).await.unwrap().answers;
         let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &answers);
-        answers.extend(decide_batched(&client, &url, "test-key", &verification, None).await.unwrap().answers);
+        answers.extend(decide_batched(&client, "jev", &url, "test-key", &verification, None).await.unwrap().answers);
         let composition = evaluation::qualification_composition(&requirements, &classes, &remembered, &answers);
-        answers.extend(decide_batched(&client, &url, "test-key", &composition, None).await.unwrap().answers);
+        answers.extend(decide_batched(&client, "jev", &url, "test-key", &composition, None).await.unwrap().answers);
         let sent = server.await.unwrap().into_iter().map(|r| serde_json::from_str::<Value>(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect::<Vec<_>>();
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[1]["state"]["saved_qualifications"]["m0"]["statement"], "aws experience");
@@ -1787,7 +2122,7 @@ pub(crate) mod tests {
         let batch = evaluation::matching(&requirements, &classes, &[], &remembered);
         assert!(batch.questions.len() < MAX_QUESTIONS_PER_REQUEST);
         assert!(serde_json::to_vec(&batch).unwrap().len() > MAX_REQUEST);
-        let batches = request_batches(&batch).unwrap();
+        let batches = request_batches(&batch, request_budget("jev")).unwrap();
         assert!(batches.len() > 1);
         let mut sent = BTreeSet::new();
         for sub in &batches {
@@ -1799,11 +2134,11 @@ pub(crate) mod tests {
             sent.extend(referenced);
         }
         assert_eq!(sent.len(), remembered.len());
-        let merged = decide_batched(&client().unwrap(), ENDPOINT, "", &batch, Some("semantic_memory")).await.unwrap();
+        let merged = decide_batched(&client().unwrap(), "jev", ENDPOINT, "", &batch, Some("semantic_memory")).await.unwrap();
         assert_eq!(merged.answers.len(), batch.questions.len());
         let mut answers = merged.answers;
         let verification = evaluation::qualification_verification(&requirements, &classes, &remembered, &answers);
-        answers.extend(decide_batched(&client().unwrap(), ENDPOINT, "", &verification, Some("semantic_memory")).await.unwrap().answers);
+        answers.extend(decide_batched(&client().unwrap(), "jev", ENDPOINT, "", &verification, Some("semantic_memory")).await.unwrap().answers);
         let report = evaluation::build_report_with_qualifications(&requirements, &[], &classes, &answers,
             false, &remembered, &BTreeMap::new()).unwrap();
         assert_eq!(report["criteria"][0]["qualification"]["verdict"], "partially_have");
@@ -1828,7 +2163,7 @@ pub(crate) mod tests {
             model: "jev-latest".into(),
             questions,
         };
-        let merged = decide_batched(&client, ENDPOINT, "", &batch, Some("success"))
+        let merged = decide_batched(&client, "jev", ENDPOINT, "", &batch, Some("success"))
             .await
             .unwrap();
         assert_eq!(merged.answers.len(), MAX_QUESTIONS_PER_REQUEST + 10);
@@ -1855,7 +2190,7 @@ pub(crate) mod tests {
                 .map(|diagnostic| diagnostic.stream)
                 .collect::<Vec<_>>()
         };
-        // The hardcoded Jev path keeps its legacy stream byte-identical.
+        // The default Provider keeps its return stream byte-identical.
         let (_sender, receiver) = watch::channel(false);
         let jev = evaluate_with_transport(
             &Transport::jev(),
@@ -1871,7 +2206,7 @@ pub(crate) mod tests {
         assert_eq!(jev.lifecycle, "completed");
         let streams = provider_streams(&jev);
         assert!(!streams.is_empty());
-        assert!(streams.iter().all(|stream| *stream == "jev"));
+        assert!(streams.iter().all(|stream| *stream == "gemini"));
         // The free-tier hosted Provider files raw responses under its own slot.
         let (_sender, receiver) = watch::channel(false);
         let clef = evaluate_with_transport(
@@ -2068,7 +2403,7 @@ pub(crate) mod tests {
             assert_eq!(report["criteria"][0]["qualification"]["verdict"], json!(verdict));
             assert_eq!(report["criteria"][0]["qualification"]["matchKind"], "semantic");
             assert_eq!(report["score"], score);
-            let matching: Value = serde_json::from_slice(&result.diagnostics.iter().find(|d| d.stream == "jev" &&
+            let matching: Value = serde_json::from_slice(&result.diagnostics.iter().find(|d| d.stream == "gemini" &&
                 serde_json::from_slice::<Value>(&d.content).unwrap()["answers"].get("r0_memory0").is_some()).unwrap().content).unwrap();
             assert_eq!(matching["answers"]["r0_memory0"]["choice"], "m0");
             let profile: Value = serde_json::from_slice(&result.diagnostics.iter().find(|d| d.stream == "qualification_profile").unwrap().content).unwrap();
@@ -2268,6 +2603,36 @@ pub(crate) mod tests {
         .await;
         assert_ne!(blocked.status, "ready");
         assert!(!blocked.message.contains("192.168"));
+    }
+
+    #[tokio::test]
+    async fn gemini_limit_rejection_splits_the_batch_before_failing() {
+        let mut two = batch();
+        two.questions.insert("r1".into(), Question::new(
+            json!("Match again?"),
+            &[("meets", "Evidence"), ("unknown", "No evidence")],
+        ));
+        let limit = json!({"error": {"code": 400, "message": "Request contains 2 questions, which exceeds the maximum of 32."}}).to_string();
+        let (url, server) = server_replies(vec![(400, limit.clone()), (400, limit)], None).await;
+        let (reason, raw) = decide_batched(
+            &client().unwrap(), crate::provider::DECISION_PROVIDER_GEMINI, &url, "test-key", &two, None,
+        ).await.unwrap_err();
+        assert_eq!(reason, "request_overflow");
+        assert!(raw.is_none(), "Provider error bodies must stay out of diagnostics");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2, "a limit rejection must retry as smaller batches");
+        let body: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["questions"].as_object().unwrap().len(), 1, "the retry must halve the rejected batch");
+    }
+
+    #[tokio::test]
+    async fn gemini_server_errors_are_retried_before_failing() {
+        let (url, server) = server_replies(vec![(500, "{}".into()), (200, response().to_string())], None).await;
+        let result = request(
+            &client().unwrap(), crate::provider::DECISION_PROVIDER_GEMINI, &url, "test-key", &batch(),
+        ).await;
+        assert!(result.is_ok(), "a transient server error must not fail the Run");
+        assert_eq!(server.await.unwrap().len(), 2, "a 5xx must be retried once before giving up");
     }
 
     /// Loopback HTTP contract fixture for both real wire adapters, not inference.
