@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
@@ -231,15 +231,17 @@ function HistoryApp({ onBack, onSelect, onDeleted, onDeleteBusy, historyRevision
     } finally { setBusy(false); onDeleteBusy(false); }
   }
 
+  const refreshFromEffect = useEffectEvent(() => refresh());
+
   useEffect(() => {
-    void refresh();
+    void refreshFromEffect();
     if (!desktop) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     (async () => {
       try {
         unlisten = await listen(HISTORY_CHANGED_EVENT, () => {
-          void refresh();
+          void refreshFromEffect();
         });
         if (disposed) unlisten();
       } catch { /* event bridge unavailable outside the desktop runtime */
@@ -342,6 +344,8 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     await checkDiagnostics();
   }
 
+  const refreshFromEffect = useEffectEvent(() => refresh());
+
   async function notifyHistoryChanged() {
     try {
       await emit(HISTORY_CHANGED_EVENT);
@@ -361,7 +365,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
         else if (loaded.defaults) setConfig(loaded.defaults);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
-        await refresh();
+        await refreshFromEffect();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
       } finally { setBusy(false); }
@@ -702,6 +706,8 @@ function EvaluationApp() {
     }
   }
 
+  const refreshDiagnosticsFromEffect = useEffectEvent(() => refreshDiagnostics());
+
   function clearExpiredEvaluation(error: unknown) {
     if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'not_found') return false;
     selectionVersion.current++;
@@ -754,7 +760,7 @@ function EvaluationApp() {
     }
     async function load() {
       await loadSavedConfig();
-      await refreshDiagnostics().catch(() => {});
+      await refreshDiagnosticsFromEffect().catch(() => {});
       setBusy(false);
     }
     void load();
@@ -763,7 +769,7 @@ function EvaluationApp() {
   useEffect(() => {
     if (!desktop || busy || workBusy) return;
     const check = () => {
-      if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
+      if (document.visibilityState !== 'hidden') void refreshDiagnosticsFromEffect().catch(() => {});
     };
     const retry = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;

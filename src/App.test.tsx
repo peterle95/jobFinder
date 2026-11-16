@@ -328,7 +328,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config: expectedSaved });
   view.unmount();
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
+  vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
     if (command === 'list_remembered_qualifications') return [];
@@ -345,7 +345,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
 
 test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
   window.location.hash = '#/settings';
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
+  vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'snapshot_sources') return [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }];
