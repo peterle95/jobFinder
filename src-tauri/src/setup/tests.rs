@@ -18,6 +18,7 @@ pub(crate) fn fixture(root: &Path) -> Config {
         decision_provider: super::default_decision_provider(),
         decision_endpoint: super::default_decision_endpoint(),
         community_consent_endpoint: None,
+        document_generator: super::default_document_generator(),
     }
 }
 
@@ -699,4 +700,49 @@ fn config_rejects_webview_folder_ancestors_and_descendants_on_save_and_reload() 
     );
     assert_eq!(missing_webview.save(&config).status, "invalid");
     assert!(!missing_webview.webview_directory.exists());
+}
+
+#[test]
+fn document_generator_defaults_round_trips_and_rejects_unknown_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let path = store.directory.join("config.json");
+    let written =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    let mut config = fixture(temp.path());
+    assert_eq!(
+        store.defaults().document_generator,
+        DEFAULT_DOCUMENT_GENERATOR
+    );
+    // The default is not written, so older builds can still read the file.
+    assert_eq!(store.save(&config).status, "ready");
+    assert!(written().get("documentGenerator").is_none());
+    assert_eq!(
+        store.load().config.unwrap().document_generator,
+        DEFAULT_DOCUMENT_GENERATOR
+    );
+    for generator in ["algorithm", "opencode"] {
+        config.document_generator = generator.into();
+        assert_eq!(store.save(&config).status, "ready");
+        let file = written();
+        if generator == DEFAULT_DOCUMENT_GENERATOR {
+            assert!(file.get("documentGenerator").is_none());
+        } else {
+            assert_eq!(file["documentGenerator"], generator);
+        }
+        assert_eq!(store.load().config.unwrap().document_generator, generator);
+    }
+    let saved = fs::read(&path).unwrap();
+    for unknown in ["", "gpt", "Algorithm", "local"] {
+        config.document_generator = unknown.into();
+        assert_eq!(store.save(&config).status, "invalid", "saved {unknown:?}");
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+    let mut edited = serde_json::to_value(&fixture(temp.path())).unwrap();
+    edited["documentGenerator"] = "gpt".into();
+    fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+    assert!(
+        store.load().config.is_none(),
+        "a manually edited unknown generator must fail closed"
+    );
 }

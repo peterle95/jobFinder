@@ -1,8 +1,11 @@
 //! Opt-in diagnostics through the same storage/decision boundaries as the desktop.
 //! Never prints credentials, source paths, career text, or complete postings.
 #![allow(dead_code)]
+mod active_operation;
 mod command_store;
+mod documents;
 mod evaluation;
+mod frozen_documents;
 mod jev;
 mod opencode;
 mod provider;

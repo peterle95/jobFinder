@@ -1818,6 +1818,7 @@ pub(crate) mod tests {
             decision_provider: String::new(),
             decision_endpoint: String::new(),
             community_consent_endpoint: None,
+            document_generator: crate::setup::default_document_generator(),
         };
         assert_eq!(Transport::from_config(&empty), Transport::jev());
     }
@@ -3777,6 +3778,7 @@ pub(crate) mod tests {
             decision_provider: crate::setup::DECISION_PROVIDER_LOCAL.into(),
             decision_endpoint: endpoint.into(),
             community_consent_endpoint: None,
+            document_generator: crate::setup::default_document_generator(),
         }
     }
 

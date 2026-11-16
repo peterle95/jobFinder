@@ -31,7 +31,7 @@ pub(crate) struct Output {
     pub documents: Vec<GeneratedDocumentInput>,
     #[cfg_attr(
         not(test),
-        expect(
+        allow(
             dead_code,
             reason = "only tests read coverage until the generation explanation (plan step 11) records it"
         )

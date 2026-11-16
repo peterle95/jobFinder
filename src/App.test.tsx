@@ -314,6 +314,31 @@ test('Foundation separates sources from the engine and associates guidance with 
   expect(within(advanced).getByLabelText('OpenCode working directory')).toBeTruthy();
 });
 
+test('Settings chooses the default document generator and saves it with the configuration', async () => {
+  window.location.hash = '#/settings';
+  persisted = config;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'list_remembered_qualifications') return [];
+    return checks;
+  });
+  render(<App />);
+  const foundation = screen.getByRole('region', { name: 'Make yourself at home' });
+  await waitFor(() => expect((within(foundation).getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
+  const group = within(foundation).getByRole('group', { name: 'Document generator' });
+  const generator = within(group).getByRole('combobox', { name: 'Document generator' }) as HTMLSelectElement;
+  expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
+  expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
+  expect(generator.value).toBe('opencode');
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
+  fireEvent.change(generator, { target: { value: 'algorithm' } });
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. No career text leaves the machine.');
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'algorithm' } });
+});
+
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
   const expectedSaved = { ...config, decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };

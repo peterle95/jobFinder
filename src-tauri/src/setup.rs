@@ -41,6 +41,26 @@ pub struct Config {
     pub decision_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_consent_endpoint: Option<String>,
+    /// Default Document Generator id; a generation request may override it.
+    /// The default is not written, so a default configuration stays readable
+    /// by builds that predate the field.
+    #[serde(
+        default = "default_document_generator",
+        skip_serializing_if = "is_default_document_generator"
+    )]
+    pub document_generator: String,
+}
+
+/// The shipping default Document Generator (ADR 0011). It is what an absent
+/// configuration field and an absent request field mean.
+pub(crate) const DEFAULT_DOCUMENT_GENERATOR: &str = "opencode";
+
+pub(crate) fn default_document_generator() -> String {
+    DEFAULT_DOCUMENT_GENERATOR.into()
+}
+
+fn is_default_document_generator(value: &str) -> bool {
+    value == DEFAULT_DOCUMENT_GENERATOR
 }
 
 fn legacy_version() -> u8 {
@@ -206,6 +226,12 @@ fn normalize(
         }
     }
     validate_database(config)?;
+    if crate::frozen_documents::Generator::from_id(&config.document_generator).is_none() {
+        return Err(config_error(
+            "invalid",
+            "Choose the built-in generator or OpenCode as the document generator, then save again.",
+        ));
+    }
     let transport = Transport::from_config(config)
         .validated()
         .map_err(|error| config_error("invalid", error.message))?;
@@ -288,6 +314,7 @@ impl Store {
             decision_provider: default_decision_provider(),
             decision_endpoint: default_decision_endpoint(),
             community_consent_endpoint: None,
+            document_generator: default_document_generator(),
         }
     }
     pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {

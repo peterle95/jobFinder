@@ -194,6 +194,7 @@ mod tests {
             decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
             community_consent_endpoint: None,
+            document_generator: crate::setup::default_document_generator(),
         };
         let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
         assert_eq!(store.save(&config).status, "ready");
@@ -252,6 +253,7 @@ mod tests {
             decision_provider: crate::setup::DECISION_PROVIDER_JEV.into(),
             decision_endpoint: crate::setup::DECISION_ENDPOINT_JEV.into(),
             community_consent_endpoint: None,
+            document_generator: crate::setup::default_document_generator(),
         };
 
         assert_eq!(

@@ -389,13 +389,15 @@ async fn generate_documents(
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    let generator = frozen_documents::Generator::resolve(request.generator.as_deref())?;
+    let loaded = store.load();
+    let generator =
+        frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
     generator.check_readiness().await?;
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
     }
     let (_, kinds) = storage::validate_generate_documents_request(&request)?;
-    let config = store.load().config.ok_or(storage::StorageError {
+    let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
@@ -449,10 +451,12 @@ async fn generate_documents_direct(
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
-    let generator = frozen_documents::Generator::resolve(request.generator.as_deref())?;
+    let loaded = store.load();
+    let generator =
+        frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
     generator.check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
-    let config = store.load().config.ok_or(storage::StorageError {
+    let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;

@@ -3415,16 +3415,6 @@ fn algorithm_generates_direct_documents_without_opencode() {
         fixture.app.state::<ActiveOperations>().begin().is_ok(),
         "generation must release the active slot"
     );
-    // Absent still means OpenCode, whose readiness gates first.
-    assert_eq!(
-        fixture
-            .call(
-                "generate_documents_direct",
-                direct_from(&source, json!(["cv"]))
-            )
-            .unwrap_err()["code"],
-        "opencode_unavailable"
-    );
     assert_eq!(
         fixture
             .call(
@@ -3578,4 +3568,45 @@ fn postgres_algorithm_generation_records_local_provenance() {
     let outcome: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(outcome["outcome"], "primary_cv_not_english");
     assert_eq!(outcome["code"], "primary_cv_not_english");
+}
+
+#[test]
+fn requests_without_a_generator_use_the_configured_default() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let absent = || direct_from(&source, json!(["cv"]));
+    let generated = |result: Result<Value, Value>| {
+        result.unwrap()[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("- Built Rust systems experience into production services.")
+    };
+    fixture.config.document_generator = "algorithm".into();
+    fixture.save_config();
+    assert!(generated(
+        fixture.call("generate_documents_direct", absent())
+    ));
+    assert_eq!(
+        fixture
+            .call(
+                "generate_documents_direct",
+                with_generator(absent(), "opencode")
+            )
+            .unwrap_err()["code"],
+        "opencode_unavailable",
+        "an explicit request overrides the configured default"
+    );
+    fixture.config.document_generator = "opencode".into();
+    fixture.save_config();
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", absent())
+            .unwrap_err()["code"],
+        "opencode_unavailable"
+    );
+    assert!(generated(fixture.call(
+        "generate_documents_direct",
+        with_generator(absent(), "algorithm")
+    )));
 }

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import { useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
+import { generatorLabels, generatorPrivacy, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 import { DesignShell, StartView, ReportView, criterionExplanation, type DesignScreen } from './EvaluationViews';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
@@ -24,6 +24,7 @@ export type Config = {
   decisionProvider?: string;
   decisionEndpoint?: string;
   communityConsentEndpoint?: string | null;
+  documentGenerator?: DocumentGenerator;
 };
 export type Diagnostic = {
   id: string;
@@ -69,6 +70,8 @@ const defaults: Config = {
   decisionProvider: 'gemini',
   decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
 };
+// Mirror of DEFAULT_DOCUMENT_GENERATOR (setup.rs): the saved configuration omits the default.
+const defaultDocumentGenerator: DocumentGenerator = 'opencode';
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
 const jevEndpointDefault = 'https://api.typesafe.ai/v1/systemone';
@@ -509,6 +512,15 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
               <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
               <p className="helper setup-security" id="setup-security"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" /><path d="m8.5 12 2.5 2.5 4.5-5" /></svg><span>Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</span></p>
+            </fieldset>
+            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
+              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg></span>Document generator
+            </legend>
+              <label>Default for new documents<span className="setup-select"><select aria-label="Document generator" aria-describedby="generator-privacy" value={config.documentGenerator ?? defaultDocumentGenerator}
+                onChange={event => setConfig({ ...config, documentGenerator: event.target.value as DocumentGenerator })}>
+                {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
+              </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
+              <p className="helper setup-privacy" id="generator-privacy">{generatorPrivacy[config.documentGenerator ?? defaultDocumentGenerator]}</p>
             </fieldset>
             <details className="setup-advanced"><summary>Advanced local settings<span className="helper">Optional</span></summary>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local PostgreSQL</legend>

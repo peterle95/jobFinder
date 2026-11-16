@@ -2,7 +2,12 @@
 //! Callers own input capture/storage and retain their operation guard through persistence.
 #[cfg(test)]
 use crate::operation_tests;
-use crate::{active_operation::Operation, documents, opencode, setup::Config, sources, storage};
+use crate::{
+    active_operation::Operation,
+    documents, opencode,
+    setup::{self, Config},
+    sources, storage,
+};
 
 pub(crate) enum Origin<'a> {
     Evaluation {
@@ -72,13 +77,16 @@ impl Generator {
         Self::ALL.into_iter().find(|generator| generator.id() == id)
     }
 
-    /// The requested generator, or the default when the request names none.
-    /// An unknown id is the fixed `invalid` request error.
-    pub(crate) fn resolve(requested: Option<&str>) -> Result<Self, storage::StorageError> {
-        match requested {
-            None => Ok(Self::OpenCode),
-            Some(id) => Self::from_id(id).ok_or_else(storage::invalid_request),
-        }
+    /// The requested generator; else the configured default; else the shipping
+    /// default. An unknown requested id is the fixed `invalid` request error.
+    pub(crate) fn resolve(
+        requested: Option<&str>,
+        config: Option<&Config>,
+    ) -> Result<Self, storage::StorageError> {
+        let id = requested
+            .or(config.map(|config| config.document_generator.as_str()))
+            .unwrap_or(setup::DEFAULT_DOCUMENT_GENERATOR);
+        Self::from_id(id).ok_or_else(storage::invalid_request)
     }
 
     /// Whether this generator can run now. The built-in generator needs nothing

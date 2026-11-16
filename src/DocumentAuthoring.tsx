@@ -4,6 +4,13 @@ import { invoke } from '@tauri-apps/api/core';
 import DocumentPreview from './DocumentPreview';
 
 type DocumentKind = 'cv' | 'cover_letter';
+/** The component that writes a CV or cover letter (ADR 0011). */
+export type DocumentGenerator = 'algorithm' | 'opencode';
+export const generatorLabels: Record<DocumentGenerator, string> = { algorithm: 'Built-in (on this device)', opencode: 'OpenCode' };
+export const generatorPrivacy: Record<DocumentGenerator, string> = {
+  algorithm: 'Documents are composed on this device from your Primary CV. No career text leaves the machine.',
+  opencode: 'OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.',
+};
 export type GeneratedDocument = { id: string; kind: DocumentKind; generatedContent: string; content: string; updatedAt: string; generationRunId?: string | null };
 type DirectDocument = { kind: DocumentKind; content: string };
 type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[] };
