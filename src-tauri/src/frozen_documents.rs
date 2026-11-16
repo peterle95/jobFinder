@@ -143,6 +143,10 @@ pub(crate) async fn execute(
     let mut attempt = storage::GenerationAttempt {
         result: Ok(documents),
         lifecycle: "completed",
+        provider: "opencode",
+        endpoint: "unknown",
+        prompt_version: opencode::DOCUMENTS_PROMPT_VERSION,
+        contract_version: opencode::CONTRACT_VERSION,
         prompt,
         model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
         effort: output.effort.unwrap_or_else(|| "inherited".into()),

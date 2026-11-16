@@ -103,10 +103,15 @@ pub struct GeneratedDocumentInput {
 }
 
 /// Native-only terminal execution; direct drafts discard its metadata.
+/// The attempt carries the provenance of the Document Generator that produced it.
 #[derive(Debug)]
 pub(crate) struct GenerationAttempt {
     pub result: Result<Vec<GeneratedDocumentInput>, StorageError>,
     pub lifecycle: &'static str,
+    pub provider: &'static str,
+    pub endpoint: &'static str,
+    pub prompt_version: &'static str,
+    pub contract_version: &'static str,
     pub prompt: String,
     pub model: String,
     pub effort: String,
@@ -943,12 +948,12 @@ fn generation_request(
         evaluation_id: evaluation_id.into(),
         prior_run_id: Some(report_run_id.into()),
         prompt: generation.prompt.clone(),
-        prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
-        contract_version: crate::opencode::CONTRACT_VERSION.into(),
+        prompt_version: generation.prompt_version.into(),
+        contract_version: generation.contract_version.into(),
         model: generation.model.clone(),
         effort: generation.effort.clone(),
-        provider: "opencode".into(),
-        endpoint: "unknown".into(),
+        provider: generation.provider.into(),
+        endpoint: generation.endpoint.into(),
         lifecycle: generation.lifecycle.into(),
         diagnostics: generation.diagnostics.clone(),
     }
@@ -1396,6 +1401,10 @@ mod tests {
         GenerationAttempt {
             result: Ok(documents),
             lifecycle: "completed",
+            provider: "opencode",
+            endpoint: "unknown",
+            prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION,
+            contract_version: crate::opencode::CONTRACT_VERSION,
             prompt: "Frozen document fixture".into(),
             model: "fixture-model".into(),
             effort: "inherited".into(),
@@ -1605,6 +1614,149 @@ mod tests {
             .unwrap();
         admin.close().await;
         outcome.expect("Remembered qualification integration assertions failed");
+    }
+
+    #[tokio::test]
+    async fn postgres_generation_runs_record_the_attempt_provenance() {
+        let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
+            eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; generation provenance integration coverage was not run.");
+            return;
+        };
+        let options: PgConnectOptions = url.parse().unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_provenance_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
+        let exercise_pool = pool.clone();
+        let outcome = tokio::spawn(async move {
+            let report = serde_json::json!({"score": 100});
+            let evaluation = create_evaluation(
+                &exercise_pool,
+                CreateEvaluationRequest {
+                    posting: "provenance posting".into(),
+                    snapshots: vec![snapshot("cv.md", b"cv")],
+                },
+            )
+            .await
+            .unwrap();
+            let report_run = append_run_and_set_evaluation(
+                &exercise_pool,
+                run(&evaluation.id, None),
+                "accepted",
+                Some(report.clone()),
+            )
+            .await
+            .unwrap();
+            let local = |documents| GenerationAttempt {
+                provider: "local",
+                endpoint: "local",
+                prompt_version: "documents.algorithm.v1",
+                contract_version: "jobfinder.run.v1",
+                model: "jobfinder.algorithm".into(),
+                effort: "deterministic".into(),
+                ..generation(documents)
+            };
+            let documents = persist_generation(
+                &exercise_pool,
+                &evaluation.id,
+                &report_run.id,
+                &report,
+                local(vec![GeneratedDocumentInput {
+                    kind: "cv".into(),
+                    content: "local CV".into(),
+                }]),
+                false,
+            )
+            .await
+            .unwrap();
+            let mut failed = local(vec![]);
+            failed.reject(
+                "failed",
+                "failed",
+                error("primary_cv_not_english", "fixed message"),
+            );
+            assert_eq!(
+                persist_generation(
+                    &exercise_pool,
+                    &evaluation.id,
+                    &report_run.id,
+                    &report,
+                    failed,
+                    true,
+                )
+                .await
+                .unwrap_err()
+                .code,
+                "primary_cv_not_english"
+            );
+            let loaded = load_evaluation(&exercise_pool, &evaluation.id)
+                .await
+                .unwrap();
+            let generation_runs: Vec<_> = loaded
+                .runs
+                .iter()
+                .filter(|run| run.purpose == "document_generation")
+                .collect();
+            assert_eq!(generation_runs.len(), 2);
+            for run in &generation_runs {
+                assert_eq!(
+                    (
+                        run.provider.as_str(),
+                        run.endpoint.as_str(),
+                        run.prompt_version.as_str(),
+                        run.contract_version.as_str(),
+                        run.model.as_str(),
+                        run.effort.as_str(),
+                    ),
+                    (
+                        "local",
+                        "local",
+                        "documents.algorithm.v1",
+                        "jobfinder.run.v1",
+                        "jobfinder.algorithm",
+                        "deterministic",
+                    )
+                );
+            }
+            let completed = generation_runs
+                .iter()
+                .find(|run| run.lifecycle == "completed")
+                .unwrap();
+            assert_eq!(
+                documents[0].generation_run_id.as_deref(),
+                Some(completed.id.as_str())
+            );
+            let failed = generation_runs
+                .iter()
+                .find(|run| run.lifecycle == "failed")
+                .unwrap();
+            assert_eq!(failed.diagnostics.len(), 1);
+            assert_eq!(failed.diagnostics[0].kind, "generation_outcome");
+        })
+        .await;
+        pool.close().await;
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
+        admin.close().await;
+        outcome.expect("Generation provenance integration assertions failed");
     }
 
     #[tokio::test]
