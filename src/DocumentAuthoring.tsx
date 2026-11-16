@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import DocumentPreview from './DocumentPreview';
+import DocumentExplanation, { decodeExplanation } from './DocumentExplanation';
 
 type DocumentKind = 'cv' | 'cover_letter';
 /** The component that writes a CV or cover letter (ADR 0011). */
@@ -13,7 +14,10 @@ export const generatorPrivacy: Record<DocumentGenerator, string> = {
 };
 export type GeneratedDocument = { id: string; kind: DocumentKind; generatedContent: string; content: string; updatedAt: string; generationRunId?: string | null };
 type DirectDocument = { kind: DocumentKind; content: string };
-type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[]; runs?: { id: string; provider?: string }[] };
+// A direct draft keeps the explanation of the generation that produced it.
+type DirectResult = DirectDocument & { explanation?: unknown };
+type AuthoringRun = { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] };
+type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[]; runs?: AuthoringRun[] };
 type Origin = 'saved' | 'direct';
 type Pending = { contextKey: string; version: number; action: 'generate' | 'save' };
 type Options = {
@@ -81,7 +85,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const [pending, setPending] = useState<Pending | null>(null);
   const activeRequest = useRef<Pending | null>(null);
   const [replacements, setReplacements] = useState<Record<string, DocumentKind[]>>({});
-  const [directResults, setDirectResults] = useState<Record<string, DirectDocument[]>>({});
+  const [directResults, setDirectResults] = useState<Record<string, DirectResult[]>>({});
   const [printTarget, setPrintTarget] = useState<string | null>(null);
   // Per-generation override, kept per authoring context like drafts and notices.
   // Component state only: never saved and never in browser storage.
@@ -103,7 +107,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const gate = origin === 'direct' && !availability.desktop ? availability.direct
     : generator === 'opencode' && !availability.opencodeReady ? (origin === 'saved' ? 'Connect OpenCode to generate documents' : 'Connect OpenCode to tailor documents')
     : availability[origin];
-  const documents: (DirectDocument | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
+  const documents: (DirectResult | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
   const notice = notices[contextKey] ?? '';
   const keyFor = (document: DirectDocument | GeneratedDocument) => `${contextKey}:${origin === 'saved' && 'id' in document ? document.id : document.kind}`;
   const draftFor = (document: DirectDocument | GeneratedDocument) => drafts[origin][keyFor(document)] ?? document.content;
@@ -222,9 +226,10 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const { documents } = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...companyRequest } });
+        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
-        setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(result => result.kind === document.kind)), ...documents] }));
+        const documents = result.documents.map(document => ({ ...document, explanation: result.explanation }));
+        setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(fresh => fresh.kind === document.kind)), ...documents] }));
         clearUnchangedDrafts(documents, startingDrafts);
         setNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
       }
@@ -370,8 +375,11 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       const draft = draftFor(document);
       const key = keyFor(document);
       const label = documentName(document.kind);
+      const run = 'id' in document && document.generationRunId ? evaluation?.runs?.find(item => item.id === document.generationRunId) : undefined;
+      // Saved documents read the explanation their generation Run recorded; documents from before it have none.
+      const explanation = 'id' in document ? decodeExplanation(run?.diagnostics?.find(diagnostic => diagnostic.kind === 'document_explanation')?.content) : document.explanation;
       return <section className="generated-document document-workspace" key={key}><div>
-        {origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, evaluation?.runs?.find(run => run.id === document.generationRunId)?.provider) : 'Generation Run unavailable for this older document.'}</p>}
+        {origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, run?.provider) : 'Generation Run unavailable for this older document.'}</p>}
         <label>{label}<textarea aria-label={`${origin === 'direct' ? 'Tailored ' : ''}${label}`} value={draft}
           onChange={event => setDrafts(previous => ({ ...previous, [origin]: { ...previous[origin], [key]: event.target.value } }))} /></label>
         <div className="actions">
@@ -380,6 +388,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
           <button type="button" className="primary" onClick={() => print(document)} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>
         </div></div>
         <DocumentPreview markdown={draft} label={label} printable={document === activePrintDocument} />
+        <DocumentExplanation kind={document.kind} explanation={explanation} />
       </section>;
     })}
   </section>;

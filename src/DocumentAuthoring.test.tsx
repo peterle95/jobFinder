@@ -16,7 +16,7 @@ const directResult = (documents: unknown[], explanation: unknown = null) => ({ d
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
   generator = 'algorithm', opencodeReady = true, runs, desktop = true }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
-  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string }[]; desktop?: boolean;
+  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean;
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
@@ -225,6 +225,64 @@ test.each([
 ])('a saved document names the generator of its Run: %s', (provider, text) => {
   render(<AuthoringDesk saved documents={[{ ...savedCv, generationRunId: '42' }]} runs={[{ id: '42', provider }]} />);
   expect(screen.getByText(text)).toBeTruthy();
+});
+
+const explanationOf = (cvLine: string, letterLine: string) => ({ version: 1, generator: 'algorithm', truncated: false,
+  company: { name: 'Acme', role: null, focus: 'builds payment terminals', source: 'user', sourceUrl: null },
+  coverLetter: { form: 'company_match', dropped: 0, lines: [{ text: letterLine, job: 'Engineer, Gamma AG', matched: 'company', requirement: null }] },
+  cv: { requirements: [{ title: 'Rust systems experience', weight: 50, status: 'meets', eligible: true, evidence: [{ job: 'Engineer, Gamma AG', text: cvLine }] }] } });
+const explanationPanel = (label: string) => within(screen.getByLabelText(label).closest('.generated-document')!).queryByText('What went into this document')?.closest('details');
+
+test('saved documents show what went into them from the explanation their generation Run recorded', () => {
+  const bytes = (value: unknown) => Array.from(new TextEncoder().encode(JSON.stringify(value)));
+  const legacyLetter = { ...savedLetter, id: '44', generationRunId: '8' };
+  render(<AuthoringDesk saved documents={[{ ...savedCv, generationRunId: '7' }, legacyLetter]} runs={[
+    { id: '7', provider: 'local', diagnostics: [{ kind: 'document_explanation', content: bytes(explanationOf('Built Rust services.', 'Shipped terminal firmware.')) }] },
+    // A Run from before explanations were recorded.
+    { id: '8', provider: 'local', diagnostics: [] },
+  ]} />);
+  const cv = explanationPanel('CV')!;
+  expect(cv.textContent).toContain('Rust systems experience (meets)Built Rust services. From: Engineer, Gamma AG.');
+  expect(cv.textContent).not.toContain('Shipped terminal firmware.');
+  expect(explanationPanel('cover letter')).toBeUndefined();
+  cleanup();
+
+  // The letter of the same Run shows the letter part; malformed content shows nothing.
+  render(<AuthoringDesk saved documents={[{ ...savedLetter, generationRunId: '7' }, { ...savedCv, generationRunId: '9' }]} runs={[
+    { id: '7', diagnostics: [{ kind: 'document_explanation', content: bytes(explanationOf('Built Rust services.', 'Shipped terminal firmware.')) }] },
+    { id: '9', diagnostics: [{ kind: 'document_explanation', content: [0x7b, 0xff] }] },
+  ]} />);
+  const letter = explanationPanel('cover letter')!;
+  expect(letter.textContent).toContain('What the company does: builds payment terminals (typed by you)');
+  expect(letter.textContent).toContain('Shipped terminal firmware. From: Engineer, Gamma AG. Matches the company description.');
+  expect(explanationPanel('CV')).toBeUndefined();
+});
+
+test('direct drafts keep the explanation of the generation that produced them', async () => {
+  let second = false;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command !== 'generate_documents_direct') throw new Error('Unexpected command');
+    const kinds = (args as { request: { kinds: string[] } }).request.kinds;
+    const explanation = second ? explanationOf('Second CV line.', 'Second letter line.') : explanationOf('First CV line.', 'First letter line.');
+    second = true;
+    return directResult(kinds.map(kind => ({ kind, content: `# ${kind}` })), explanation);
+  });
+  render(<AuthoringDesk />);
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored both' }));
+  await screen.findByLabelText('Tailored CV');
+  expect(explanationPanel('Tailored CV')!.textContent).toContain('First CV line.');
+  expect(explanationPanel('Tailored cover letter')!.textContent).toContain('First letter line.');
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await waitFor(() => expect(explanationPanel('Tailored CV')!.textContent).toContain('Second CV line.'));
+  expect(explanationPanel('Tailored cover letter')!.textContent).toContain('First letter line.');
+});
+
+test('direct drafts without an explanation show nothing about their inputs', async () => {
+  vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cv', content: '# Direct CV' }]));
+  render(<AuthoringDesk />);
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByLabelText('Tailored CV');
+  expect(explanationPanel('Tailored CV')).toBeUndefined();
 });
 
 test.each([

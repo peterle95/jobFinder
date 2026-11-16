@@ -182,7 +182,7 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .filter-summary .helper { margin: 6px 0 0; }
 .filter-detail-body { margin-top: 14px; padding-top: 14px; border-top: 1px solid #d5e1ef; font-size: 14px; overflow-wrap: anywhere; }
 .filter-detail-body .criteria { max-height: 360px; overflow-y: auto; overscroll-behavior: contain; padding-right: 8px; }
-.filter-detail-body summary, .technical-details summary { min-height: 44px; padding: 12px 0; cursor: pointer; color: #244f9c; font-size: 13px; }
+.filter-detail-body summary, .technical-details summary, .document-explanation summary { min-height: 44px; padding: 12px 0; cursor: pointer; color: #244f9c; font-size: 13px; }
 .technical-details { border-top: 1px solid #d5e1ef; margin-top: 14px; }
 .run-metadata { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; margin: 0 0 16px; overflow-wrap: anywhere; }
 .run-metadata dt { color: #50627c; }
@@ -193,6 +193,11 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .generated-documents { border-top: 1px solid #c7d5e7; margin-top: 24px; padding-top: 20px; }
 .generated-document { border-top: 1px solid #d5dfeb; margin-top: 18px; padding-top: 18px; }
 .generated-document textarea { min-height: 220px; font-family: ui-monospace, Consolas, monospace; }
+/* Spans the editor and preview columns of the document workspace. */
+.document-explanation { grid-column: 1 / -1; border-top: 1px solid #d5e1ef; font-size: 14px; overflow-wrap: anywhere; }
+.document-explanation h5 { margin: 12px 0 6px; font-size: 14px; }
+.document-explanation ul { margin: 0 0 12px; padding-left: 20px; }
+.document-explanation li { margin-bottom: 6px; }
 .document-generator { max-width: 320px; }
 .company-details { max-width: 560px; }
 .company-details .field-error { margin: -8px 0 14px; font-size: 13px; color: #9b1c1c; }
