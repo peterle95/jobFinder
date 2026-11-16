@@ -710,6 +710,9 @@ fn document_generator_defaults_round_trips_and_rejects_unknown_values() {
     let written =
         || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
     let mut config = fixture(temp.path());
+    // ADR 0011: the built-in algorithm is the default Document Generator, so an
+    // installation whose file predates the field switches to it on upgrade.
+    assert_eq!(DEFAULT_DOCUMENT_GENERATOR, "algorithm");
     assert_eq!(
         store.defaults().document_generator,
         DEFAULT_DOCUMENT_GENERATOR

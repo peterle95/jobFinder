@@ -12,7 +12,7 @@ const savedLetter: GeneratedDocument = { id: '43', kind: 'cover_letter', content
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
-  generator = 'opencode', opencodeReady = true, runs }: {
+  generator = 'algorithm', opencodeReady = true, runs }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
   generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string }[];
 }) {
@@ -150,7 +150,7 @@ test.each([
     }
     throw new Error('Unexpected command');
   });
-  render(<AuthoringDesk saved={origin === 'saved'} />);
+  render(<AuthoringDesk saved={origin === 'saved'} generator="opencode" />);
   const generate = screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' });
   fireEvent.click(generate);
   await screen.findByDisplayValue('# Original CV');
@@ -411,10 +411,10 @@ test.each(['success', 'document_exists', 'provider_error'])('late generation %s 
     if (command === 'generate_documents') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
     throw new Error('Unexpected command');
   });
-  const view = render(<AuthoringDesk saved documents={[savedCv]} />);
+  const view = render(<AuthoringDesk generator="opencode" saved documents={[savedCv]} />);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Originating edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
-  view.rerender(<AuthoringDesk saved evaluationId="50" documents={[{ ...savedCv, id: '52', content: '# Other CV' }]} />);
+  view.rerender(<AuthoringDesk generator="opencode" saved evaluationId="50" documents={[{ ...savedCv, id: '52', content: '# Other CV' }]} />);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Other edit' } });
   expect(screen.queryByRole('button', { name: 'Cancel generation' })).toBeNull();
   expect(screen.queryByText('Generating from frozen snapshots...')).toBeNull();
@@ -426,7 +426,7 @@ test.each(['success', 'document_exists', 'provider_error'])('late generation %s 
   expect(screen.queryByLabelText('cover letter')).toBeNull();
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();
   expect(screen.queryByText(/Generated Documents saved|Existing generated content is protected|The OpenCode provider failed/)).toBeNull();
-  view.rerender(<AuthoringDesk saved documents={[savedCv]} />);
+  view.rerender(<AuthoringDesk generator="opencode" saved documents={[savedCv]} />);
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Originating edit');
   if (outcome === 'success') expect(screen.getByDisplayValue('# Original letter')).toBeTruthy();
   else if (outcome === 'document_exists') expect(screen.getByRole('button', { name: 'Replace cover letter' })).toBeTruthy();
@@ -592,17 +592,17 @@ test.each(['provider_error', 'cancelled'])('a late direct %s cannot change anoth
     }
     throw new Error('Unexpected command');
   });
-  const view = render(<AuthoringDesk posting="First posting" />);
+  const view = render(<AuthoringDesk generator="opencode" posting="First posting" />);
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
   await screen.findByDisplayValue('# First posting CV');
   fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Keep first edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  view.rerender(<AuthoringDesk posting="Another posting" />);
+  view.rerender(<AuthoringDesk generator="opencode" posting="Another posting" />);
   await act(async () => fail({ code, message: 'SECRET' }));
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
   expect(document.querySelector('.document-print-sheet')).toBeNull();
-  view.rerender(<AuthoringDesk posting="First posting" />);
+  view.rerender(<AuthoringDesk generator="opencode" posting="First posting" />);
   expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Keep first edit');
   expect(screen.getByText(code === 'provider_error' ? /The OpenCode provider failed/ : /Document tailoring cancelled/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();

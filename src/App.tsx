@@ -71,7 +71,7 @@ const defaults: Config = {
   decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
 };
 // Mirror of DEFAULT_DOCUMENT_GENERATOR (setup.rs): the saved configuration omits the default.
-const defaultDocumentGenerator: DocumentGenerator = 'opencode';
+const defaultDocumentGenerator: DocumentGenerator = 'algorithm';
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
 const jevEndpointDefault = 'https://api.typesafe.ai/v1/systemone';

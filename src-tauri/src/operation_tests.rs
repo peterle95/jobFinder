@@ -293,7 +293,7 @@ fn retry(evaluation: &Value) -> Value {
 }
 
 fn generate(evaluation: &Value, replace: bool) -> Value {
-    json!({"request": {"evaluationId": evaluation["id"], "kinds": ["cv"], "replaceExisting": replace}})
+    json!({"request": {"evaluationId": evaluation["id"], "kinds": ["cv"], "replaceExisting": replace, "generator": "opencode"}})
 }
 
 fn submit() -> Value {
@@ -959,7 +959,7 @@ fn postgres_recalculation_rolls_back_memory_and_rejects_queued_stale_work() {
 }
 
 fn direct() -> Value {
-    json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
+    json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"], "generator": "opencode"}})
 }
 
 fn assert_rejected_generation(
@@ -1343,7 +1343,7 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         let bytes = format!("Rust systems experience, fresh {}", kinds.join("+"));
         std::fs::write(&source, &bytes).unwrap();
         let before = session_tests::disk(fixture._root.path());
-        let request = json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds}});
+        let request = json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds, "generator": "opencode"}});
         let documents = fixture.call("generate_documents_direct", request).unwrap();
         assert_eq!(documents.as_array().unwrap().len(), kinds.len());
         for document in documents.as_array().unwrap() {
@@ -1370,7 +1370,7 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         .call(
             "generate_documents_direct",
             json!({"request": {
-                "posting": "Rust systems experience", "paths": [outside], "kinds": ["cv"],
+                "posting": "Rust systems experience", "paths": [outside], "kinds": ["cv"], "generator": "opencode",
             }}),
         )
         .unwrap_err();
@@ -1403,7 +1403,7 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
     let kinds = ["cover_letter", "cv"];
-    let request = json!({"request": {"evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false}});
+    let request = json!({"request": {"evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false, "generator": "opencode"}});
     let documents = fixture.call("generate_documents", request.clone()).unwrap();
     for document in documents.as_array().unwrap() {
         assert_frozen_document(
@@ -1430,7 +1430,7 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
         &fixture.window,
         "generate_documents",
         json!({"request": {
-            "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": true,
+            "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": true, "generator": "opencode",
         }}),
     );
     gate.wait();
@@ -1504,7 +1504,7 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
         .call(
             "generate_documents_direct",
             json!({"request": {
-                "posting": "Rust systems experience", "paths": [source], "kinds": kinds,
+                "posting": "Rust systems experience", "paths": [source], "kinds": kinds, "generator": "opencode",
             }}),
         )
         .unwrap();
@@ -1728,7 +1728,7 @@ fn guarded_commands_exclude_active_work_but_recalculation_remains_unguarded() {
         ("generate_documents_direct", direct()),
         (
             "generate_documents",
-            json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false}}),
+            json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false, "generator": "opencode"}}),
         ),
     ] {
         assert_eq!(
@@ -1878,7 +1878,7 @@ fn validation_and_execution_failures_release_each_guarded_command() {
         (
             "generate_documents_direct",
             json!({"request": {"posting": "x".repeat(1024 * 1024),
-            "paths": [], "kinds": ["cv"]}}),
+            "paths": [], "kinds": ["cv"], "generator": "opencode"}}),
             "invalid",
         ),
     ] {
@@ -2449,7 +2449,7 @@ fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring(
         .call(
             "generate_documents",
             json!({"request": {
-                "evaluationId": evaluation_id, "kinds": ["cover_letter"], "replaceExisting": false,
+                "evaluationId": evaluation_id, "kinds": ["cover_letter"], "replaceExisting": false, "generator": "opencode",
             }}),
         )
         .unwrap();
@@ -2952,7 +2952,7 @@ fn postgres_report_change_queued_before_acceptance_rejects_initial_generation() 
         &fixture.window,
         "generate_documents",
         json!({"request": {
-            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false, "generator": "opencode",
         }}),
     );
     gate.wait();
@@ -3609,4 +3609,55 @@ fn requests_without_a_generator_use_the_configured_default() {
         "generate_documents_direct",
         with_generator(absent(), "algorithm")
     )));
+}
+
+#[test]
+fn the_built_in_generator_is_the_default_without_opencode() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    // A configuration saved before the setting existed carries no field.
+    let saved = fixture.call("load_config", json!({})).unwrap();
+    assert!(saved["config"].get("documentGenerator").is_none());
+    let documents = fixture
+        .call(
+            "generate_documents_direct",
+            direct_from(&source, json!(["cv", "cover_letter"])),
+        )
+        .unwrap();
+    assert_eq!(documents.as_array().unwrap().len(), 2);
+    assert!(documents[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("- Built Rust systems experience into production services."));
+    assert!(documents[1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Dear Hiring Team,"));
+}
+
+#[test]
+fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let accepted = fixture
+        .call(
+            "start_evaluation",
+            json!({"posting": REQUIREMENTS_POSTING, "paths": [source],
+                "timeout_ms": null, "on_event": "__CHANNEL__:1"}),
+        )
+        .unwrap();
+    let request = json!({"request": {"evaluationId": accepted["id"], "kinds": ["cv"], "replaceExisting": false}});
+    let documents = fixture.call("generate_documents", request).unwrap();
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    let run = loaded["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(documents[0]["generationRunId"], run["id"]);
+    assert_eq!(run["provider"], "local");
+    assert_eq!(run["promptVersion"], "documents.algorithm.v1");
 }

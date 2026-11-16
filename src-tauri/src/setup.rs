@@ -53,7 +53,7 @@ pub struct Config {
 
 /// The shipping default Document Generator (ADR 0011). It is what an absent
 /// configuration field and an absent request field mean.
-pub(crate) const DEFAULT_DOCUMENT_GENERATOR: &str = "opencode";
+pub(crate) const DEFAULT_DOCUMENT_GENERATOR: &str = "algorithm";
 
 pub(crate) fn default_document_generator() -> String {
     DEFAULT_DOCUMENT_GENERATOR.into()

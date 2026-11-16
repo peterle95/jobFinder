@@ -330,13 +330,13 @@ test('Settings chooses the default document generator and saves it with the conf
   const generator = within(group).getByRole('combobox', { name: 'Document generator' }) as HTMLSelectElement;
   expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
   expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
-  expect(generator.value).toBe('opencode');
-  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
-  fireEvent.change(generator, { target: { value: 'algorithm' } });
+  expect(generator.value).toBe('algorithm');
   expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. No career text leaves the machine.');
+  fireEvent.change(generator, { target: { value: 'opencode' } });
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
-  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'algorithm' } });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode' } });
 });
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
@@ -740,7 +740,7 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
     runs: [{ id: 'session-run-1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
     if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: 'session-run-2', priorRunId: 'session-run-1', lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision', diagnostics: [] }] };
@@ -2035,7 +2035,7 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     { id: '43', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' },
   ];
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
     if (command === 'start_evaluation') return evaluation;
     if (command === 'generate_documents') return documents;
@@ -2072,6 +2072,32 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
   expect(within(screen.getByRole('main', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
   expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
   expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
+});
+
+test.each(['missing', 'ready'])('with the default configuration OpenCode %s does not gate fresh documents', async opencode => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') return [{ id: '42', kind: 'cv', generatedContent: '# Built-in CV', content: '# Built-in CV', updatedAt: 'now' }];
+    throw new Error('Unexpected command');
+  });
+  expect(config.documentGenerator).toBeUndefined();
+  render(<App />);
+  await screen.findByRole('button', { name: opencode === 'ready' ? 'History on • OpenCode connected' : 'History on • Connect OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
+    const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe('');
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByDisplayValue('# Built-in CV');
 });
 
 test('the built-in generator saves documents while OpenCode is missing and labels its on-device Run', async () => {
@@ -2345,7 +2371,7 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   const evaluation = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '2', createdAt: 'now',
     snapshots: [], runs: [{ id: '2', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' }], documents: [savedCv] };
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
     if (command === 'load_evaluation') return evaluation;
     if (command === 'generate_documents') {

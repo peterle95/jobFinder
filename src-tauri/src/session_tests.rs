@@ -573,7 +573,7 @@ fn direct_documents_need_no_evaluation_database_or_decision_engine() {
                 &window,
                 "generate_documents_direct",
                 json!({"request": {
-                    "posting": "Seeking a Rust developer", "paths": [source], "kinds": kinds,
+                    "posting": "Seeking a Rust developer", "paths": [source], "kinds": kinds, "generator": "opencode",
                 }}),
             )
         })
@@ -611,8 +611,7 @@ fn document_command_rejections_do_not_claim_existing_content() {
     let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .unwrap();
-    let request =
-        json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false}});
+    let request = json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false, "generator": "opencode"}});
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
     let unavailable = call(&window, "generate_documents", request.clone()).unwrap_err();
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
@@ -621,7 +620,7 @@ fn document_command_rejections_do_not_claim_existing_content() {
         &window,
         "generate_documents",
         json!({"request": {
-            "evaluationId": "1", "kinds": [], "replaceExisting": false,
+            "evaluationId": "1", "kinds": [], "replaceExisting": false, "generator": "opencode",
         }}),
     )
     .unwrap_err();
@@ -1047,7 +1046,7 @@ fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restar
     ] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
         assert_eq!(call(&window, "generate_documents", json!({"request": {
-            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false, "generator": "opencode",
         }})).unwrap_err()["code"], expected);
     }
     assert_eq!(

@@ -1057,7 +1057,7 @@ mod tests {
                 json!(["cover_letter"]),
                 json!(["cv", "cover_letter"]),
             ] {
-                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false}})).unwrap_err();
+                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false, "generator": "opencode"}})).unwrap_err();
                 if unavailable["code"] != "opencode_unavailable"
                     || unavailable["message"] != "OpenCode test adapter."
                 {
@@ -1093,6 +1093,7 @@ mod tests {
                         "evaluationId": evaluation["id"],
                         "kinds": ["cv", "cover_letter"],
                         "replaceExisting": false,
+                        "generator": "opencode",
                     },
                 }),
             )
@@ -1190,7 +1191,7 @@ mod tests {
                 let protected = call(
                     "generate_documents",
                     json!({"request": {
-                        "evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false,
+                        "evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false, "generator": "opencode",
                     }}),
                 )
                 .unwrap_err();
@@ -1199,7 +1200,7 @@ mod tests {
                 }
             }
             let missing_owner = call("generate_documents", json!({"request": {
-                "evaluationId": "9223372036854775807", "kinds": ["cv"], "replaceExisting": false,
+                "evaluationId": "9223372036854775807", "kinds": ["cv"], "replaceExisting": false, "generator": "opencode",
             }})).unwrap_err();
             if missing_owner["code"] != "not_found" {
                 return Err("a missing Evaluation must not authorize replacement".into());
@@ -1214,7 +1215,7 @@ mod tests {
             let no_report = call(
                 "generate_documents",
                 json!({"request": {
-                    "evaluationId": unaccepted["id"], "kinds": ["cv"], "replaceExisting": false,
+                    "evaluationId": unaccepted["id"], "kinds": ["cv"], "replaceExisting": false, "generator": "opencode",
                 }}),
             )
             .unwrap_err();
