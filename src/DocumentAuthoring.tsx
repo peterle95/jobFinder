@@ -222,7 +222,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const documents = await invoke<DirectDocument[]>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...companyRequest } });
+        const { documents } = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(result => result.kind === document.kind)), ...documents] }));
         clearUnchangedDrafts(documents, startingDrafts);

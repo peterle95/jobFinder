@@ -645,7 +645,7 @@ test('authoring both origins preserves pending Confirmations and participates in
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'load_evaluation') return evaluation;
     if (command === 'generate_documents') return new Promise(resolve => { finishGeneration = resolve; });
-    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Direct CV' }];
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cv', content: '# Direct CV' }], explanation: null };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -1327,7 +1327,7 @@ test('upgraded history composes manual Provider selection, retry, Confirmations 
       documents = documents.map(document => document.id === documentId ? { ...document, content } : document);
       return documents.find(document => document.id === documentId);
     }
-    if (command === 'generate_documents_direct') return [{ kind: 'cv', content: '# Ephemeral tailored CV' }];
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cv', content: '# Ephemeral tailored CV' }], explanation: null };
     throw new Error(`Unexpected command: ${command}`);
   });
   const view = render(<App />);
@@ -2108,6 +2108,8 @@ test('the built-in generator saves documents while OpenCode is missing and label
   let documents: GeneratedDocument[] = [];
   const evaluation = () => ({ id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
     snapshots: [], runs, documents });
+  const explanation = { version: 1, generator: 'algorithm', company: null, coverLetter: null, truncated: false,
+    cv: { requirements: [{ title: 'Rust', weight: 10, status: 'meets', eligible: true, evidence: [{ job: null, text: 'Built Rust services.' }] }] } };
   persisted = { ...config, documentGenerator: 'algorithm' };
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
@@ -2115,7 +2117,8 @@ test('the built-in generator saves documents while OpenCode is missing and label
     if (command === 'start_evaluation' || command === 'load_evaluation') return evaluation();
     if (command === 'generate_documents') {
       runs = [...runs, { ...producer, id: '42', priorRunId: '41', purpose: 'document_generation', provider: 'local', endpoint: 'local',
-        model: 'jobfinder.algorithm', effort: 'deterministic', promptVersion: 'documents.algorithm.v1', contractVersion: 'jobfinder.run.v1' }];
+        model: 'jobfinder.algorithm', effort: 'deterministic', promptVersion: 'documents.algorithm.v1', contractVersion: 'jobfinder.run.v1',
+        diagnostics: [{ position: 0, kind: 'document_explanation', content: Array.from(new TextEncoder().encode(JSON.stringify(explanation))), recordedAt: 'now' }] }];
       documents = [{ id: '50', kind: 'cv', content: '# Built-in CV', generatedContent: '# Built-in CV', generationRunId: '42', updatedAt: 'now' }];
       return documents;
     }
@@ -2143,6 +2146,9 @@ test('the built-in generator saves documents while OpenCode is missing and label
   expect(await within(card).findByText('Generated on this device by the built-in algorithm; no career text left the machine.')).toBeTruthy();
   expect(within(card).queryByText(/OpenCode uses its own provider configuration/)).toBeNull();
   expect(within(card).getByText('jobfinder.algorithm')).toBeTruthy();
+  // The explanation is not repeated as a raw diagnostic.
+  expect(within(card).queryByLabelText('document_explanation diagnostic')).toBeNull();
+  expect(within(card).queryByText(/Built Rust services/)).toBeNull();
 });
 
 test('the built-in generator tailors drafts while OpenCode is missing and shows its fixed errors', async () => {
@@ -2154,7 +2160,7 @@ test('the built-in generator tailors drafts while OpenCode is missing and shows 
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? 'missing' : 'ready' }));
     if (command === 'generate_documents_direct') {
       if (failure) throw failure;
-      return [{ kind: 'cv', content: '# Tailored built-in CV' }];
+      return { documents: [{ kind: 'cv', content: '# Tailored built-in CV' }], explanation: null };
     }
     throw new Error('Unexpected command');
   });
@@ -2945,8 +2951,8 @@ test.each([
       generated = true;
       return [savedCv];
     }
-    if (command === 'generate_documents_direct') return (args as { request: { kinds: string[] } }).request.kinds
-      .map(kind => ({ kind, content: `# Frontend ${kind}` }));
+    if (command === 'generate_documents_direct') return { documents: (args as { request: { kinds: string[] } }).request.kinds
+      .map(kind => ({ kind, content: `# Frontend ${kind}` })), explanation: null };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -2985,7 +2991,7 @@ test.each([
   vi.mocked(invoke).mockImplementation(async (command) => {
     if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
     if (command === 'run_diagnostics') return ready;
-    if (command === 'generate_documents_direct') return kinds.map(kind => ({ kind, content: `# Tailored ${kind}` }));
+    if (command === 'generate_documents_direct') return { documents: kinds.map(kind => ({ kind, content: `# Tailored ${kind}` })), explanation: null };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -3013,7 +3019,7 @@ test('start screen suggests company details when the posting field is left and s
     if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
     if (command === 'run_diagnostics') return ready;
     if (command === 'suggest_company_context') return companySuggestion;
-    if (command === 'generate_documents_direct') return [{ kind: 'cover_letter', content: '# Tailored letter' }];
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cover_letter', content: '# Tailored letter' }], explanation: null };
     throw new Error('Unexpected command');
   });
   const storage = vi.spyOn(Storage.prototype, 'setItem');

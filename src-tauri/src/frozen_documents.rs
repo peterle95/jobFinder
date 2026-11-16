@@ -205,6 +205,82 @@ struct Inputs<'a> {
     started: std::time::Instant,
 }
 
+/// The diagnostic kind of a generation explanation. It lives only in that
+/// generation's Run, like the company details it lists (ADR 0011).
+pub(crate) const EXPLANATION_KIND: &str = "document_explanation";
+/// Above this serialised size the CV evidence is cut to
+/// `TRUNCATED_EVIDENCE` lines per requirement.
+const EXPLANATION_LIMIT: usize = 256 * 1024;
+const TRUNCATED_EVIDENCE: usize = 3;
+
+/// What went into a generation (plan section 2.5): the confirmed company
+/// details, the CV lines the cover letter quotes and the CV coverage per
+/// requirement. OpenCode explanations carry neither letter nor CV evidence
+/// because jobFinder cannot observe which CV lines OpenCode used.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Explanation<'a> {
+    version: u8,
+    generator: &'static str,
+    company: Option<&'a storage::CompanyContext>,
+    cover_letter: Option<documents::LetterEvidence>,
+    cv: Option<documents::Coverage>,
+    /// Some CV evidence was left out to keep the explanation small.
+    truncated: bool,
+}
+
+/// Serialise the explanation, cutting the CV evidence when it exceeds `limit`.
+fn explanation_content(mut explanation: Explanation<'_>, limit: usize) -> Option<Vec<u8>> {
+    let content = serde_json::to_vec(&explanation).ok()?;
+    if content.len() <= limit {
+        return Some(content);
+    }
+    for requirement in explanation
+        .cv
+        .iter_mut()
+        .flat_map(|cv| cv.requirements.iter_mut())
+    {
+        if requirement.evidence.len() > TRUNCATED_EVIDENCE {
+            requirement.evidence.truncate(TRUNCATED_EVIDENCE);
+            explanation.truncated = true;
+        }
+    }
+    serde_json::to_vec(&explanation).ok()
+}
+
+/// Append the explanation as the last diagnostic, unless the Run could then
+/// no longer be stored; the documents never depend on it.
+fn record_explanation(
+    diagnostics: &mut Vec<storage::DiagnosticInput>,
+    explanation: Explanation<'_>,
+) {
+    let Some(content) = explanation_content(explanation, EXPLANATION_LIMIT) else {
+        return;
+    };
+    let total = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.content.len())
+        .sum::<usize>();
+    if diagnostics.len() < storage::RUN_DIAGNOSTICS_MAX
+        && content.len() <= storage::DIAGNOSTIC_BYTES_MAX
+        && total.saturating_add(content.len()) <= storage::RUN_DIAGNOSTIC_BYTES_MAX
+    {
+        diagnostics.push(storage::DiagnosticInput {
+            kind: EXPLANATION_KIND.into(),
+            content,
+        });
+    }
+}
+
+/// The explanation an attempt recorded, as JSON.
+pub(crate) fn explanation(attempt: &storage::GenerationAttempt) -> Option<serde_json::Value> {
+    attempt
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.kind == EXPLANATION_KIND)
+        .and_then(|diagnostic| serde_json::from_slice(&diagnostic.content).ok())
+}
+
 /// Compose on this device from the Primary CV. A composition error is a failed
 /// generation, recorded like any other rejected attempt.
 fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
@@ -223,8 +299,25 @@ fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
     };
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let composition_started = std::time::Instant::now();
+    let mut diagnostics = Vec::new();
     let (documents, prompt, failure) = match documents::compose(&request) {
-        Ok(output) => (output.documents, output.prompt, None),
+        Ok(output) => {
+            let explanation = Explanation {
+                version: 1,
+                generator: Generator::Algorithm.id(),
+                // Only the cover letter uses the company details.
+                company: output.letter.as_ref().and(inputs.company),
+                cover_letter: output.letter,
+                cv: inputs
+                    .kinds
+                    .iter()
+                    .any(|kind| kind == "cv")
+                    .then_some(output.coverage),
+                truncated: false,
+            };
+            record_explanation(&mut diagnostics, explanation);
+            (output.documents, output.prompt, None)
+        }
         Err(error) => (
             Vec::new(),
             documents::failure_prompt(&request),
@@ -242,7 +335,7 @@ fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
             prompt,
             model: documents::MODEL.into(),
             effort: documents::EFFORT.into(),
-            diagnostics: Vec::new(),
+            diagnostics,
             duration_ms: 0,
             stage_timings: storage::StageTimings {
                 prompt_build_ms,
@@ -335,6 +428,25 @@ async fn opencode_attempt(
             content: document.content,
         })
         .collect();
+    let mut diagnostics = output
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| storage::DiagnosticInput {
+            kind: diagnostic.stream.into(),
+            content: diagnostic.content,
+        })
+        .collect();
+    // jobFinder cannot observe which CV lines OpenCode used. OpenCode is not
+    // given the company details before plan step 15, so none are listed.
+    let explanation = Explanation {
+        version: 1,
+        generator: Generator::OpenCode.id(),
+        company: None,
+        cover_letter: None,
+        cv: None,
+        truncated: false,
+    };
+    record_explanation(&mut diagnostics, explanation);
     Ok(Produced {
         attempt: Ok(storage::GenerationAttempt {
             result: Ok(documents),
@@ -346,14 +458,7 @@ async fn opencode_attempt(
             prompt,
             model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
             effort: output.effort.unwrap_or_else(|| "inherited".into()),
-            diagnostics: output
-                .diagnostics
-                .into_iter()
-                .map(|diagnostic| storage::DiagnosticInput {
-                    kind: diagnostic.stream.into(),
-                    content: diagnostic.content,
-                })
-                .collect(),
+            diagnostics,
             duration_ms: 0,
             stage_timings: storage::StageTimings {
                 prompt_build_ms,
@@ -382,4 +487,80 @@ fn materialize(
         mapping.push(((*source).to_owned(), relative));
     }
     Ok(mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{Coverage, CoverageEvidence, CoverageRequirement};
+
+    fn with_evidence(lines: usize) -> Explanation<'static> {
+        Explanation {
+            version: 1,
+            generator: Generator::Algorithm.id(),
+            company: None,
+            cover_letter: None,
+            cv: Some(Coverage {
+                requirements: vec![CoverageRequirement {
+                    title: "Rust".into(),
+                    weight: 10,
+                    status: "direct".into(),
+                    eligible: true,
+                    evidence: (0..lines)
+                        .map(|line| CoverageEvidence {
+                            job: None,
+                            text: format!("Line {line}"),
+                        })
+                        .collect(),
+                }],
+            }),
+            truncated: false,
+        }
+    }
+
+    fn parsed(content: Option<Vec<u8>>) -> serde_json::Value {
+        serde_json::from_slice(&content.unwrap()).unwrap()
+    }
+
+    fn evidence(explanation: &serde_json::Value) -> usize {
+        explanation["cv"]["requirements"][0]["evidence"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn large_explanations_keep_three_evidence_lines_per_requirement() {
+        let small = parsed(explanation_content(with_evidence(5), EXPLANATION_LIMIT));
+        assert_eq!(small["truncated"], false);
+        assert_eq!(evidence(&small), 5);
+        let cut = parsed(explanation_content(with_evidence(5), 64));
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(evidence(&cut), 3);
+        assert_eq!(
+            cut["cv"]["requirements"][0]["evidence"][2]["text"],
+            "Line 2"
+        );
+        // Nothing was left out, so the explanation is complete.
+        let few = parsed(explanation_content(with_evidence(3), 64));
+        assert_eq!(few["truncated"], false);
+        assert_eq!(evidence(&few), 3);
+    }
+
+    #[test]
+    fn the_explanation_never_makes_a_run_unstorable() {
+        let stdout = |content: Vec<u8>| storage::DiagnosticInput {
+            kind: "stdout".into(),
+            content,
+        };
+        let mut diagnostics = vec![stdout(Vec::new()); storage::RUN_DIAGNOSTICS_MAX - 1];
+        record_explanation(&mut diagnostics, with_evidence(1));
+        assert_eq!(diagnostics.len(), storage::RUN_DIAGNOSTICS_MAX);
+        assert_eq!(diagnostics.last().unwrap().kind, EXPLANATION_KIND);
+        record_explanation(&mut diagnostics, with_evidence(1));
+        assert_eq!(diagnostics.len(), storage::RUN_DIAGNOSTICS_MAX);
+        let mut full = vec![stdout(vec![0; storage::RUN_DIAGNOSTIC_BYTES_MAX])];
+        record_explanation(&mut full, with_evidence(1));
+        assert_eq!(full.len(), 1);
+    }
 }

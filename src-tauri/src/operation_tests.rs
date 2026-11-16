@@ -434,7 +434,7 @@ fn terminal_outcomes(fixture: &Fixture) {
         accepted = result;
     }
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
 }
@@ -1069,6 +1069,19 @@ fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
     }
     assert_eq!(generation["diagnostics"][0]["kind"], "stdout");
     assert_eq!(generation["diagnostics"][0]["content"], json!(b"fake"));
+    // The explanation comes last and claims nothing about the CV lines used.
+    let explanation = generation["diagnostics"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(explanation["kind"], "document_explanation");
+    let bytes = serde_json::from_value::<Vec<u8>>(explanation["content"].clone()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"version": 1, "generator": "opencode", "company": null,
+            "coverLetter": null, "cv": null, "truncated": false})
+    );
     assert_eq!(
         fixture
             .call("generate_documents", generate(&accepted, false))
@@ -1219,7 +1232,7 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
                     "a failure affecting terminal storage cannot claim retained history");
             }
             assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
-            assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+            assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"], "cv");
             database.sql(remove);
         }
         let prior = fixture
@@ -1344,7 +1357,15 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         std::fs::write(&source, &bytes).unwrap();
         let before = session_tests::disk(fixture._root.path());
         let request = json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds, "generator": "opencode"}});
-        let documents = fixture.call("generate_documents_direct", request).unwrap();
+        let generated = fixture.call("generate_documents_direct", request).unwrap();
+        // jobFinder cannot observe which CV lines OpenCode used, and OpenCode
+        // is not given company details yet (plan step 15).
+        assert_eq!(
+            generated["explanation"],
+            json!({"version": 1, "generator": "opencode", "company": null,
+                "coverLetter": null, "cv": null, "truncated": false})
+        );
+        let documents = &generated["documents"];
         assert_eq!(documents.as_array().unwrap().len(), kinds.len());
         for document in documents.as_array().unwrap() {
             assert_frozen_document(&fixture, document, bytes.as_bytes(), &kinds, None, &source);
@@ -1381,7 +1402,7 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
     assert_eq!(session_tests::disk(fixture._root.path()), before);
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
 }
@@ -1508,7 +1529,7 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
             }}),
         )
         .unwrap();
-    for document in drafts.as_array().unwrap() {
+    for document in drafts["documents"].as_array().unwrap() {
         assert_frozen_document(
             &fixture,
             document,
@@ -1657,7 +1678,7 @@ fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
         }
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -1759,7 +1780,7 @@ fn guarded_commands_exclude_active_work_but_recalculation_remains_unguarded() {
         recalculated
     );
     assert_eq!(
-        call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     assert_eq!(
@@ -1785,9 +1806,12 @@ fn document_acceptance_keeps_exclusion_until_cleanup_settles() {
         "non-cancellable acceptance must still own cleanup"
     );
     gate.open();
-    assert_eq!(generation.join().unwrap().unwrap()[0]["kind"], "cv");
     assert_eq!(
-        call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        generation.join().unwrap().unwrap()["documents"][0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
 }
@@ -1844,7 +1868,7 @@ fn cancellation_after_valid_evaluation_output_discards_start_and_retry_results()
             result
         );
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -1886,7 +1910,7 @@ fn validation_and_execution_failures_release_each_guarded_command() {
         assert_eq!(error["code"], code, "{command}: {error}");
         assert!(!error.to_string().contains("PRIVATE"));
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -1900,7 +1924,7 @@ fn validation_and_execution_failures_release_each_guarded_command() {
         );
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
         std::env::set_var("JOBFINDER_FAKE_JEV", mode);
@@ -1919,7 +1943,8 @@ fn validation_and_execution_failures_release_each_guarded_command() {
                 expected
             );
             assert_eq!(
-                fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+                fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]
+                    ["kind"],
                 "cv"
             );
         }
@@ -1976,7 +2001,7 @@ fn cleanup_failure_settles_before_a_subsequent_direct_operation_can_start() {
     gate.open();
     assert_eq!(next.join().unwrap().unwrap_err()["code"], "cancelled");
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     assert_eq!(std::fs::read(source).unwrap(), b"Rust systems experience");
@@ -2024,7 +2049,7 @@ fn postgres_evaluation_owns_the_slot_while_terminal_persistence_is_blocked() {
     assert_eq!(result["runs"].as_array().unwrap().len(), 2);
     assert_eq!(result["acceptedReport"], accepted["acceptedReport"]);
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     database.sql("CREATE FUNCTION reject_test_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_run BEFORE INSERT ON runs FOR EACH ROW EXECUTE FUNCTION reject_test_run()");
@@ -2040,7 +2065,7 @@ fn postgres_evaluation_owns_the_slot_while_terminal_persistence_is_blocked() {
         result
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     database.sql("DROP TRIGGER reject_test_run ON runs; DROP FUNCTION reject_test_run()");
@@ -2118,7 +2143,7 @@ fn postgres_terminal_events_follow_recording_and_are_absent_on_rollback() {
         retained
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
 }
@@ -2200,7 +2225,7 @@ fn postgres_commit_failure_rolls_back_first_acceptance_for_start_and_retry() {
         json!(b"Rust systems experience")
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
 
@@ -2232,7 +2257,7 @@ fn postgres_commit_failure_rolls_back_first_acceptance_for_start_and_retry() {
         "neither the new Run/diagnostics nor first report/provenance may survive failed COMMIT"
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     database
@@ -2794,7 +2819,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
             code
         );
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -2843,7 +2868,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
         "retain observed metadata from discarded valid late output"
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     for (mode, lifecycle, outcome) in [
@@ -2860,7 +2885,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
         saved = assert_rejected_generation(&fixture, &saved, lifecycle, outcome);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -2888,7 +2913,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
         drop(locked);
         saved = assert_rejected_generation(&fixture, &saved, "failed", "cleanup_failed");
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -2925,7 +2950,7 @@ fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_releas
     assert!(!error.to_string().contains("PRIVATE"));
     assert_rejected_generation(&fixture, &saved, "failed", "persistence_failed");
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     database.sql("DROP TRIGGER reject_test_document ON generated_documents; DROP FUNCTION reject_test_document()");
@@ -3203,7 +3228,7 @@ fn postgres_generation_outage_returns_no_acceptance_or_retained_history_claim() 
         );
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         assert_eq!(
-            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
             "cv"
         );
     }
@@ -3271,7 +3296,7 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     );
     let disk = session_tests::disk(fixture._root.path());
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     assert_eq!(
@@ -3327,7 +3352,7 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
         "a discarded Session cannot announce a retained terminal result"
     );
     assert_eq!(
-        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
     assert_eq!(
@@ -3390,9 +3415,29 @@ fn algorithm_generates_direct_documents_without_opencode() {
         direct_from(&source, json!(["cv", "cover_letter"])),
         "algorithm",
     );
-    let documents = fixture.call("generate_documents_direct", request).unwrap();
-    let documents = documents.as_array().unwrap();
+    let generated = fixture.call("generate_documents_direct", request).unwrap();
+    let documents = generated["documents"].as_array().unwrap();
     assert_eq!(documents.len(), 2);
+    // The same explanation the generation Run records.
+    let explanation = &generated["explanation"];
+    assert_eq!(explanation["version"], 1);
+    assert_eq!(explanation["generator"], "algorithm");
+    assert_eq!(explanation["company"], Value::Null);
+    assert_eq!(explanation["truncated"], false);
+    let line = json!({"text": "Built Rust systems experience into production services.",
+        "job": "Rust Developer - Acme", "matched": "requirement",
+        "requirement": "Rust systems experience"});
+    assert_eq!(
+        explanation["coverLetter"],
+        json!({"form": "neutral", "lines": [line], "dropped": 0})
+    );
+    let requirement = &explanation["cv"]["requirements"][0];
+    assert_eq!(requirement["title"], "Rust systems experience");
+    assert_eq!(
+        requirement["evidence"],
+        json!([{"job": "Rust Developer - Acme",
+            "text": "Built Rust systems experience into production services."}])
+    );
     let content = |kind: &str| {
         documents
             .iter()
@@ -3478,7 +3523,7 @@ fn algorithm_cancellation_before_acceptance_wins() {
                 "generate_documents_direct",
                 with_generator(direct_from(&source, json!(["cv"])), "algorithm")
             )
-            .unwrap()[0]["kind"],
+            .unwrap()["documents"][0]["kind"],
         "cv",
         "cancellation releases the active slot"
     );
@@ -3534,6 +3579,19 @@ fn postgres_algorithm_generation_records_local_provenance() {
         assert!(loaded["documents"].as_array().unwrap().contains(document));
     }
     assert_eq!(loaded["documents"].as_array().unwrap().len(), 2);
+    // The Run records what went into the documents as its only diagnostic.
+    assert_eq!(run["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(run["diagnostics"][0]["kind"], "document_explanation");
+    let bytes =
+        serde_json::from_value::<Vec<u8>>(run["diagnostics"][0]["content"].clone()).unwrap();
+    let explanation: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(explanation["generator"], "algorithm");
+    assert_eq!(explanation["coverLetter"]["form"], "neutral");
+    assert_eq!(
+        explanation["cv"]["requirements"][0]["title"],
+        "Rust systems experience"
+    );
+    assert_eq!(explanation["truncated"], false);
 
     // A non-English Primary CV is a failed Run with only the fixed outcome.
     primary_cv(&mut fixture, GERMAN_CV);
@@ -3583,7 +3641,7 @@ fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
     let source = primary_cv(&mut fixture, ENGLISH_CV);
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
     let letter = |request: Value| {
-        fixture.call("generate_documents_direct", request).unwrap()[0]["content"]
+        fixture.call("generate_documents_direct", request).unwrap()["documents"][0]["content"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -3596,6 +3654,26 @@ fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
     ));
     assert!(confirmed.contains("\n\nI am applying for the Data Engineer position at Contoso.\n\n"));
     assert!(!neutral.contains("Contoso"));
+    // The explanation lists the normalised company details the letter used.
+    let explained = fixture
+        .call(
+            "generate_documents_direct",
+            with_company(
+                direct_from(&source, json!(["cover_letter"])),
+                json!({"name": " Contoso ", "role": "Data Engineer",
+                    "focus": "builds analytics for retailers.", "source": "user"}),
+            ),
+        )
+        .unwrap()["explanation"]
+        .clone();
+    assert_eq!(
+        explained["company"],
+        json!({"name": "Contoso", "role": "Data Engineer",
+            "focus": "builds analytics for retailers", "source": "user", "sourceUrl": null})
+    );
+    // No CV line shares two words with the phrase.
+    assert_eq!(explained["coverLetter"]["form"], "company");
+    assert_eq!(explained["cv"], Value::Null);
     // Empty company details are the same as none.
     assert_eq!(
         letter(with_company(
@@ -3681,6 +3759,21 @@ fn postgres_confirmed_company_details_are_recorded_in_the_generation_run_only() 
     ] {
         assert_eq!(prompt[key], expected, "{key}");
     }
+    // The Run's explanation lists the company details with their source.
+    let explanation = run["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["kind"] == "document_explanation")
+        .unwrap();
+    let bytes = serde_json::from_value::<Vec<u8>>(explanation["content"].clone()).unwrap();
+    let explanation: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        explanation["company"],
+        json!({"name": "Contoso", "role": "Data Engineer",
+            "focus": "builds analytics for retailers", "source": "website",
+            "sourceUrl": "https://contoso.example/about"})
+    );
     // Besides the Run and the letter written from it, nothing keeps the phrase:
     // not the Evaluation's own fields, not the configuration.
     let evaluation = loaded.as_object().unwrap().clone();
@@ -3704,7 +3797,7 @@ fn requests_without_a_generator_use_the_configured_default() {
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
     let absent = || direct_from(&source, json!(["cv"]));
     let generated = |result: Result<Value, Value>| {
-        result.unwrap()[0]["content"]
+        result.unwrap()["documents"][0]["content"]
             .as_str()
             .unwrap()
             .contains("- Built Rust systems experience into production services.")
@@ -3751,7 +3844,8 @@ fn the_built_in_generator_is_the_default_without_opencode() {
             "generate_documents_direct",
             direct_from(&source, json!(["cv", "cover_letter"])),
         )
-        .unwrap();
+        .unwrap()["documents"]
+        .clone();
     assert_eq!(documents.as_array().unwrap().len(), 2);
     assert!(documents[0]["content"]
         .as_str()

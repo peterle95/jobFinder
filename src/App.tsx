@@ -634,7 +634,8 @@ function RunTechnicalDetails({ run }: { run: Run }) {
       <p className="helper">{!generation ? privacyFor(run.provider ?? 'jev')
         : run.provider === 'local' ? 'Generated on this device by the built-in algorithm; no career text left the machine.'
         : 'OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder.'}</p>
-      {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
+      {/* Both have their own views; the explanation is shown with the document it describes. */}
+      {run.diagnostics?.filter(diagnostic => !['requirement_filter', 'document_explanation'].includes(diagnostic.kind)).map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
     </>}

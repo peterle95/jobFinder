@@ -45,22 +45,9 @@ pub(crate) struct Request<'a> {
 
 pub(crate) struct Output {
     pub documents: Vec<GeneratedDocumentInput>,
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "only tests read coverage until the generation explanation (plan step 11) records it"
-        )
-    )]
+    /// How the Primary CV covers each requirement.
     pub coverage: Coverage,
     /// What went into the cover letter; `None` when no letter was composed.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "only tests read the letter evidence until the generation explanation (plan step 11) records it"
-        )
-    )]
     pub letter: Option<LetterEvidence>,
     pub prompt: String,
 }

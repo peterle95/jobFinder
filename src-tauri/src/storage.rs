@@ -195,6 +195,15 @@ pub struct GeneratedDocumentInput {
     pub content: String,
 }
 
+/// Direct drafts with what went into them. The explanation is the generation
+/// Run's `document_explanation` diagnostic; it is `None` when none was recorded.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectDocuments {
+    pub documents: Vec<GeneratedDocumentInput>,
+    pub explanation: Option<serde_json::Value>,
+}
+
 /// Native-only terminal execution; direct drafts discard its metadata.
 /// The attempt carries the provenance of the Document Generator that produced it.
 #[derive(Debug)]
@@ -531,6 +540,13 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
     Ok((evaluation_id, prior_run_id))
 }
 
+/// The most diagnostics one Run keeps.
+pub(crate) const RUN_DIAGNOSTICS_MAX: usize = 1024;
+/// The largest single diagnostic, in bytes.
+pub(crate) const DIAGNOSTIC_BYTES_MAX: usize = 16 * 1024 * 1024;
+/// The most diagnostic bytes one Run keeps.
+pub(crate) const RUN_DIAGNOSTIC_BYTES_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), StorageError> {
     let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
     // Empty provider/endpoint backfill to the Jev default at insert time;
@@ -562,7 +578,7 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
             request.lifecycle.as_str(),
             "queued" | "running" | "completed" | "failed" | "incomplete" | "cancelled"
         )
-        || request.diagnostics.len() > 1024
+        || request.diagnostics.len() > RUN_DIAGNOSTICS_MAX
     {
         return Err(error("invalid", INVALID_MESSAGE));
     }
@@ -577,12 +593,12 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
                 .kind
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            || diagnostic.content.len() > 16 * 1024 * 1024
+            || diagnostic.content.len() > DIAGNOSTIC_BYTES_MAX
         {
             return Err(error("invalid", INVALID_MESSAGE));
         }
     }
-    if total > 64 * 1024 * 1024 {
+    if total > RUN_DIAGNOSTIC_BYTES_MAX {
         return Err(error("invalid", INVALID_MESSAGE));
     }
     Ok(())

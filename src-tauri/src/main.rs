@@ -452,7 +452,7 @@ async fn generate_documents_direct(
     request: storage::DirectDocumentsRequest,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveOperations>,
-) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
+) -> Result<storage::DirectDocuments, storage::StorageError> {
     let loaded = store.load();
     let generator =
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
@@ -472,7 +472,7 @@ async fn generate_documents_direct(
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
     })?;
     let operation = active_runs.begin()?;
-    frozen_documents::execute(
+    let attempt = frozen_documents::execute(
         &config,
         generator,
         frozen_documents::Origin::Direct {
@@ -483,8 +483,12 @@ async fn generate_documents_direct(
         company.as_ref(),
         &operation,
     )
-    .await?
-    .result
+    .await?;
+    let explanation = frozen_documents::explanation(&attempt);
+    Ok(storage::DirectDocuments {
+        documents: attempt.result?,
+        explanation,
+    })
 }
 
 #[tauri::command]

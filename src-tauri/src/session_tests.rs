@@ -581,7 +581,7 @@ fn direct_documents_need_no_evaluation_database_or_decision_engine() {
     std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
     std::env::remove_var("JOBFINDER_FAKE_JEV");
     for (result, kinds) in results.into_iter().zip(kinds) {
-        let documents = result.unwrap();
+        let documents = result.unwrap()["documents"].clone();
         assert_eq!(documents.as_array().unwrap().len(), kinds.len());
         for kind in kinds {
             assert!(documents

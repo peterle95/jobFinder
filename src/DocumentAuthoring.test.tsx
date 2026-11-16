@@ -8,6 +8,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const paths = ['C:\\disposable\\cv.md'];
 const savedCv: GeneratedDocument = { id: '42', kind: 'cv', content: '# Original CV', generatedContent: '# Original CV', updatedAt: 'now' };
 const savedLetter: GeneratedDocument = { id: '43', kind: 'cover_letter', content: '# Original letter', generatedContent: '# Original letter', updatedAt: 'now' };
+// generate_documents_direct returns the drafts with what went into them.
+const directResult = (documents: unknown[], explanation: unknown = null) => ({ documents, explanation });
 
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
@@ -33,7 +35,7 @@ beforeEach(() => vi.mocked(invoke).mockImplementation(async () => { throw new Er
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
 test.each(['saved', 'direct'] as const)('%s authoring previews and exports a cover letter without a CV', async origin => {
-  vi.mocked(invoke).mockResolvedValue([{ kind: 'cover_letter', content: savedLetter.content }]);
+  vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cover_letter', content: savedLetter.content }]));
   const printedSheets: (string | null)[][] = [];
   const print = vi.spyOn(window, 'print').mockImplementation(() => {
     printedSheets.push(Array.from(document.querySelectorAll('.document-print-sheet'), sheet => sheet.textContent));
@@ -79,7 +81,7 @@ test.each(['saved', 'direct'] as const)('%s authoring exports current drafts and
     if (command === 'generate_documents' || command === 'generate_documents_direct') {
       if (generated) return new Promise((_, reject) => { rejectGeneration = reject; });
       generated = true;
-      return origin === 'saved' ? [savedCv, savedLetter] : [savedCv, savedLetter].map(({ kind, content }) => ({ kind, content }));
+      return origin === 'saved' ? [savedCv, savedLetter] : directResult([savedCv, savedLetter].map(({ kind, content }) => ({ kind, content })));
     }
     if (command === 'cancel_active_evaluation') {
       if (cancellationFails) { cancellationFails = false; throw new Error('SECRET'); }
@@ -146,7 +148,7 @@ test.each([
     if (command === 'generate_documents' || command === 'generate_documents_direct') {
       if (generated) throw { code, message: 'SECRET' };
       generated = true;
-      return origin === 'saved' ? [savedCv] : [{ kind: 'cv', content: '# Original CV' }];
+      return origin === 'saved' ? [savedCv] : directResult([{ kind: 'cv', content: '# Original CV' }]);
     }
     throw new Error('Unexpected command');
   });
@@ -180,7 +182,7 @@ test.each([
       if (command === 'generate_documents' || command === 'generate_documents_direct') {
         if (generated) throw { code, message };
         generated = true;
-        return origin === 'saved' ? [savedCv] : [{ kind: 'cv', content: '# Original CV' }];
+        return origin === 'saved' ? [savedCv] : directResult([{ kind: 'cv', content: '# Original CV' }]);
       }
       throw new Error('Unexpected command');
     });
@@ -371,14 +373,14 @@ test.each(['success', 'failure'])('a late save %s stays with its document after 
 });
 
 test.each(['saved', 'direct'] as const)('successful %s generation retains edits made after generation started', async origin => {
-  let finish!: (documents: GeneratedDocument[]) => void;
+  let finish!: (result: unknown) => void;
   let first = true;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'generate_documents' || command === 'generate_documents_direct') {
       if (first) {
         first = false;
         if (origin === 'saved') throw { code: 'document_exists' };
-        return [savedCv, savedLetter];
+        return directResult([savedCv, savedLetter]);
       }
       return new Promise(resolve => { finish = resolve; });
     }
@@ -396,7 +398,8 @@ test.each(['saved', 'direct'] as const)('successful %s generation retains edits 
   fireEvent.click(screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' }));
   if (origin === 'saved') fireEvent.click(await screen.findByRole('button', { name: 'Replace CV' }));
   fireEvent.change(screen.getByLabelText(cvLabel), { target: { value: '# Edit during generation' } });
-  await act(async () => finish([{ ...savedCv, content: '# Regenerated CV', generatedContent: '# Regenerated CV' }]));
+  const regenerated = [{ ...savedCv, content: '# Regenerated CV', generatedContent: '# Regenerated CV' }];
+  await act(async () => finish(origin === 'saved' ? regenerated : directResult(regenerated)));
   expect((screen.getByLabelText(cvLabel) as HTMLTextAreaElement).value).toBe('# Edit during generation');
   expect((screen.getByLabelText(letterLabel) as HTMLTextAreaElement).value).toBe('Keep sibling draft');
   expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
@@ -435,7 +438,7 @@ test.each(['success', 'document_exists', 'provider_error'])('late generation %s 
 });
 
 test.each(['saved', 'direct'] as const)('resetting %s authoring invalidates pending generation without releasing active work early', async origin => {
-  let finish!: (documents: GeneratedDocument[]) => void;
+  let finish!: (result: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'generate_documents' || command === 'generate_documents_direct') return new Promise(resolve => { finish = resolve; });
     throw new Error('Unexpected command');
@@ -445,12 +448,12 @@ test.each(['saved', 'direct'] as const)('resetting %s authoring invalidates pend
   fireEvent.click(screen.getByRole('button', { name: generateLabel }));
   fireEvent.click(screen.getByRole('button', { name: origin === 'saved' ? 'Reset saved authoring' : 'Reset all authoring' }));
   expect((screen.getByRole('button', { name: generateLabel }) as HTMLButtonElement).disabled).toBe(true);
-  await act(async () => finish([origin === 'saved' ? savedLetter : savedCv]));
+  await act(async () => finish(origin === 'saved' ? [savedLetter] : directResult([savedCv])));
   expect(screen.queryByLabelText(origin === 'saved' ? 'cover letter' : 'Tailored CV')).toBeNull();
   expect(screen.queryByText(/Generated Documents saved|Tailored drafts ready/)).toBeNull();
   expect((screen.getByRole('button', { name: generateLabel }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: generateLabel }));
-  await act(async () => finish([origin === 'saved' ? savedLetter : savedCv]));
+  await act(async () => finish(origin === 'saved' ? [savedLetter] : directResult([savedCv])));
   expect(screen.getByDisplayValue(origin === 'saved' ? '# Original letter' : '# Original CV')).toBeTruthy();
 });
 
@@ -512,7 +515,7 @@ test('a delayed copy notice cannot overwrite a newer generation outcome', async 
 });
 
 test('keeps saved and direct edits separate and mounts only the selected document print sheet', async () => {
-  vi.mocked(invoke).mockResolvedValue([ { kind: 'cv', content: '# Tailored CV' }, { kind: 'cover_letter', content: '# Tailored letter' } ]);
+  vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cv', content: '# Tailored CV' }, { kind: 'cover_letter', content: '# Tailored letter' }]));
   const print = vi.spyOn(window, 'print').mockImplementation(() => {});
   const view = render(<AuthoringDesk saved documents={[savedCv]} />);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Saved-origin edit' } });
@@ -550,11 +553,11 @@ test('keeps saved and direct edits separate and mounts only the selected documen
 });
 
 test('direct drafts stay bound to their posting across pending requests', async () => {
-  let finish!: (documents: { kind: string; content: string }[]) => void;
+  let finish!: (result: unknown) => void;
   const pending = new Promise(resolve => { finish = resolve; });
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'generate_documents_direct') return (args as { request: { posting: string } }).request.posting === 'First posting'
-      ? [{ kind: 'cv', content: '# First CV' }] : pending;
+      ? directResult([{ kind: 'cv', content: '# First CV' }]) : pending;
     throw new Error('Unexpected command');
   });
   const view = render(<AuthoringDesk posting="First posting" />);
@@ -567,7 +570,7 @@ test('direct drafts stay bound to their posting across pending requests', async 
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
   view.rerender(<AuthoringDesk posting="Third posting" />);
-  await act(async () => finish([{ kind: 'cv', content: '# Second CV' }]));
+  await act(async () => finish(directResult([{ kind: 'cv', content: '# Second CV' }])));
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
   expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
   expect(document.querySelector('.document-print-sheet')).toBeNull();
@@ -587,7 +590,7 @@ test.each(['provider_error', 'cancelled'])('a late direct %s cannot change anoth
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'run_diagnostics') return [];
     if (command === 'generate_documents_direct') {
-      if (first) { first = false; return [{ kind: 'cv', content: '# First posting CV' }]; }
+      if (first) { first = false; return directResult([{ kind: 'cv', content: '# First posting CV' }]); }
       return new Promise((_, reject) => { fail = reject; });
     }
     throw new Error('Unexpected command');
@@ -612,7 +615,7 @@ test.each(['provider_error', 'cancelled'])('a late direct %s cannot change anoth
 test.each(['saved', 'direct'] as const)('%s authoring sends the generator chosen for this document without saving it', async origin => {
   const command = origin === 'saved' ? 'generate_documents' : 'generate_documents_direct';
   vi.mocked(invoke).mockImplementation(async name => {
-    if (name === command) return origin === 'saved' ? [savedCv] : [{ kind: 'cv', content: '# Original CV' }];
+    if (name === command) return origin === 'saved' ? [savedCv] : directResult([{ kind: 'cv', content: '# Original CV' }]);
     throw new Error('Unexpected command');
   });
   const storage = vi.spyOn(Storage.prototype, 'setItem');
@@ -676,7 +679,7 @@ test.each([true, false])('a built-in failure suggests OpenCode only when it is r
 
 // Company details for the cover letter (plan step 10).
 const contoso = { name: 'Contoso', role: 'Data Engineer', focus: 'builds analytics for retailers', sourceText: 'Contoso builds analytics for retailers.', germanSection: false, websiteCandidates: [] };
-function mockCompany(suggestions: Record<string, unknown>[], documents: (origin: 'saved' | 'direct') => unknown = origin => origin === 'saved' ? [savedLetter] : [{ kind: 'cover_letter', content: savedLetter.content }]) {
+function mockCompany(suggestions: Record<string, unknown>[], documents: (origin: 'saved' | 'direct') => unknown = origin => origin === 'saved' ? [savedLetter] : directResult([{ kind: 'cover_letter', content: savedLetter.content }])) {
   let call = 0;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'suggest_company_context') return suggestions[Math.min(call++, suggestions.length - 1)];
