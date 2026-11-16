@@ -149,6 +149,21 @@ cargo test --manifest-path src-tauri/Cargo.toml -j 2 -- --nocapture 2>&1 | Selec
 
   The command must print nothing.
 
+- Recipe that worked on the owner's machine (2026-11-16, environment phase): PostgreSQL 17 binaries are installed under `C:\Program Files\PostgreSQL\17\bin`. Do not use the installed `postgresql-x64-17` service (its administrator credentials are not known to agents) and do not change services; start a throwaway cluster as the current user instead. Password authentication is required: the provisioning test checks that a wrong password is rejected, which fails under `trust`.
+
+```powershell
+$bin = 'C:\Program Files\PostgreSQL\17\bin'
+$dir = Join-Path $env:TEMP 'jobfinder-testdb'
+$pw = [guid]::NewGuid().ToString('N')
+Set-Content -NoNewline -Path "$dir-pw.txt" -Value $pw
+& "$bin\initdb.exe" -D $dir -U jfadmin --auth=scram-sha-256 --pwfile="$dir-pw.txt" -E UTF8 --locale=C
+Start-Process -WindowStyle Hidden "$bin\pg_ctl.exe" -ArgumentList "-D `"$dir`" -l `"$dir.log`" -o `"-p 54329 -c listen_addresses=127.0.0.1`" start"
+$env:JOBFINDER_TEST_DATABASE_URL = "postgres://jfadmin:$pw@127.0.0.1:54329/postgres"
+# When finished: & "$bin\pg_ctl.exe" -D $dir stop; Remove-Item -Recurse -Force $dir, "$dir-pw.txt", "$dir.log"
+```
+
+  Start `pg_ctl` detached as shown: run directly from an agent shell it keeps the output handle open and the call does not return. With the database set, `cargo test` takes about 3.5 minutes instead of about 12 seconds.
+
 ### Optional
 
 **E5. Adopt rustfmt (approved, D9).** Justification: the sources are not rustfmt-formatted, so a formatter cannot be used as a check and an accidental `cargo fmt` rewrites 18 files. One commit containing only `cargo fmt --manifest-path src-tauri/Cargo.toml`, then add `cargo fmt --manifest-path src-tauri/Cargo.toml --check` to `ci.yml`. Do it before step 1 or not at all during this feature. Verify: standard checks; the commit diff contains whitespace and layout changes only.
