@@ -12,6 +12,9 @@ mod command_store;
 mod active_operation;
 mod evaluation_run;
 mod frozen_documents;
+// Not wired to a command yet; the generator seam (plan step 2) removes this allow.
+#[allow(dead_code)]
+mod documents;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
