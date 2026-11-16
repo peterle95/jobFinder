@@ -28,47 +28,56 @@ fn heading(text: &str) -> String {
         .join(" ")
 }
 
-fn context_heading(text: &str) -> bool {
+/// Headings that introduce the hiring company. Shared with the company
+/// suggestion so both read a posting's sections the same way.
+pub(crate) fn company_heading(text: &str) -> bool {
     matches!(
         heading(text).as_str(),
-        "benefits"
-            | "perks"
-            | "compensation"
-            | "salary"
-            | "what we offer"
-            | "our offer"
-            | "about us"
+        "about us"
             | "about the company"
             | "who we are"
             | "company overview"
-            | "how to apply"
-            | "application process"
-            | "equal opportunity"
-            | "diversity and inclusion"
             | "über uns"
             | "ueber uns"
             | "wer wir sind"
             | "unser unternehmen"
             | "unternehmen"
-            | "wir bieten"
-            | "wir bieten dir"
-            | "wir bieten ihnen"
-            | "was wir bieten"
-            | "das bieten wir dir"
-            | "das bieten wir ihnen"
-            | "deine benefits"
-            | "ihre benefits"
-            | "unser angebot"
-            | "deine vorteile"
-            | "vergütung"
-            | "gehalt"
-            | "bewerbung"
-            | "jetzt bewerben"
-            | "so bewirbst du dich"
-            | "bewerbungsprozess"
-            | "was du davon hast"
-            | "wie es weitergeht"
     )
+}
+
+fn context_heading(text: &str) -> bool {
+    company_heading(text)
+        || matches!(
+            heading(text).as_str(),
+            "benefits"
+                | "perks"
+                | "compensation"
+                | "salary"
+                | "what we offer"
+                | "our offer"
+                | "how to apply"
+                | "application process"
+                | "equal opportunity"
+                | "diversity and inclusion"
+                | "wir bieten"
+                | "wir bieten dir"
+                | "wir bieten ihnen"
+                | "was wir bieten"
+                | "das bieten wir dir"
+                | "das bieten wir ihnen"
+                | "deine benefits"
+                | "ihre benefits"
+                | "unser angebot"
+                | "deine vorteile"
+                | "vergütung"
+                | "gehalt"
+                | "bewerbung"
+                | "jetzt bewerben"
+                | "so bewirbst du dich"
+                | "bewerbungsprozess"
+                | "was du davon hast"
+                | "wie es weitergeht"
+        )
 }
 
 fn qualification_heading(text: &str) -> bool {
@@ -169,7 +178,7 @@ fn responsibility_heading(text: &str) -> bool {
     )
 }
 
-pub(super) fn known_heading(text: &str) -> bool {
+pub(crate) fn known_heading(text: &str) -> bool {
     context_heading(text)
         || qualification_heading(text)
         || responsibility_heading(text)
@@ -413,6 +422,89 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMPANY_HEADINGS: &[&str] = &[
+        "about us",
+        "about the company",
+        "who we are",
+        "company overview",
+        "über uns",
+        "ueber uns",
+        "wer wir sind",
+        "unser unternehmen",
+        "unternehmen",
+    ];
+
+    /// The full set `context_heading` recognised before the company headings
+    /// were split out; the split must not change it.
+    const CONTEXT_HEADINGS: &[&str] = &[
+        "benefits",
+        "perks",
+        "compensation",
+        "salary",
+        "what we offer",
+        "our offer",
+        "about us",
+        "about the company",
+        "who we are",
+        "company overview",
+        "how to apply",
+        "application process",
+        "equal opportunity",
+        "diversity and inclusion",
+        "über uns",
+        "ueber uns",
+        "wer wir sind",
+        "unser unternehmen",
+        "unternehmen",
+        "wir bieten",
+        "wir bieten dir",
+        "wir bieten ihnen",
+        "was wir bieten",
+        "das bieten wir dir",
+        "das bieten wir ihnen",
+        "deine benefits",
+        "ihre benefits",
+        "unser angebot",
+        "deine vorteile",
+        "vergütung",
+        "gehalt",
+        "bewerbung",
+        "jetzt bewerben",
+        "so bewirbst du dich",
+        "bewerbungsprozess",
+        "was du davon hast",
+        "wie es weitergeht",
+    ];
+
+    #[test]
+    fn context_headings_are_pinned_and_company_headings_are_a_subset() {
+        for value in CONTEXT_HEADINGS {
+            assert!(context_heading(value), "{value}");
+            assert_eq!(
+                company_heading(value),
+                COMPANY_HEADINGS.contains(value),
+                "{value}"
+            );
+        }
+        for value in COMPANY_HEADINGS {
+            assert!(CONTEXT_HEADINGS.contains(value), "{value}");
+        }
+        // Normalisation is shared: markup, case, and trailing colons do not matter.
+        assert!(company_heading("## About Us:"));
+        assert!(company_heading("**Über uns**"));
+        for value in [
+            "about acme",
+            "about the role",
+            "requirements",
+            "what you'll do",
+            "company",
+            "",
+        ] {
+            assert!(!context_heading(value), "{value}");
+            assert!(!company_heading(value), "{value}");
+        }
+    }
 
     #[test]
     fn excludes_recruiting_hook_but_keeps_actual_qualifications() {

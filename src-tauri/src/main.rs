@@ -2,6 +2,7 @@
 
 mod active_operation;
 mod command_store;
+mod company;
 mod documents;
 mod evaluation;
 mod evaluation_run;
@@ -548,6 +549,14 @@ async fn delete_evaluation(
     result
 }
 
+/// Suggests company details from the posting text. Pure: no storage, no
+/// network, and it does not take the operation slot.
+#[tauri::command]
+fn suggest_company_context(posting: String) -> Result<company::Suggestion, storage::StorageError> {
+    storage::validate_submission(&posting, 0)?;
+    Ok(company::from_posting(&posting))
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -591,7 +600,8 @@ fn main() {
             clear_evaluations,
             remember_qualification,
             list_remembered_qualifications,
-            delete_remembered_qualification
+            delete_remembered_qualification,
+            suggest_company_context
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -669,6 +679,45 @@ mod tests {
             ("cancelled", "cancelled")
         );
         assert!(output.report.is_none());
+    }
+
+    #[test]
+    fn suggest_company_context_command_validates_the_posting_and_needs_no_setup() {
+        // No Store, Session or operation slot is managed: the command must not
+        // need any of them.
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![suggest_company_context])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let suggestion = session_tests::call(
+            &window,
+            "suggest_company_context",
+            json!({ "posting": "Data Engineer at Contoso\n\nAbout us:\nWe build analytics for retailers." }),
+        )
+        .unwrap();
+        assert_eq!(
+            suggestion,
+            json!({
+                "name": "Contoso",
+                "role": "Data Engineer",
+                "focus": "builds analytics for retailers",
+                "sourceText": "We build analytics for retailers.",
+                "germanSection": false,
+                "websiteCandidates": []
+            })
+        );
+        for posting in [String::from("  \n"), "x".repeat(1024 * 1024 + 1)] {
+            let error = session_tests::call(
+                &window,
+                "suggest_company_context",
+                json!({ "posting": posting }),
+            )
+            .unwrap_err();
+            assert_eq!(error["code"], "invalid");
+        }
     }
 
     #[test]

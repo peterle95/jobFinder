@@ -148,13 +148,13 @@ fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
+pub(crate) enum Language {
     English,
     German,
     Unknown,
 }
 
-fn language(text: &str) -> Language {
+pub(crate) fn language(text: &str) -> Language {
     let headings: Vec<String> = section_headings(text);
     let german = headings
         .iter()

@@ -1,0 +1,546 @@
+//! Company details suggested from a job posting for the built-in cover letter.
+//!
+//! Fixed, English-only rules; no model and no network. The suggestion only
+//! prefills fields the user edits and confirms before generating. Nothing here
+//! is stored.
+
+use crate::documents::{language, Language};
+use crate::evaluation::{
+    filter::{company_heading, known_heading},
+    requirements,
+};
+use serde::Serialize;
+
+pub(crate) const NAME_MAX: usize = 120;
+pub(crate) const ROLE_MAX: usize = 120;
+pub(crate) const FOCUS_MAX: usize = 200;
+const SOURCE_TEXT_MAX: usize = 500;
+
+/// "We {verb}" becomes "{third person}" only for these verbs.
+const VERBS: &[(&str, &str)] = &[
+    ("build", "builds"),
+    ("develop", "develops"),
+    ("make", "makes"),
+    ("provide", "provides"),
+    ("help", "helps"),
+    ("create", "creates"),
+    ("design", "designs"),
+    ("deliver", "delivers"),
+    ("offer", "offers"),
+    ("operate", "operates"),
+    ("run", "runs"),
+    ("connect", "connects"),
+    ("enable", "enables"),
+    ("power", "powers"),
+    ("support", "supports"),
+    ("serve", "serves"),
+];
+
+/// "About {X}" names the company unless X is one of these.
+const NOT_A_COMPANY: &[&str] = &[
+    "us",
+    "the company",
+    "the role",
+    "the job",
+    "the position",
+    "you",
+    "the team",
+];
+
+/// Capitalised sentence openings that are not company names.
+const NOT_A_NAME: &[&str] = &[
+    "we", "our", "us", "i", "you", "your", "it", "its", "they", "their", "this", "that", "these",
+    "those", "there", "here", "what", "who", "join", "at",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suggestion {
+    pub name: Option<String>,
+    pub role: Option<String>,
+    /// Completes "{name} ..."; `None` when the rules do not apply.
+    pub focus: Option<String>,
+    /// The first two sentences of the company section, for display beside an
+    /// empty phrase field.
+    pub source_text: Option<String>,
+    /// The company section reads as German, which the English-only letter
+    /// patterns cannot use.
+    pub german_section: bool,
+    /// Filled by the website lookup (plan step 13).
+    pub website_candidates: Vec<String>,
+}
+
+pub fn from_posting(posting: &str) -> Suggestion {
+    let section: Vec<(String, String)> = requirements(posting)
+        .into_iter()
+        .filter(|item| company_heading(&item.heading) || about_name(&item.heading).is_some())
+        .map(|item| (item.heading, item.text))
+        .collect();
+    let first_sentence = section.first().map(|(_, text)| text.as_str());
+    let title = posting
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(title_line)
+        .unwrap_or_default();
+    let name = section
+        .iter()
+        .find_map(|(heading, _)| about_name(heading))
+        .filter(|name| plain_value(name, NAME_MAX))
+        .map(str::to_owned)
+        .or(title.name.filter(|name| plain_value(name, NAME_MAX)))
+        .or_else(|| {
+            first_sentence
+                .and_then(leading_name)
+                .filter(|name| plain_value(name, NAME_MAX))
+                .map(str::to_owned)
+        });
+    let german_section = !section.is_empty()
+        && language(
+            &section
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ) == Language::German;
+    let focus = first_sentence
+        .filter(|_| !german_section)
+        .and_then(|sentence| phrase(sentence, name.as_deref()));
+    let source_text = (!section.is_empty()).then(|| {
+        cap(
+            &section
+                .iter()
+                .take(2)
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            SOURCE_TEXT_MAX,
+        )
+    });
+    Suggestion {
+        name,
+        role: title.role.filter(|role| plain_value(role, ROLE_MAX)),
+        focus,
+        source_text,
+        german_section,
+        website_candidates: Vec::new(),
+    }
+}
+
+/// A single-line value safe to insert into Markdown and an agent prompt.
+pub(crate) fn plain_value(value: &str, max: usize) -> bool {
+    value.chars().count() <= max
+        && value.starts_with(char::is_alphanumeric)
+        && !value.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{2028}' | '\u{2029}' | '<' | '>' | '[' | ']' | '|' | '*' | '`'
+                )
+        })
+}
+
+/// A Company Description phrase: a plain value that reads in the third person
+/// and carries no link.
+pub(crate) fn plain_focus(focus: &str) -> bool {
+    let lower = focus.to_lowercase();
+    let first = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    plain_value(focus, FOCUS_MAX)
+        && !matches!(first, "we" | "our" | "i")
+        && !lower.contains("http")
+        && !lower.contains("www.")
+}
+
+#[derive(Default)]
+struct Title {
+    role: Option<String>,
+    name: Option<String>,
+}
+
+/// Role and name from the posting's first line, e.g. "Engineer at Acme".
+fn title_line(line: &str) -> Title {
+    let line = line
+        .trim_start_matches(['#', '*'])
+        .trim_end_matches('*')
+        .trim();
+    if line.chars().count() > ROLE_MAX || line.ends_with(':') || known_heading(line) {
+        return Title::default();
+    }
+    let (role, name) = match line.trim_end_matches('.').rsplit_once(" at ") {
+        Some((role, name))
+            if name.trim().starts_with(|character: char| {
+                character.is_uppercase() || character.is_ascii_digit()
+            }) =>
+        {
+            (role.trim(), Some(name.trim().to_owned()))
+        }
+        _ => (line, None),
+    };
+    Title {
+        role: (!line.ends_with('.') && !role.is_empty()).then(|| role.to_owned()),
+        name,
+    }
+}
+
+/// X from an "About {X}" heading, unless X is a generic word.
+fn about_name(heading: &str) -> Option<&str> {
+    let trimmed = heading.trim_matches(|character: char| {
+        "#*:!?_-–—".contains(character) || character.is_whitespace()
+    });
+    let rest = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("about "))
+        .map(|_| trimmed[6..].trim())?;
+    (!rest.is_empty() && !NOT_A_COMPANY.contains(&rest.to_lowercase().as_str())).then_some(rest)
+}
+
+/// The capitalised words before " is " or " are " at the start of a sentence.
+fn leading_name(sentence: &str) -> Option<&str> {
+    let end = [" is ", " are "]
+        .iter()
+        .filter_map(|verb| sentence.find(verb))
+        .min()?;
+    let candidate = sentence[..end].trim();
+    let first = candidate.split_whitespace().next()?;
+    let capitalised = |word: &str| {
+        word.starts_with(|character: char| character.is_uppercase() || character.is_ascii_digit())
+    };
+    (capitalised(first)
+        && !NOT_A_NAME.contains(&first.to_lowercase().as_str())
+        && candidate
+            .split_whitespace()
+            .all(|word| capitalised(word) || word == "&"))
+    .then_some(candidate)
+}
+
+/// The third-person phrase that completes "{name} ...", or `None`.
+fn phrase(sentence: &str, name: Option<&str>) -> Option<String> {
+    let mut text = sentence.trim();
+    if let Some(rest) = name.and_then(|name| text.strip_prefix(name)) {
+        if rest.starts_with(char::is_whitespace) {
+            text = rest.trim_start();
+        }
+    }
+    let text = text.strip_suffix('.').unwrap_or(text).trim_end();
+    let (first, rest) = text.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let third_person = |word: &str| VERBS.iter().any(|(_, third)| *third == word);
+    let result = match first.to_lowercase().as_str() {
+        "we" => {
+            let (verb, tail) = rest.split_once(char::is_whitespace)?;
+            let verb = verb.to_lowercase();
+            if verb == "are" {
+                format!("is {}", tail.trim_start())
+            } else {
+                let (_, third) = VERBS.iter().find(|(base, _)| *base == verb)?;
+                format!("{third} {}", tail.trim_start())
+            }
+        }
+        "we're" | "we’re" => format!("is {rest}"),
+        _ if matches!(first, "is" | "are") || third_person(first) => text.to_owned(),
+        _ => return None,
+    };
+    let first_person = result
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| matches!(word, "we" | "We" | "our" | "Our" | "us" | "Us" | "I"));
+    (!first_person && plain_focus(&result)).then_some(result)
+}
+
+fn cap(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut capped: String = text.chars().take(max - 1).collect();
+    capped.push('…');
+    capped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suggest(posting: &str) -> Suggestion {
+        from_posting(posting)
+    }
+
+    #[test]
+    fn about_heading_names_the_company_and_strips_it_from_the_phrase() {
+        let posting = "Senior Frontend Developer at Acme Payments\n\nAbout Acme Payments:\nAcme Payments builds payment infrastructure for online marketplaces. We work from Vienna and Berlin. We are 80 people.\n\nRequirements:\n- 5+ years of React";
+        assert_eq!(
+            suggest(posting),
+            Suggestion {
+                name: Some("Acme Payments".into()),
+                role: Some("Senior Frontend Developer".into()),
+                focus: Some("builds payment infrastructure for online marketplaces".into()),
+                source_text: Some(
+                    "Acme Payments builds payment infrastructure for online marketplaces. We work from Vienna and Berlin."
+                        .into()
+                ),
+                german_section: false,
+                website_candidates: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn first_person_openings_in_the_verb_table_become_third_person() {
+        for (sentence, focus) in [
+            (
+                "We build tools for small farms.",
+                "builds tools for small farms",
+            ),
+            (
+                "We are a logistics software company based in Graz.",
+                "is a logistics software company based in Graz",
+            ),
+            (
+                "We're the team behind the Northwind route planner.",
+                "is the team behind the Northwind route planner",
+            ),
+            ("We’re a payments company.", "is a payments company"),
+            (
+                "We provide insurance software for brokers.",
+                "provides insurance software for brokers",
+            ),
+            (
+                "We power checkout for 2,000 shops.",
+                "powers checkout for 2,000 shops",
+            ),
+            (
+                "we serve hospitals across Austria.",
+                "serves hospitals across Austria",
+            ),
+        ] {
+            let posting =
+                format!("Backend Engineer\n\nAbout us:\n{sentence}\n\nRequirements:\n- Rust");
+            let suggestion = suggest(&posting);
+            assert_eq!(suggestion.focus.as_deref(), Some(focus), "{sentence}");
+            assert_eq!(suggestion.name, None, "{sentence}");
+            assert_eq!(suggestion.role.as_deref(), Some("Backend Engineer"));
+        }
+    }
+
+    #[test]
+    fn third_person_sentences_are_kept_after_the_known_name() {
+        for (posting, name, focus) in [
+            (
+                "Data Engineer at Contoso\n\nWho we are:\nContoso provides analytics for retailers.",
+                "Contoso",
+                "provides analytics for retailers",
+            ),
+            (
+                "## Who we are\nNorthwind & Sons 2 is a family-run maker of garden tools.",
+                "Northwind & Sons 2",
+                "is a family-run maker of garden tools",
+            ),
+            (
+                "Company overview: Fabrikam Labs are building tools for chemists.",
+                "Fabrikam Labs",
+                "are building tools for chemists",
+            ),
+        ] {
+            let suggestion = suggest(posting);
+            assert_eq!(suggestion.name.as_deref(), Some(name), "{posting}");
+            assert_eq!(suggestion.focus.as_deref(), Some(focus), "{posting}");
+        }
+    }
+
+    #[test]
+    fn first_person_text_outside_the_table_gives_no_phrase_but_keeps_the_source() {
+        for sentence in [
+            "We believe software should be boring.",
+            "Our mission is to make payroll simple.",
+            "We build tools for our customers.",
+            "We help teams like us ship faster.",
+            "At Acme, we build payment tools.",
+            "Acme builds payment tools.",
+            "We are",
+        ] {
+            let posting = format!("Engineer\n\nAbout us:\n{sentence}");
+            let suggestion = suggest(&posting);
+            assert_eq!(suggestion.focus, None, "{sentence}");
+            assert_eq!(suggestion.name, None, "{sentence}");
+            assert_eq!(
+                suggestion.source_text.as_deref(),
+                Some(sentence),
+                "{sentence}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_company_section_or_an_empty_heading_suggests_only_the_title() {
+        for posting in [
+            "Platform Engineer\n\nRequirements:\n- Kubernetes\n- Terraform",
+            "Platform Engineer\n\nAbout us:\nRequirements:\n- Kubernetes",
+            "Platform Engineer\n\nAbout the role:\nYou will run our clusters.",
+        ] {
+            assert_eq!(
+                suggest(posting),
+                Suggestion {
+                    role: Some("Platform Engineer".into()),
+                    ..Suggestion::default()
+                },
+                "{posting}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_german_section_is_flagged_and_gives_no_phrase() {
+        let posting = "Softwareentwickler (m/w/d)\n\nÜber uns:\nWir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen.";
+        let suggestion = suggest(posting);
+        assert!(suggestion.german_section);
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(suggestion.name, None);
+        assert_eq!(
+            suggestion.role.as_deref(),
+            Some("Softwareentwickler (m/w/d)")
+        );
+        assert!(suggestion
+            .source_text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Wir sind ein")));
+    }
+
+    #[test]
+    fn title_line_rules() {
+        for (first_line, role, name) in [
+            (
+                "Senior Engineer at 1&1 Versatel",
+                Some("Senior Engineer"),
+                Some("1&1 Versatel"),
+            ),
+            (
+                "# Frontend Developer at Acme",
+                Some("Frontend Developer"),
+                Some("Acme"),
+            ),
+            ("**Frontend Developer**", Some("Frontend Developer"), None),
+            (
+                "Engineer for systems at scale",
+                Some("Engineer for systems at scale"),
+                None,
+            ),
+            ("Join our team at Acme.", None, Some("Acme")),
+            ("We are hiring.", None, None),
+            ("About us:", None, None),
+            ("Requirements", None, None),
+            ("Job title:", None, None),
+            ("Engineer | Acme", None, None),
+        ] {
+            let suggestion = suggest(&format!("{first_line}\n\nRequirements:\n- Rust"));
+            assert_eq!(suggestion.role.as_deref(), role, "{first_line}");
+            assert_eq!(suggestion.name.as_deref(), name, "{first_line}");
+        }
+        let long = "Engineer ".repeat(14);
+        assert!(long.trim().chars().count() > ROLE_MAX);
+        assert_eq!(suggest(&format!("{long}at Acme")).role, None);
+        assert_eq!(suggest(&format!("{long}at Acme")).name, None);
+    }
+
+    #[test]
+    fn name_precedence_is_about_heading_then_title_then_sentence() {
+        let posting = "Engineer at Title Co\n\nAbout Heading Co:\nSentence Co is a bakery.";
+        assert_eq!(suggest(posting).name.as_deref(), Some("Heading Co"));
+        let posting = "Engineer at Title Co\n\nAbout us:\nSentence Co is a bakery.";
+        assert_eq!(suggest(posting).name.as_deref(), Some("Title Co"));
+        // The phrase strips only a name the sentence starts with.
+        assert_eq!(suggest(posting).focus, None);
+        let posting = "Engineer\n\nAbout us:\nSentence Co is a bakery.";
+        let suggestion = suggest(posting);
+        assert_eq!(suggestion.name.as_deref(), Some("Sentence Co"));
+        assert_eq!(suggestion.focus.as_deref(), Some("is a bakery"));
+    }
+
+    #[test]
+    fn over_long_text_is_capped_or_dropped() {
+        let sentence = format!("We build {} for farms.", "tools ".repeat(40).trim());
+        assert!(sentence.chars().count() > FOCUS_MAX);
+        let suggestion = suggest(&format!("Engineer\n\nAbout us:\n{sentence}"));
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(suggestion.source_text.as_deref(), Some(sentence.as_str()));
+
+        let sentence = format!("We build {} for farms.", "tools ".repeat(100).trim());
+        let suggestion = suggest(&format!("Engineer\n\nAbout us:\n{sentence}"));
+        let source = suggestion.source_text.unwrap();
+        assert_eq!(source.chars().count(), SOURCE_TEXT_MAX);
+        assert!(source.ends_with('…'));
+        assert!(sentence.starts_with(source.trim_end_matches('…')));
+
+        // A heading or title line cannot carry a name over the cap (headings
+        // are at most 120 bytes), but a sentence can.
+        let name = "Acme ".repeat(25);
+        assert!(name.trim().chars().count() > NAME_MAX);
+        let suggestion = suggest(&format!("Engineer\n\nAbout us:\n{name}is a shop."));
+        assert_eq!(suggestion.name, None);
+        assert_eq!(suggestion.focus, None);
+    }
+
+    #[test]
+    fn a_posting_at_the_size_limit_is_handled() {
+        let head =
+            "Engineer at Acme\n\nAbout Acme:\nAcme builds tools for farms.\n\nRequirements:\n";
+        let mut posting = String::from(head);
+        while posting.len() < 1024 * 1024 {
+            posting.push_str("- Rust and SQL.\n");
+        }
+        posting.truncate(1024 * 1024);
+        assert!(crate::storage::validate_submission(&posting, 0).is_ok());
+        let suggestion = suggest(&posting);
+        assert_eq!(suggestion.name.as_deref(), Some("Acme"));
+        assert_eq!(suggestion.focus.as_deref(), Some("builds tools for farms"));
+        posting.push('x');
+        assert!(crate::storage::validate_submission(&posting, 0).is_err());
+    }
+
+    #[test]
+    fn plain_values_reject_markup_lines_and_links() {
+        for (value, ok) in [
+            ("Acme Payments", true),
+            ("1&1 Versatel", true),
+            ("Über Solutions", true),
+            (" Acme", false),
+            ("-Acme", false),
+            ("Acme\nInc", false),
+            ("Acme\u{2028}Inc", false),
+            ("Acme <b>", false),
+            ("Acme [x]", false),
+            ("Acme | Jobs", false),
+            ("Acme *", false),
+            ("Acme `x`", false),
+        ] {
+            assert_eq!(plain_value(value, NAME_MAX), ok, "{value:?}");
+        }
+        assert!(plain_value(&"a".repeat(NAME_MAX), NAME_MAX));
+        assert!(!plain_value(&"a".repeat(NAME_MAX + 1), NAME_MAX));
+        for (focus, ok) in [
+            ("builds payment infrastructure", true),
+            ("is a company in Graz", true),
+            ("weaves carpets", true),
+            ("We build tools", false),
+            ("we're a team", false),
+            ("our tools", false),
+            ("I build", false),
+            ("builds https tools", false),
+            ("runs www.example.com", false),
+        ] {
+            assert_eq!(plain_focus(focus), ok, "{focus}");
+        }
+    }
+
+    #[test]
+    fn the_suggestion_serialises_in_camel_case() {
+        let value = serde_json::to_value(Suggestion::default()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "name": null, "role": null, "focus": null, "sourceText": null,
+                "germanSection": false, "websiteCandidates": []
+            })
+        );
+    }
+}
