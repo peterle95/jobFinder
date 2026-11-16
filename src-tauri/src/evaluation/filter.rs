@@ -20,57 +20,163 @@ pub struct FilterReport {
 
 fn heading(text: &str) -> String {
     text.trim_matches(|c: char| "#*:!?_-–—".contains(c) || c.is_whitespace())
-        .to_lowercase().replace('’', "'").replace(['-', '–', '—'], " ")
-        .split_whitespace().collect::<Vec<_>>().join(" ")
+        .to_lowercase()
+        .replace('’', "'")
+        .replace(['-', '–', '—'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn context_heading(text: &str) -> bool {
-    matches!(heading(text).as_str(),
-        "benefits" | "perks" | "compensation" | "salary" | "what we offer" | "our offer"
-        | "about us" | "about the company" | "who we are" | "company overview"
-        | "how to apply" | "application process" | "equal opportunity" | "diversity and inclusion"
-        | "über uns" | "ueber uns" | "wer wir sind" | "unser unternehmen" | "unternehmen"
-        | "wir bieten" | "wir bieten dir" | "wir bieten ihnen" | "was wir bieten"
-        | "das bieten wir dir" | "das bieten wir ihnen" | "deine benefits" | "ihre benefits"
-        | "unser angebot" | "deine vorteile" | "vergütung" | "gehalt"
-        | "bewerbung" | "jetzt bewerben" | "so bewirbst du dich" | "bewerbungsprozess"
-        | "was du davon hast" | "wie es weitergeht")
+    matches!(
+        heading(text).as_str(),
+        "benefits"
+            | "perks"
+            | "compensation"
+            | "salary"
+            | "what we offer"
+            | "our offer"
+            | "about us"
+            | "about the company"
+            | "who we are"
+            | "company overview"
+            | "how to apply"
+            | "application process"
+            | "equal opportunity"
+            | "diversity and inclusion"
+            | "über uns"
+            | "ueber uns"
+            | "wer wir sind"
+            | "unser unternehmen"
+            | "unternehmen"
+            | "wir bieten"
+            | "wir bieten dir"
+            | "wir bieten ihnen"
+            | "was wir bieten"
+            | "das bieten wir dir"
+            | "das bieten wir ihnen"
+            | "deine benefits"
+            | "ihre benefits"
+            | "unser angebot"
+            | "deine vorteile"
+            | "vergütung"
+            | "gehalt"
+            | "bewerbung"
+            | "jetzt bewerben"
+            | "so bewirbst du dich"
+            | "bewerbungsprozess"
+            | "was du davon hast"
+            | "wie es weitergeht"
+    )
 }
 
 fn qualification_heading(text: &str) -> bool {
-    matches!(heading(text).as_str(),
-        "requirements" | "qualifications" | "required qualifications" | "preferred qualifications"
-        | "what you bring" | "your profile" | "about you" | "skills" | "experience"
-        | "who you are" | "your qualifications" | "your skills" | "your experience"
-        | "required skills" | "preferred skills" | "technical skills" | "skills required"
-        | "candidate profile" | "the ideal candidate" | "what you should bring"
-        | "skills and experience" | "skills & experience" | "what we're looking for"
-        | "what we are looking for" | "who we're looking for" | "what you'll need"
-        | "what you need" | "what you will need" | "what you bring to the table"
-        | "essential skills" | "key skills" | "key requirements" | "minimum qualifications"
-        | "requisiti" | "requisiti richiesti" | "il tuo profilo"
-        | "nice to have" | "nice to haves" | "must have" | "must haves" | "bonus points"
-        | "anforderungen" | "qualifikation" | "qualifikationen" | "voraussetzungen" | "kenntnisse"
-        | "dein profil" | "ihr profil" | "deine qualifikationen" | "ihre qualifikationen"
-        | "das bringst du mit" | "das bringen sie mit" | "was du mitbringst" | "was sie mitbringen"
-        | "was du mitbringen solltest" | "das solltest du mitbringen" | "was solltest du mitbringen" | "was wir erwarten"
-        | "was bringst du mit" | "was sollten sie mitbringen"
-        | "was wir von dir erwarten" | "was wir von ihnen erwarten" | "das zeichnet dich aus"
-        | "damit überzeugst du uns" | "du passt zu uns, wenn" | "wünschenswert" | "von vorteil")
+    matches!(
+        heading(text).as_str(),
+        "requirements"
+            | "qualifications"
+            | "required qualifications"
+            | "preferred qualifications"
+            | "what you bring"
+            | "your profile"
+            | "about you"
+            | "skills"
+            | "experience"
+            | "who you are"
+            | "your qualifications"
+            | "your skills"
+            | "your experience"
+            | "required skills"
+            | "preferred skills"
+            | "technical skills"
+            | "skills required"
+            | "candidate profile"
+            | "the ideal candidate"
+            | "what you should bring"
+            | "skills and experience"
+            | "skills & experience"
+            | "what we're looking for"
+            | "what we are looking for"
+            | "who we're looking for"
+            | "what you'll need"
+            | "what you need"
+            | "what you will need"
+            | "what you bring to the table"
+            | "essential skills"
+            | "key skills"
+            | "key requirements"
+            | "minimum qualifications"
+            | "requisiti"
+            | "requisiti richiesti"
+            | "il tuo profilo"
+            | "nice to have"
+            | "nice to haves"
+            | "must have"
+            | "must haves"
+            | "bonus points"
+            | "anforderungen"
+            | "qualifikation"
+            | "qualifikationen"
+            | "voraussetzungen"
+            | "kenntnisse"
+            | "dein profil"
+            | "ihr profil"
+            | "deine qualifikationen"
+            | "ihre qualifikationen"
+            | "das bringst du mit"
+            | "das bringen sie mit"
+            | "was du mitbringst"
+            | "was sie mitbringen"
+            | "was du mitbringen solltest"
+            | "das solltest du mitbringen"
+            | "was solltest du mitbringen"
+            | "was wir erwarten"
+            | "was bringst du mit"
+            | "was sollten sie mitbringen"
+            | "was wir von dir erwarten"
+            | "was wir von ihnen erwarten"
+            | "das zeichnet dich aus"
+            | "damit überzeugst du uns"
+            | "du passt zu uns, wenn"
+            | "wünschenswert"
+            | "von vorteil"
+    )
 }
 
 fn responsibility_heading(text: &str) -> bool {
-    matches!(heading(text).as_str(),
-        "responsibilities" | "your responsibilities" | "key responsibilities" | "duties"
-        | "what you'll do" | "what you will do" | "your tasks" | "your impact"
-        | "aufgaben" | "deine aufgaben" | "ihre aufgaben" | "dein aufgabenbereich"
-        | "ihr aufgabengebiet" | "deine tätigkeiten" | "ihre tätigkeiten"
-        | "was du bei uns machst" | "was du hier machst" | "das machst du bei uns" | "dein beitrag")
+    matches!(
+        heading(text).as_str(),
+        "responsibilities"
+            | "your responsibilities"
+            | "key responsibilities"
+            | "duties"
+            | "what you'll do"
+            | "what you will do"
+            | "your tasks"
+            | "your impact"
+            | "aufgaben"
+            | "deine aufgaben"
+            | "ihre aufgaben"
+            | "dein aufgabenbereich"
+            | "ihr aufgabengebiet"
+            | "deine tätigkeiten"
+            | "ihre tätigkeiten"
+            | "was du bei uns machst"
+            | "was du hier machst"
+            | "das machst du bei uns"
+            | "dein beitrag"
+    )
 }
 
 pub(super) fn known_heading(text: &str) -> bool {
-    context_heading(text) || qualification_heading(text) || responsibility_heading(text)
-        || matches!(heading(text).as_str(), "the role" | "about the role" | "das erwartet dich" | "das erwartet sie")
+    context_heading(text)
+        || qualification_heading(text)
+        || responsibility_heading(text)
+        || matches!(
+            heading(text).as_str(),
+            "the role" | "about the role" | "das erwartet dich" | "das erwartet sie"
+        )
 }
 
 fn contains_any(text: &str, phrases: &[&str]) -> bool {
@@ -79,58 +185,181 @@ fn contains_any(text: &str, phrases: &[&str]) -> bool {
 
 fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
     let text = requirement.text.to_lowercase();
-    if contains_any(&text, &[
-        "equal opportunity", "equal opportunities", "regardless of", "without regard to",
-        "privacy policy", "cookie policy", "all rights reserved", "reasonable accommodation",
-        "datenschutzerklärung", "datenschutzhinweise", "chancengleichheit", "unabhängig von",
-    ]) {
+    if contains_any(
+        &text,
+        &[
+            "equal opportunity",
+            "equal opportunities",
+            "regardless of",
+            "without regard to",
+            "privacy policy",
+            "cookie policy",
+            "all rights reserved",
+            "reasonable accommodation",
+            "datenschutzerklärung",
+            "datenschutzhinweise",
+            "chancengleichheit",
+            "unabhängig von",
+        ],
+    ) {
         return Some("Employer policy or legal boilerplate, not CV evidence.");
     }
-    if contains_any(&text, &[
-        "apply now", "click here", "submit your", "send your cv", "send your resume",
-        "send your résumé", "application deadline", "applications close", "reference number",
-        "recruitment agencies", "recruiting agencies",
-        "jetzt bewerben", "bewirb dich", "bewerben sie sich", "sende uns", "senden sie uns",
-        "schicke uns", "bewerbungsfrist", "bewerbungsunterlagen", "zeig es uns", "zeige es uns",
-    ]) {
+    if contains_any(
+        &text,
+        &[
+            "apply now",
+            "click here",
+            "submit your",
+            "send your cv",
+            "send your resume",
+            "send your résumé",
+            "application deadline",
+            "applications close",
+            "reference number",
+            "recruitment agencies",
+            "recruiting agencies",
+            "jetzt bewerben",
+            "bewirb dich",
+            "bewerben sie sich",
+            "sende uns",
+            "senden sie uns",
+            "schicke uns",
+            "bewerbungsfrist",
+            "bewerbungsunterlagen",
+            "zeig es uns",
+            "zeige es uns",
+        ],
+    ) {
         return Some("Application instructions, not a qualification to compare with a CV.");
     }
     // ponytail: recognize explicit motivational hooks outside profiles; leave other
     // questions to Jev so question-shaped qualifications are not discarded.
-    if !qualification_heading(&requirement.heading) && text.ends_with('?')
-        && contains_any(&text, &["und willst ", "und möchtest ", "and want ", "and are looking for "]) {
-        return Some("Recruiting hook about the candidate's next role, not a standalone qualification.");
+    if !qualification_heading(&requirement.heading)
+        && text.ends_with('?')
+        && contains_any(
+            &text,
+            &[
+                "und willst ",
+                "und möchtest ",
+                "and want ",
+                "and are looking for ",
+            ],
+        )
+    {
+        return Some(
+            "Recruiting hook about the candidate's next role, not a standalone qualification.",
+        );
     }
-    if ["salary:", "compensation:", "job id:", "posted:", "job type:", "employment type:",
-        "gehalt:", "vergütung:", "stellen id:", "kennziffer:", "vertragsart:"]
-        .iter().any(|prefix| text.starts_with(prefix)) {
+    if [
+        "salary:",
+        "compensation:",
+        "job id:",
+        "posted:",
+        "job type:",
+        "employment type:",
+        "gehalt:",
+        "vergütung:",
+        "stellen id:",
+        "kennziffer:",
+        "vertragsart:",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+    {
         return Some("Job-ad metadata, not a qualification to compare with a CV.");
     }
     // Keep explicit qualifications even in mixed or mislabeled sections.
-    let candidate = contains_any(&text, &[
-        "you must", "you have", "you bring", "must have", "required", "experience",
-        "proficien", "knowledge of", "understanding of", "familiarity with",
-        "ability to", "skilled in", "degree in", "fluent in", "fluency in", "certification",
-        "work authorization", "work authorisation", "right to work", "work permit",
-        "du hast", "sie haben", "du bringst", "sie bringen", "du verfügst", "sie verfügen",
-        "erfahrung", "kenntnisse", "verständnis", "vertraut mit", "sicherer umgang",
-        "sichere umgang", "beherrsch", "abschluss", "ausbildung", "studium", "studiert",
-        "fließend", "fliessend", "verhandlungssicher", "zertifiz", "erforderlich",
-        "vorausgesetzt", "wünschenswert", "von vorteil", "arbeitserlaubnis",
-    ]);
+    let candidate = contains_any(
+        &text,
+        &[
+            "you must",
+            "you have",
+            "you bring",
+            "must have",
+            "required",
+            "experience",
+            "proficien",
+            "knowledge of",
+            "understanding of",
+            "familiarity with",
+            "ability to",
+            "skilled in",
+            "degree in",
+            "fluent in",
+            "fluency in",
+            "certification",
+            "work authorization",
+            "work authorisation",
+            "right to work",
+            "work permit",
+            "du hast",
+            "sie haben",
+            "du bringst",
+            "sie bringen",
+            "du verfügst",
+            "sie verfügen",
+            "erfahrung",
+            "kenntnisse",
+            "verständnis",
+            "vertraut mit",
+            "sicherer umgang",
+            "sichere umgang",
+            "beherrsch",
+            "abschluss",
+            "ausbildung",
+            "studium",
+            "studiert",
+            "fließend",
+            "fliessend",
+            "verhandlungssicher",
+            "zertifiz",
+            "erforderlich",
+            "vorausgesetzt",
+            "wünschenswert",
+            "von vorteil",
+            "arbeitserlaubnis",
+        ],
+    );
     if !candidate && responsibility_heading(&requirement.heading) {
         return Some("Responsibilities section; no explicit candidate qualification.");
     }
     if !candidate && context_heading(&requirement.heading) {
-        return Some("Company, benefits, or application section; no explicit candidate requirement.");
+        return Some(
+            "Company, benefits, or application section; no explicit candidate requirement.",
+        );
     }
-    if !candidate && contains_any(&text, &[
-        "we offer", "we provide", "our company", "our mission", "we are a", "we're a",
-        "competitive salary", "paid time off", "paid leave", "health insurance", "dental insurance",
-        "pension scheme", "pension plan", "free lunch", "gym membership", "annual leave",
-        "wir bieten", "unser unternehmen", "wir sind ein", "unsere mission", "unser team bietet",
-        "betriebliche altersvorsorge", "flexible arbeitszeiten", "tage urlaub", "kostenloses obst",
-    ]) {
+    if !candidate
+        && contains_any(
+            &text,
+            &[
+                "we offer",
+                "we provide",
+                "our company",
+                "our mission",
+                "we are a",
+                "we're a",
+                "competitive salary",
+                "paid time off",
+                "paid leave",
+                "health insurance",
+                "dental insurance",
+                "pension scheme",
+                "pension plan",
+                "free lunch",
+                "gym membership",
+                "annual leave",
+                "wir bieten",
+                "unser unternehmen",
+                "wir sind ein",
+                "unsere mission",
+                "unser team bietet",
+                "betriebliche altersvorsorge",
+                "flexible arbeitszeiten",
+                "tage urlaub",
+                "kostenloses obst",
+            ],
+        )
+    {
         return Some("Employer background or benefits, not a candidate qualification.");
     }
     None
@@ -146,8 +375,13 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
     let candidates = requirements(posting);
     let truncated = candidates.len() > 2048;
     for requirement in candidates.into_iter().take(2048) {
-        let duplicate_key = requirement.text.trim_end_matches(['.', '!', '?'])
-            .split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let duplicate_key = requirement
+            .text
+            .trim_end_matches(['.', '!', '?'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         let reason = if let Some(reason) = exclusion(&requirement) {
             Some(reason)
         } else if !seen.insert((heading(&requirement.heading), duplicate_key)) {
@@ -166,7 +400,14 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
             reason: reason.unwrap_or("Potential candidate qualification; Jev must classify it as required or preferred before CV comparison."),
         });
     }
-    (selected, FilterReport { algorithm: "cv-relevance.v2", truncated, items })
+    (
+        selected,
+        FilterReport {
+            algorithm: "cv-relevance.v2",
+            truncated,
+            items,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -177,7 +418,8 @@ mod tests {
     fn excludes_recruiting_hook_but_keeps_actual_qualifications() {
         let hook = "Du hast schon mal etwas mit KI gebaut, das danach wirklich jemand benutzt hat, und willst nicht wieder ein Praktikum, in dem du Folien formatierst?";
         let qualification = "Du hast schon etwas gebaut, das funktioniert hat.";
-        let posting = format!(r#"{hook}
+        let posting = format!(
+            r#"{hook}
 Aufgaben
 Was du hier machst
 
@@ -215,15 +457,26 @@ Wie es weitergeht
 
 Melde dich über diese Anzeige. Erzähle von dir und wann dein Praktikum starten muss, wie lange es geht, und ein Link oder Screenshot von etwas, das du gebaut hast. Zwei Sätze dazu, was daran schwierig war.
 
-Wir antworten innerhalb von drei Werktagen."#);
+Wir antworten innerhalb von drei Werktagen."#
+        );
         let (selected, report) = prepare(&posting);
-        assert!(!selected.iter().any(|r| r.text == hook), "Recruiting hook must not become a scored qualification");
+        assert!(
+            !selected.iter().any(|r| r.text == hook),
+            "Recruiting hook must not become a scored qualification"
+        );
         assert!(selected.iter().any(|r| r.text == qualification));
-        assert!(selected.iter().any(|r| r.text.starts_with("Zusammen mit Claude & Co")));
-        assert!(selected.iter().any(|r| r.text.starts_with("Du schreibst sauberes Deutsch")));
+        assert!(selected
+            .iter()
+            .any(|r| r.text.starts_with("Zusammen mit Claude & Co")));
+        assert!(selected
+            .iter()
+            .any(|r| r.text.starts_with("Du schreibst sauberes Deutsch")));
         assert!(selected.iter().all(|r| qualification_heading(&r.heading)));
         assert!(!selected.iter().any(|r| r.text.starts_with("Zeig es uns")));
-        assert!(report.items.iter().any(|item| item.requirement.text == hook && !item.included));
+        assert!(report
+            .items
+            .iter()
+            .any(|item| item.requirement.text == hook && !item.included));
     }
 
     #[test]
@@ -243,19 +496,30 @@ Wir antworten innerhalb von drei Werktagen."#);
             assert_eq!(prepare(qualification).0.len(), 1, "{qualification}");
         }
         // Motivation wording can be part of a concrete requirement in the profile.
-        assert_eq!(prepare("Requirements\nYou have Python experience and want to learn Rust?").0.len(), 1);
+        assert_eq!(
+            prepare("Requirements\nYou have Python experience and want to learn Rust?")
+                .0
+                .len(),
+            1
+        );
     }
 
     #[test]
     fn recognizes_internship_sections_and_excludes_portfolio_instructions() {
-        let posting = "Was du hier machst\nDu baust Agenten für Aufgaben, die heute Handarbeit sind.\n\
+        let posting =
+            "Was du hier machst\nDu baust Agenten für Aufgaben, die heute Handarbeit sind.\n\
             Qualifikation\nDu schreibst sauberes Deutsch.\n\
             Zeig es uns, das zählt mehr als jede Note.\n\
             Was du davon hast\nDu baust für einen echten Betrieb.\n\
             Wie es weitergeht\nErzähle von dir und wann dein Praktikum starten muss.";
-        assert_eq!(prepare(posting).0.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [
-            "Du schreibst sauberes Deutsch.",
-        ]);
+        assert_eq!(
+            prepare(posting)
+                .0
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Du schreibst sauberes Deutsch.",]
+        );
     }
 
     #[test]
@@ -277,10 +541,20 @@ Wir antworten innerhalb von drei Werktagen."#);
             "Experience with relational and/or NoSQL databases",
             "Understanding of CI/CD pipelines and modern software engineering practices",
         ];
-        let posting = format!("Responsibilities:\n{}\nRequirements:\n{}", duties.join("\n"), requirements.join("\n"));
+        let posting = format!(
+            "Responsibilities:\n{}\nRequirements:\n{}",
+            duties.join("\n"),
+            requirements.join("\n")
+        );
         let (selected, report) = prepare(&posting);
-        assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), requirements);
-        assert_eq!(report.items.iter().filter(|item| !item.included).count(), duties.len());
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            requirements
+        );
+        assert_eq!(
+            report.items.iter().filter(|item| !item.included).count(),
+            duties.len()
+        );
     }
 
     #[test]
@@ -314,19 +588,67 @@ Wir antworten innerhalb von drei Werktagen."#);
     #[test]
     fn recognizes_english_and_german_section_variants_and_formatting() {
         for (duties, qualifications, benefits, requirement) in [
-            ("What you’ll do", "What we’re looking for", "What we offer", "Comfortable working with TypeScript"),
-            ("Your responsibilities", "Skills & experience", "Perks", "Ability to design APIs"),
-            ("Deine Aufgaben", "Das bringst du mit", "Wir bieten dir", "Sicherer Umgang mit TypeScript"),
-            ("Ihre Aufgaben", "Ihr Profil", "Unser Angebot", "Sie verfügen über fundierte Kenntnisse in Node.js"),
-            ("Was du bei uns machst", "Damit überzeugst du uns", "Deine Benefits", "Analytisches Denken und Teamgeist"),
-            ("Dein Beitrag", "Was du mitbringen solltest", "Was wir bieten", "Abgeschlossenes Studium oder vergleichbare Ausbildung"),
+            (
+                "What you’ll do",
+                "What we’re looking for",
+                "What we offer",
+                "Comfortable working with TypeScript",
+            ),
+            (
+                "Your responsibilities",
+                "Skills & experience",
+                "Perks",
+                "Ability to design APIs",
+            ),
+            (
+                "Deine Aufgaben",
+                "Das bringst du mit",
+                "Wir bieten dir",
+                "Sicherer Umgang mit TypeScript",
+            ),
+            (
+                "Ihre Aufgaben",
+                "Ihr Profil",
+                "Unser Angebot",
+                "Sie verfügen über fundierte Kenntnisse in Node.js",
+            ),
+            (
+                "Was du bei uns machst",
+                "Damit überzeugst du uns",
+                "Deine Benefits",
+                "Analytisches Denken und Teamgeist",
+            ),
+            (
+                "Dein Beitrag",
+                "Was du mitbringen solltest",
+                "Was wir bieten",
+                "Abgeschlossenes Studium oder vergleichbare Ausbildung",
+            ),
         ] {
             for decorate in [false, true] {
-                let label = |s: &str| if decorate { format!("## **{s}:**") } else { s.to_owned() };
-                let posting = format!("{}\n- Entwickle APIs mit Node.js\n{}\n• {requirement}\n{}\nEin tolles Büro\n", label(duties), label(qualifications), label(benefits));
+                let label = |s: &str| {
+                    if decorate {
+                        format!("## **{s}:**")
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                let posting = format!(
+                    "{}\n- Entwickle APIs mit Node.js\n{}\n• {requirement}\n{}\nEin tolles Büro\n",
+                    label(duties),
+                    label(qualifications),
+                    label(benefits)
+                );
                 let (selected, report) = prepare(&posting);
-                assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [requirement], "{posting}");
-                assert!(report.items.iter().all(|item| posting.contains(&item.requirement.text)));
+                assert_eq!(
+                    selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                    [requirement],
+                    "{posting}"
+                );
+                assert!(report
+                    .items
+                    .iter()
+                    .all(|item| posting.contains(&item.requirement.text)));
             }
         }
     }
@@ -340,14 +662,30 @@ Wir antworten innerhalb von drei Werktagen."#);
             Benefits:\nWork authorization required\nDu verfügst über Deutschkenntnisse auf B2-Niveau\n\
             Responsibilities:\nExperience building APIs is required\n\
             Requirements: You will need a good understanding of SQL";
-        assert_eq!(prepare(posting).0.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [
-            "Du hast Erfahrung mit Node.js, z. B. mit Express.", "Du kennst CI/CD.",
-            "Kenntnisse in Kubernetes sind von Vorteil", "Docker", "Work authorization required",
-            "Du verfügst über Deutschkenntnisse auf B2-Niveau", "Experience building APIs is required",
-            "You will need a good understanding of SQL",
-        ]);
+        assert_eq!(
+            prepare(posting)
+                .0
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Du hast Erfahrung mit Node.js, z. B. mit Express.",
+                "Du kennst CI/CD.",
+                "Kenntnisse in Kubernetes sind von Vorteil",
+                "Docker",
+                "Work authorization required",
+                "Du verfügst über Deutschkenntnisse auf B2-Niveau",
+                "Experience building APIs is required",
+                "You will need a good understanding of SQL",
+            ]
+        );
         // No heading/keyword allowlist: unfamiliar phrasing still reaches semantic classification.
-        assert_eq!(prepare("Du bist fit in Rust\nComfortable navigating complex SQL schemas").0.len(), 2);
+        assert_eq!(
+            prepare("Du bist fit in Rust\nComfortable navigating complex SQL schemas")
+                .0
+                .len(),
+            2
+        );
         assert!(prepare("Über uns\nWir sind ein Softwareunternehmen\nDeine Aufgaben\nDu entwickelst APIs\nWir bieten\n30 Tage Urlaub\nBewerbung\nBewirb dich jetzt").0.is_empty());
     }
 
@@ -355,22 +693,51 @@ Wir antworten innerhalb von drei Werktagen."#);
     fn filters_context_not_missing_skills_and_applies_cap_after_filtering() {
         let posting = "About us\nWe are a software company.\nBenefits\nCompetitive salary. Paid time off.\nRequirements\nRust experience\nKubernetes certification required\nRust experience.\nResponsibilities\nBuild APIs with Node.js and .NET\nHow to apply\nSubmit your CV online.";
         let (selected, report) = prepare(posting);
-        assert_eq!(selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), [
-            "Rust experience", "Kubernetes certification required",
-        ]);
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Rust experience", "Kubernetes certification required",]
+        );
         assert_eq!(report.items.iter().filter(|item| item.included).count(), 2);
-        assert!(report.items.iter().all(|item| posting.contains(&item.requirement.text)));
-        assert!(report.items.iter().any(|item| item.reason.starts_with("Duplicate")));
-        let long = format!("Benefits:\n{}\nRequirements:\n{}", "Free lunch\n".repeat(80),
-            (0..70).map(|i| format!("Skill {i} required\n")).collect::<String>());
+        assert!(report
+            .items
+            .iter()
+            .all(|item| posting.contains(&item.requirement.text)));
+        assert!(report
+            .items
+            .iter()
+            .any(|item| item.reason.starts_with("Duplicate")));
+        let long = format!(
+            "Benefits:\n{}\nRequirements:\n{}",
+            "Free lunch\n".repeat(80),
+            (0..70)
+                .map(|i| format!("Skill {i} required\n"))
+                .collect::<String>()
+        );
         let (selected, report) = prepare(&long);
         assert_eq!(selected.len(), 64);
         assert_eq!(selected[0].text, "Skill 0 required");
-        assert_eq!(report.items.iter().filter(|i| i.reason.starts_with("Not sent:")).count(), 6);
+        assert_eq!(
+            report
+                .items
+                .iter()
+                .filter(|i| i.reason.starts_with("Not sent:"))
+                .count(),
+            6
+        );
         assert!(prepare("Benefits\nFree lunch\n").0.is_empty());
         assert!(prepare("\n--\n").0.is_empty());
-        assert_eq!(prepare("Benefits:\nWork authorization required\nRequirements:\nC++\nC#").0.len(), 3);
-        assert_eq!(prepare("Preferred qualifications\nRust\nRequired qualifications\nRust").0.len(), 2);
+        assert_eq!(
+            prepare("Benefits:\nWork authorization required\nRequirements:\nC++\nC#")
+                .0
+                .len(),
+            3
+        );
+        assert_eq!(
+            prepare("Preferred qualifications\nRust\nRequired qualifications\nRust")
+                .0
+                .len(),
+            2
+        );
         assert!(prepare("Salary: £70,000\nApply now").0.is_empty());
         let (_, report) = prepare(&"Free lunch\n".repeat(2050));
         assert!(report.truncated);

@@ -1,10 +1,10 @@
 //! Shared Evaluation start/retry execution, terminal validation and recording.
+#[cfg(test)]
+use crate::operation_tests;
 use crate::{
     active_operation::Operation, command_store::CommandStore, evaluation, jev, opencode,
     setup::Config, storage,
 };
-#[cfg(test)]
-use crate::operation_tests;
 use tauri::ipc::Channel;
 
 pub(crate) async fn execute(
@@ -23,8 +23,12 @@ pub(crate) async fn execute(
         .map(|snapshot| snapshot.source_path.clone())
         .collect::<Vec<_>>();
     let result = async {
-        let remembered = backend.remembered().await?.into_iter()
-            .map(|q| (q.normalized_statement, q.verdict)).collect();
+        let remembered = backend
+            .remembered()
+            .await?
+            .into_iter()
+            .map(|q| (q.normalized_statement, q.verdict))
+            .collect();
         let transport = jev::Transport::from_config(config);
         let output = jev::evaluate_with_transport(
             &transport,
@@ -71,30 +75,31 @@ pub(crate) async fn execute(
             output.report = report.clone();
         }
         let terminal_event = opencode::finished_event(&output);
-        backend.append(
-            storage::PersistRunRequest {
-                evaluation_id: evaluation.id.clone(),
-                prior_run_id,
-                prompt,
-                prompt_version: evaluation::PROMPT_VERSION.into(),
-                contract_version: evaluation::CONTRACT_VERSION.into(),
-                model: output.resolved_model.unwrap_or("unresolved".into()),
-                provider: transport.provider.clone(),
-                endpoint: transport.endpoint.clone(),
-                effort: output.effort.unwrap_or("unresolved".into()),
-                lifecycle: run_lifecycle,
-                diagnostics: output
-                    .diagnostics
-                    .into_iter()
-                    .map(|diagnostic| storage::DiagnosticInput {
-                        kind: diagnostic.stream.to_string(),
-                        content: diagnostic.content,
-                    })
-                    .collect(),
-            },
-            Some((evaluation_lifecycle, report)),
-        )
-        .await?;
+        backend
+            .append(
+                storage::PersistRunRequest {
+                    evaluation_id: evaluation.id.clone(),
+                    prior_run_id,
+                    prompt,
+                    prompt_version: evaluation::PROMPT_VERSION.into(),
+                    contract_version: evaluation::CONTRACT_VERSION.into(),
+                    model: output.resolved_model.unwrap_or("unresolved".into()),
+                    provider: transport.provider.clone(),
+                    endpoint: transport.endpoint.clone(),
+                    effort: output.effort.unwrap_or("unresolved".into()),
+                    lifecycle: run_lifecycle,
+                    diagnostics: output
+                        .diagnostics
+                        .into_iter()
+                        .map(|diagnostic| storage::DiagnosticInput {
+                            kind: diagnostic.stream.to_string(),
+                            content: diagnostic.content,
+                        })
+                        .collect(),
+                },
+                Some((evaluation_lifecycle, report)),
+            )
+            .await?;
         let loaded = backend.load(&evaluation.id).await?;
         // Engine completion is not terminal acceptance. Announce only a recorded,
         // reloadable result (in memory for Session, committed for PostgreSQL).

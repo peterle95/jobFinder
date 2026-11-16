@@ -23,7 +23,10 @@ pub(crate) struct Operation<'a> {
 
 impl ActiveOperations {
     pub(crate) fn begin(&self) -> Result<Operation<'_>, storage::StorageError> {
-        let mut active = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut active = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if active.is_some() {
             return Err(storage::StorageError {
                 code: "conflict",
@@ -32,14 +35,27 @@ impl ActiveOperations {
         }
         let (sender, receiver) = watch::channel(false);
         let identity = Arc::new(());
-        *active = Some(ActiveOperation { identity: identity.clone(), sender, accepting: false });
-        Ok(Operation { owner: self, identity, cancellation: receiver })
+        *active = Some(ActiveOperation {
+            identity: identity.clone(),
+            sender,
+            accepting: false,
+        });
+        Ok(Operation {
+            owner: self,
+            identity,
+            cancellation: receiver,
+        })
     }
 
     pub(crate) fn cancel(&self) -> bool {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut().is_some_and(|active| {
-                if active.accepting { return false; }
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .is_some_and(|active| {
+                if active.accepting {
+                    return false;
+                }
                 active.sender.send_replace(true);
                 true
             })
@@ -54,8 +70,15 @@ impl Operation<'_> {
     /// Linearize cancellation against acceptance, without releasing exclusion.
     /// A cancellation acknowledged before this lock wins over even valid late output.
     pub(crate) fn begin_acceptance(&self) -> bool {
-        let mut active = self.owner.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(active) = active.as_mut().filter(|active| Arc::ptr_eq(&active.identity, &self.identity)) else {
+        let mut active = self
+            .owner
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(active) = active
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.identity, &self.identity))
+        else {
             return false;
         };
         active.accepting = true;
@@ -74,8 +97,15 @@ impl Operation<'_> {
     }
 
     fn release(&self) {
-        let mut active = self.owner.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.as_ref().is_some_and(|active| Arc::ptr_eq(&active.identity, &self.identity)) {
+        let mut active = self
+            .owner
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.identity, &self.identity))
+        {
             active.take();
         }
     }

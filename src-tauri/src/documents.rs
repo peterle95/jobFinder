@@ -60,17 +60,22 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
     }
-    let (path, bytes) = request.snapshots.first().ok_or_else(|| error(
+    let (path, bytes) = request.snapshots.first().ok_or_else(|| {
+        error(
         "primary_cv_missing",
         "Add an English Primary CV in Settings. The first career-material file is the Primary CV.",
-    ))?;
+    )
+    })?;
     let text = primary_cv_text(path, bytes)?;
     let cv = parse_cv(&text);
     let requirements = match request.report {
         Some(report) => requirements_from_report(report)?,
         None => requirements_from_posting(request.posting)?,
     };
-    if !requirements.iter().any(|requirement| requirement.eligible && !requirement.tokens.is_empty()) {
+    if !requirements
+        .iter()
+        .any(|requirement| requirement.eligible && !requirement.tokens.is_empty())
+    {
         return Err(error(
             "no_supported_requirements",
             "No supported job requirements were available. Mark at least one requirement as met or partially met, or add a posting with a requirements section.",
@@ -82,19 +87,22 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     for kind in request.kinds {
         let content = match kind.as_str() {
             "cv" => cv_content.clone(),
-            "cover_letter" => compose_cover_letter(
-                &cv,
-                &requirements,
-                &matcher,
-                request.company,
-                request.role,
-            ),
+            "cover_letter" => {
+                compose_cover_letter(&cv, &requirements, &matcher, request.company, request.role)
+            }
             _ => return Err(error("invalid", "Unknown Generated Document kind.")),
         };
-        documents.push(GeneratedDocumentInput { kind: kind.clone(), content });
+        documents.push(GeneratedDocumentInput {
+            kind: kind.clone(),
+            content,
+        });
     }
     let prompt = build_prompt(request, path, bytes, &requirements, &coverage);
-    Ok(Output { documents, coverage, prompt })
+    Ok(Output {
+        documents,
+        coverage,
+        prompt,
+    })
 }
 
 fn error(code: &'static str, message: &'static str) -> StorageError {
@@ -117,10 +125,12 @@ fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
             "The Primary CV must be a Markdown (.md) or text (.txt) file. Convert it and select it first in Settings.",
         ));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| error(
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        error(
         "primary_cv_encoding",
         "The Primary CV is not valid UTF-8 text. Save it as UTF-8 Markdown or text, then retry.",
-    ))?;
+    )
+    })?;
     match language(text) {
         Language::English => Ok(text.to_owned()),
         Language::German | Language::Unknown => Err(error(
@@ -161,8 +171,14 @@ fn language(text: &str) -> Language {
     if words.is_empty() {
         return Language::Unknown;
     }
-    let german_hits = words.iter().filter(|word| GERMAN_STOPWORDS.contains(&word.as_str())).count();
-    let english_hits = words.iter().filter(|word| ENGLISH_STOPWORDS.contains(&word.as_str())).count();
+    let german_hits = words
+        .iter()
+        .filter(|word| GERMAN_STOPWORDS.contains(&word.as_str()))
+        .count();
+    let english_hits = words
+        .iter()
+        .filter(|word| ENGLISH_STOPWORDS.contains(&word.as_str()))
+        .count();
     let german_ratio = german_hits as f32 / words.len() as f32;
     let english_ratio = english_hits as f32 / words.len() as f32;
     if german_hits >= 5 && german_ratio > 0.06 {
@@ -216,19 +232,18 @@ const ENGLISH_HEADINGS: &[&str] = &[
 ];
 
 const GERMAN_STOPWORDS: &[&str] = &[
-    "der", "die", "das", "und", "mit", "fur", "von", "im", "bei", "den", "dem", "des",
-    "ein", "eine", "einer", "eines", "zu", "zur", "zum", "auf", "aus", "als", "ist",
-    "sind", "war", "waren", "wird", "werden", "wurde", "wurden", "hat", "haben",
-    "hatte", "hatten", "nicht", "oder", "sowie", "ich", "wir", "sie", "ihr", "ihre",
-    "ihren", "diesem", "dieser", "diese", "nach", "uber", "unter", "wahrend",
-    "durch", "um", "am", "an",
+    "der", "die", "das", "und", "mit", "fur", "von", "im", "bei", "den", "dem", "des", "ein",
+    "eine", "einer", "eines", "zu", "zur", "zum", "auf", "aus", "als", "ist", "sind", "war",
+    "waren", "wird", "werden", "wurde", "wurden", "hat", "haben", "hatte", "hatten", "nicht",
+    "oder", "sowie", "ich", "wir", "sie", "ihr", "ihre", "ihren", "diesem", "dieser", "diese",
+    "nach", "uber", "unter", "wahrend", "durch", "um", "am", "an",
 ];
 
 const ENGLISH_STOPWORDS: &[&str] = &[
-    "the", "and", "with", "for", "from", "of", "to", "in", "on", "at", "as", "is",
-    "are", "was", "were", "be", "been", "this", "that", "these", "those", "you",
-    "your", "we", "our", "they", "their", "it", "its", "have", "has", "had", "will",
-    "would", "can", "could", "should", "must", "not", "or", "by", "an", "a",
+    "the", "and", "with", "for", "from", "of", "to", "in", "on", "at", "as", "is", "are", "was",
+    "were", "be", "been", "this", "that", "these", "those", "you", "your", "we", "our", "they",
+    "their", "it", "its", "have", "has", "had", "will", "would", "can", "could", "should", "must",
+    "not", "or", "by", "an", "a",
 ];
 
 fn section_headings(text: &str) -> Vec<String> {
@@ -242,13 +257,15 @@ fn section_headings(text: &str) -> Vec<String> {
 }
 
 fn normalize_heading(text: &str) -> String {
-    text.trim_matches(|character: char| "#*:!?_-–—".contains(character) || character.is_whitespace())
-        .to_lowercase()
-        .replace(['-', '–', '—'], " ")
-        .replace('’', "'")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    text.trim_matches(|character: char| {
+        "#*:!?_-–—".contains(character) || character.is_whitespace()
+    })
+    .to_lowercase()
+    .replace(['-', '–', '—'], " ")
+    .replace('’', "'")
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +288,9 @@ fn parse_lines(text: &str) -> Vec<Line> {
             continue;
         }
         if line.chars().count() >= 3
-            && line.chars().all(|character| matches!(character, '-' | '*' | '_'))
+            && line
+                .chars()
+                .all(|character| matches!(character, '-' | '*' | '_'))
         {
             continue;
         }
@@ -287,7 +306,10 @@ fn parse_lines(text: &str) -> Vec<Line> {
 }
 
 fn markdown_heading(line: &str) -> Option<(u8, String)> {
-    let level = line.chars().take_while(|character| *character == '#').count();
+    let level = line
+        .chars()
+        .take_while(|character| *character == '#')
+        .count();
     if (1..=6).contains(&level) {
         let rest = line[level..].trim();
         if !rest.is_empty() && line[level..].starts_with(char::is_whitespace) {
@@ -311,7 +333,8 @@ fn clean_heading(text: &str) -> String {
 
 fn is_section_heading(text: &str) -> bool {
     let normalized = normalize_heading(text);
-    ENGLISH_HEADINGS.contains(&normalized.as_str()) || GERMAN_HEADINGS.contains(&normalized.as_str())
+    ENGLISH_HEADINGS.contains(&normalized.as_str())
+        || GERMAN_HEADINGS.contains(&normalized.as_str())
 }
 
 fn bullet(line: &str) -> Option<String> {
@@ -355,7 +378,10 @@ struct Section {
 
 enum Content {
     Free(Vec<Line>),
-    Skills { intro: Vec<Line>, groups: Vec<SkillGroup> },
+    Skills {
+        intro: Vec<Line>,
+        groups: Vec<SkillGroup>,
+    },
     Entries(Vec<Entry>),
 }
 
@@ -386,7 +412,10 @@ fn parse_cv(text: &str) -> Cv {
         }
     }
     let Some(start) = first_section else {
-        return Cv { header: lines, sections: Vec::new() };
+        return Cv {
+            header: lines,
+            sections: Vec::new(),
+        };
     };
     let header = lines[..start].to_vec();
     let mut sections = Vec::new();
@@ -409,7 +438,11 @@ fn parse_cv(text: &str) -> Cv {
             end += 1;
         }
         let content = parse_content(kind, &lines[content_start..end]);
-        sections.push(Section { heading, kind, content });
+        sections.push(Section {
+            heading,
+            kind,
+            content,
+        });
         index = end;
     }
     Cv { header, sections }
@@ -417,25 +450,40 @@ fn parse_cv(text: &str) -> Cv {
 
 fn classify_section(heading: &str) -> SectionKind {
     let heading = normalize_heading(heading);
-    if heading.contains("summary") || heading.contains("profile") || heading == "profil" || heading == "zusammenfassung" {
+    if heading.contains("summary")
+        || heading.contains("profile")
+        || heading == "profil"
+        || heading == "zusammenfassung"
+    {
         SectionKind::Summary
-    } else if heading.contains("skill") || heading.contains("competenc")
-        || heading.contains("kenntnis") || heading.contains("kompetenz") || heading.contains("fahigkeit") || heading.contains("faehigkeit")
+    } else if heading.contains("skill")
+        || heading.contains("competenc")
+        || heading.contains("kenntnis")
+        || heading.contains("kompetenz")
+        || heading.contains("fahigkeit")
+        || heading.contains("faehigkeit")
     {
         SectionKind::Skills
-    } else if heading.contains("experience") || heading.contains("employment")
-        || heading.contains("berufserfahrung") || heading.contains("werdegang")
+    } else if heading.contains("experience")
+        || heading.contains("employment")
+        || heading.contains("berufserfahrung")
+        || heading.contains("werdegang")
     {
         SectionKind::Experience
-    } else if heading.contains("education") || heading.contains("academic")
-        || heading.contains("ausbildung") || heading.contains("bildung")
+    } else if heading.contains("education")
+        || heading.contains("academic")
+        || heading.contains("ausbildung")
+        || heading.contains("bildung")
     {
         SectionKind::Education
     } else if heading.contains("language") || heading.contains("sprachen") {
         SectionKind::Languages
     } else if heading.contains("project") || heading.contains("projekte") {
         SectionKind::Projects
-    } else if heading.contains("certification") || heading.contains("certificate") || heading.contains("zertifikat") {
+    } else if heading.contains("certification")
+        || heading.contains("certificate")
+        || heading.contains("zertifikat")
+    {
         SectionKind::Certifications
     } else {
         SectionKind::Other
@@ -449,7 +497,9 @@ fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
             let mut groups = Vec::new();
             for line in lines {
                 match line {
-                    Line::Bullet(value) | Line::Text(value) => groups.push(parse_skill_group(value)),
+                    Line::Bullet(value) | Line::Text(value) => {
+                        groups.push(parse_skill_group(value))
+                    }
                     other => intro.push(other.clone()),
                 }
             }
@@ -546,13 +596,19 @@ fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageE
     let criteria = report
         .get("criteria")
         .and_then(Value::as_array)
-        .ok_or_else(|| error(
+        .ok_or_else(|| {
+            error(
             "invalid_report",
             "The accepted report's criteria could not be read. Reload the Evaluation and retry.",
-        ))?;
+        )
+        })?;
     let mut requirements = Vec::new();
     for criterion in criteria {
-        let title = criterion.get("title").and_then(Value::as_str).unwrap_or("").trim();
+        let title = criterion
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if title.is_empty() {
             continue;
         }
@@ -677,7 +733,11 @@ impl Matcher {
         if requirement.tokens.is_empty() {
             return 0.0;
         }
-        let total: f32 = requirement.tokens.iter().map(|token| self.weight(token)).sum();
+        let total: f32 = requirement
+            .tokens
+            .iter()
+            .map(|token| self.weight(token))
+            .sum();
         if total <= 0.0 {
             return 0.0;
         }
@@ -802,35 +862,185 @@ fn canonical(token: &str) -> Option<&'static str> {
         "teamwork" => "team",
         "communication" => "communicate",
         "collaboration" => "collaborate",
-        "tests" | "testing" | "tested" | "automated" | "unit" | "e2e" | "end-to-end" | "tdd" => "test",
+        "tests" | "testing" | "tested" | "automated" | "unit" | "e2e" | "end-to-end" | "tdd" => {
+            "test"
+        }
         "integration" | "integrations" | "integrating" | "integrated" => "integrate",
         _ => return None,
     })
 }
 
 const STOPWORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "from", "by",
-    "as", "at", "is", "are", "was", "were", "be", "been", "being", "this", "that",
-    "these", "those", "you", "your", "yours", "we", "our", "us", "they", "their", "it",
-    "its", "will", "would", "can", "could", "should", "must", "have", "has", "had", "do",
-    "does", "did", "not", "no", "if", "then", "than", "so", "such", "via", "per", "into",
-    "over", "under", "about", "after", "before", "between", "during", "through", "across",
-    "including", "include", "includes", "experience", "experienced", "years", "year",
-    "strong", "good", "great", "excellent", "solid", "proven", "demonstrated",
-    "knowledge", "understanding", "familiarity", "ability", "skills", "skill",
-    "proficiency", "proficient", "expertise", "hands-on", "required", "requirement",
-    "requirements", "preferred", "nice", "bonus", "plus", "optional", "essential",
-    "minimum", "must-have", "responsibilities", "responsibility", "role", "position",
-    "job", "work", "working", "works", "company", "companies", "environment",
-    "environments", "application", "applications", "platform", "platforms", "service",
-    "services", "system", "systems", "solution", "solutions", "tool", "tools",
-    "technology", "technologies", "develop", "development", "developing", "developed",
-    "build", "building", "built", "maintain", "maintaining", "maintained", "create",
-    "creating", "created", "implement", "implementing", "implemented", "use", "using",
-    "used", "support", "supporting", "supported", "help", "helping", "ensure",
-    "ensuring", "deliver", "delivering", "delivered", "manage", "managing", "managed",
-    "lead", "leading", "led", "write", "writing", "written", "wrote", "collaborate",
-    "collaborating", "collaborated",
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "of",
+    "to",
+    "in",
+    "on",
+    "for",
+    "with",
+    "from",
+    "by",
+    "as",
+    "at",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "this",
+    "that",
+    "these",
+    "those",
+    "you",
+    "your",
+    "yours",
+    "we",
+    "our",
+    "us",
+    "they",
+    "their",
+    "it",
+    "its",
+    "will",
+    "would",
+    "can",
+    "could",
+    "should",
+    "must",
+    "have",
+    "has",
+    "had",
+    "do",
+    "does",
+    "did",
+    "not",
+    "no",
+    "if",
+    "then",
+    "than",
+    "so",
+    "such",
+    "via",
+    "per",
+    "into",
+    "over",
+    "under",
+    "about",
+    "after",
+    "before",
+    "between",
+    "during",
+    "through",
+    "across",
+    "including",
+    "include",
+    "includes",
+    "experience",
+    "experienced",
+    "years",
+    "year",
+    "strong",
+    "good",
+    "great",
+    "excellent",
+    "solid",
+    "proven",
+    "demonstrated",
+    "knowledge",
+    "understanding",
+    "familiarity",
+    "ability",
+    "skills",
+    "skill",
+    "proficiency",
+    "proficient",
+    "expertise",
+    "hands-on",
+    "required",
+    "requirement",
+    "requirements",
+    "preferred",
+    "nice",
+    "bonus",
+    "plus",
+    "optional",
+    "essential",
+    "minimum",
+    "must-have",
+    "responsibilities",
+    "responsibility",
+    "role",
+    "position",
+    "job",
+    "work",
+    "working",
+    "works",
+    "company",
+    "companies",
+    "environment",
+    "environments",
+    "application",
+    "applications",
+    "platform",
+    "platforms",
+    "service",
+    "services",
+    "system",
+    "systems",
+    "solution",
+    "solutions",
+    "tool",
+    "tools",
+    "technology",
+    "technologies",
+    "develop",
+    "development",
+    "developing",
+    "developed",
+    "build",
+    "building",
+    "built",
+    "maintain",
+    "maintaining",
+    "maintained",
+    "create",
+    "creating",
+    "created",
+    "implement",
+    "implementing",
+    "implemented",
+    "use",
+    "using",
+    "used",
+    "support",
+    "supporting",
+    "supported",
+    "help",
+    "helping",
+    "ensure",
+    "ensuring",
+    "deliver",
+    "delivering",
+    "delivered",
+    "manage",
+    "managing",
+    "managed",
+    "lead",
+    "leading",
+    "led",
+    "write",
+    "writing",
+    "written",
+    "wrote",
+    "collaborate",
+    "collaborating",
+    "collaborated",
 ];
 
 // ---------------------------------------------------------------------------
@@ -868,7 +1078,12 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
                     };
                     let (_, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
                     for requirement in matches {
-                        add_evidence(&mut coverage, requirement, Some(section.heading.clone()), text);
+                        add_evidence(
+                            &mut coverage,
+                            requirement,
+                            Some(section.heading.clone()),
+                            text,
+                        );
                     }
                 }
                 render_lines(lines)
@@ -894,12 +1109,18 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
                             format!(
                                 "- {} {}",
                                 prefix,
-                                kept.iter().map(|(item, _, _)| item.as_str()).collect::<Vec<_>>().join(", ")
+                                kept.iter()
+                                    .map(|(item, _, _)| item.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             )
                         }
                         None => format!(
                             "- {}",
-                            kept.iter().map(|(item, _, _)| item.as_str()).collect::<Vec<_>>().join(", ")
+                            kept.iter()
+                                .map(|(item, _, _)| item.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                     };
                     rendered.push(line);
@@ -953,7 +1174,10 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
                             add_evidence(
                                 &mut coverage,
                                 *requirement,
-                                entry.heading.clone().or_else(|| Some(section.heading.clone())),
+                                entry
+                                    .heading
+                                    .clone()
+                                    .or_else(|| Some(section.heading.clone())),
                                 &bullet.text,
                             );
                         }
@@ -989,7 +1213,11 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
         if content.iter().all(|line| line.trim().is_empty()) {
             continue;
         }
-        blocks.push(format!("## {}\n\n{}", section.heading, content.join("\n\n")));
+        blocks.push(format!(
+            "## {}\n\n{}",
+            section.heading,
+            content.join("\n\n")
+        ));
     }
     (format!("{}\n", blocks.join("\n\n").trim()), coverage)
 }
@@ -1010,12 +1238,7 @@ fn score_block(
     (score, matches)
 }
 
-fn add_evidence(
-    coverage: &mut Coverage,
-    requirement: usize,
-    job: Option<String>,
-    text: &str,
-) {
+fn add_evidence(coverage: &mut Coverage, requirement: usize, job: Option<String>, text: &str) {
     let Some(entry) = coverage.requirements.get_mut(requirement) else {
         return;
     };
@@ -1026,14 +1249,19 @@ fn add_evidence(
     {
         return;
     }
-    entry.evidence.push(CoverageEvidence { job, text: text.to_owned() });
+    entry.evidence.push(CoverageEvidence {
+        job,
+        text: text.to_owned(),
+    });
 }
 
 fn render_header(cv: &Cv, blocks: &mut Vec<String>) {
     let mut rendered = Vec::new();
     for line in &cv.header {
         match line {
-            Line::Heading(level, value) => rendered.push(format!("{} {value}", "#".repeat(*level as usize))),
+            Line::Heading(level, value) => {
+                rendered.push(format!("{} {value}", "#".repeat(*level as usize)))
+            }
             Line::Bullet(value) => rendered.push(format!("- {value}")),
             Line::Text(value) => rendered.push(value.clone()),
         }
@@ -1079,8 +1307,13 @@ fn compose_cover_letter(
     role: Option<&str>,
 ) -> String {
     let mut paragraphs = vec!["Dear Hiring Team,".to_owned()];
-    let opening = match (role.map(str::trim).filter(|value| !value.is_empty()), company.map(str::trim).filter(|value| !value.is_empty())) {
-        (Some(role), Some(company)) => format!("I am applying for the {role} position at {company}."),
+    let opening = match (
+        role.map(str::trim).filter(|value| !value.is_empty()),
+        company.map(str::trim).filter(|value| !value.is_empty()),
+    ) {
+        (Some(role), Some(company)) => {
+            format!("I am applying for the {role} position at {company}.")
+        }
         (Some(role), None) => format!("I am applying for the {role} position."),
         (None, Some(company)) => format!("I am applying for a position at {company}."),
         (None, None) => "I am applying for the advertised position.".to_owned(),
@@ -1109,11 +1342,19 @@ fn compose_cover_letter(
     format!("{}\n", paragraphs.join("\n\n"))
 }
 
-fn top_bullets(cv: &Cv, requirements: &[Requirement], matcher: &Matcher, limit: usize) -> Vec<String> {
+fn top_bullets(
+    cv: &Cv,
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    limit: usize,
+) -> Vec<String> {
     let mut selected: Vec<(f32, usize, String)> = Vec::new();
     let mut order = 0;
     for section in &cv.sections {
-        if !matches!(section.kind, SectionKind::Experience | SectionKind::Projects) {
+        if !matches!(
+            section.kind,
+            SectionKind::Experience | SectionKind::Projects
+        ) {
             continue;
         }
         if let Content::Entries(entries) = &section.content {
@@ -1154,7 +1395,9 @@ fn summary_text(cv: &Cv) -> Option<String> {
             let text = lines
                 .iter()
                 .filter_map(|line| match line {
-                    Line::Text(value) | Line::Bullet(value) | Line::Heading(_, value) => Some(value.as_str()),
+                    Line::Text(value) | Line::Bullet(value) | Line::Heading(_, value) => {
+                        Some(value.as_str())
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -1213,10 +1456,12 @@ fn build_prompt(
     let coverage_counts = coverage
         .requirements
         .iter()
-        .map(|requirement| json!({
-            "title": requirement.title,
-            "evidenceCount": requirement.evidence.len(),
-        }))
+        .map(|requirement| {
+            json!({
+                "title": requirement.title,
+                "evidenceCount": requirement.evidence.len(),
+            })
+        })
         .collect::<Vec<_>>();
     json!({
         "version": PROMPT_VERSION,
@@ -1318,7 +1563,10 @@ Frontend developer with experience building React and TypeScript applications.
     fn compose_with(report: &Value, kinds: &[&str]) -> Output {
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
-        let kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect::<Vec<_>>();
+        let kinds = kinds
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect::<Vec<_>>();
         compose(&Request {
             posting: "Requirements:\nReact and TypeScript\nREST APIs and automated tests",
             report: Some(report),
@@ -1341,8 +1589,14 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(!cv.contains("Experience building React applications"));
         assert!(!cv.contains("Kubernetes"));
         assert!(cv.contains("### Frontend Developer - Acme"));
-        assert!(cv.contains("### Business Analyst - Beta"), "employment history stays visible");
-        assert!(cv.contains("Analysed sales data with SQL"), "a job with no match keeps one context bullet");
+        assert!(
+            cv.contains("### Business Analyst - Beta"),
+            "employment history stays visible"
+        );
+        assert!(
+            cv.contains("Analysed sales data with SQL"),
+            "a job with no match keeps one context bullet"
+        );
         assert!(!cv.contains("Experience with REST APIs and automated tests"));
     }
 
@@ -1367,15 +1621,24 @@ Frontend developer with experience building React and TypeScript applications.
     fn skills_keep_only_matching_items() {
         let output = compose_with(&report(), &["cv"]);
         let cv = &output.documents[0].content;
-        let frontend = cv.lines().find(|line| line.contains("**Frontend**")).unwrap();
+        let frontend = cv
+            .lines()
+            .find(|line| line.contains("**Frontend**"))
+            .unwrap();
         assert!(frontend.contains("React"));
         assert!(frontend.contains("TypeScript"));
         assert!(!frontend.contains("Next.js"));
-        let quality = cv.lines().find(|line| line.contains("**Quality**")).unwrap();
+        let quality = cv
+            .lines()
+            .find(|line| line.contains("**Quality**"))
+            .unwrap();
         assert!(quality.contains("Unit tests"));
         assert!(quality.contains("TDD"));
         assert!(!quality.contains("ESLint"));
-        assert!(!cv.contains("**DevOps**"), "Docker does not match an eligible requirement");
+        assert!(
+            !cv.contains("**DevOps**"),
+            "Docker does not match an eligible requirement"
+        );
     }
 
     #[test]
@@ -1385,20 +1648,33 @@ Frontend developer with experience building React and TypeScript applications.
             {"title": "English C2", "weight": 50, "status": "meets"}
         ]});
         let output = compose_with(&report, &["cv"]);
-        assert!(output.documents[0].content.contains("### BSc Computer Science - Example University"));
+        assert!(output.documents[0]
+            .content
+            .contains("### BSc Computer Science - Example University"));
         assert!(output.documents[0].content.contains("**2016 - 2020**"));
         assert!(output.documents[0].content.contains("- **English**: C2"));
         for requirement in &output.coverage.requirements {
             assert!(!requirement.evidence.is_empty(), "{}", requirement.title);
-            assert!(requirement.evidence.iter().all(|evidence| CV.contains(&evidence.text)));
+            assert!(requirement
+                .evidence
+                .iter()
+                .all(|evidence| CV.contains(&evidence.text)));
         }
     }
 
     #[test]
     fn plain_text_skill_lists_are_filtered_too() {
-        let primary = "Alex Example\n\nSkills\nRust, Kubernetes\n\nExperience\n- Built Rust services.\n";
-        let output = compose(&Request { posting: "Requirements:\nRust", report: None,
-            snapshots: &[("cv.txt", primary.as_bytes())], kinds: &["cv".into()], company: None, role: None }).unwrap();
+        let primary =
+            "Alex Example\n\nSkills\nRust, Kubernetes\n\nExperience\n- Built Rust services.\n";
+        let output = compose(&Request {
+            posting: "Requirements:\nRust",
+            report: None,
+            snapshots: &[("cv.txt", primary.as_bytes())],
+            kinds: &["cv".into()],
+            company: None,
+            role: None,
+        })
+        .unwrap();
         assert!(output.documents[0].content.contains("Rust"));
         assert!(!output.documents[0].content.contains("Kubernetes"));
     }
@@ -1414,9 +1690,15 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(letter.contains("Kind regards,\nAlex Example"));
         assert!(!letter.contains("Kubernetes"));
         assert!(!letter.contains("Experience building React applications"));
-        let evidence: Vec<_> = letter.lines().filter_map(|line| line.strip_prefix("- ")).collect();
+        let evidence: Vec<_> = letter
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .collect();
         assert_eq!(evidence.len(), 3);
-        assert!(evidence.iter().all(|sentence| CV.contains(sentence)), "evidence wording is verbatim");
+        assert!(
+            evidence.iter().all(|sentence| CV.contains(sentence)),
+            "evidence wording is verbatim"
+        );
     }
 
     #[test]
@@ -1427,11 +1709,20 @@ Frontend developer with experience building React and TypeScript applications.
             {"title": "SQL", "weight": 0, "status": "meets"}
         ]});
         let output = compose_with(&report, &["cv"]);
-        assert_eq!(output.coverage.requirements[2].weight, 0, "preserve rounded report weights");
+        assert_eq!(
+            output.coverage.requirements[2].weight, 0,
+            "preserve rounded report weights"
+        );
         let cv = &output.documents[0].content;
         let experience = cv.split_once("## Experience").unwrap().1;
-        assert!(experience.find("Integrated REST APIs").unwrap() < experience.find("Built reusable React").unwrap());
-        assert!(experience.find("Frontend Developer - Acme").unwrap() < experience.find("Business Analyst - Beta").unwrap());
+        assert!(
+            experience.find("Integrated REST APIs").unwrap()
+                < experience.find("Built reusable React").unwrap()
+        );
+        assert!(
+            experience.find("Frontend Developer - Acme").unwrap()
+                < experience.find("Business Analyst - Beta").unwrap()
+        );
         let first_job = experience.split_once("### Business Analyst").unwrap().0;
         assert!(!first_job.contains("Analysed sales data"));
     }
@@ -1440,16 +1731,30 @@ Frontend developer with experience building React and TypeScript applications.
     fn secondary_materials_never_supply_wording_and_empty_bullet_jobs_are_retained() {
         let primary = "# Alex Example\n\n## Experience\n\n### Current role\n2023 - present\n\n### Earlier role\n- Built Rust services.\n\n## Projects\n\n### Unrelated project\n- Designed posters.\n";
         let secondary = "# Other evidence\n\n## Experience\n\n- Operated Kubernetes clusters.\n";
-        let report = json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
-        let snapshots = [("primary.md", primary.as_bytes()), ("supporting.md", secondary.as_bytes())];
-        let output = compose(&Request { posting: "", report: Some(&report), snapshots: &snapshots,
-            kinds: &["cv".into(), "cover_letter".into()], company: None, role: None }).unwrap();
+        let report =
+            json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
+        let snapshots = [
+            ("primary.md", primary.as_bytes()),
+            ("supporting.md", secondary.as_bytes()),
+        ];
+        let output = compose(&Request {
+            posting: "",
+            report: Some(&report),
+            snapshots: &snapshots,
+            kinds: &["cv".into(), "cover_letter".into()],
+            company: None,
+            role: None,
+        })
+        .unwrap();
         let cv = &output.documents[0].content;
         assert!(cv.contains("### Current role"));
         assert!(cv.contains("2023 - present"));
         assert!(cv.contains("### Earlier role"));
         assert!(!cv.contains("Unrelated project"));
-        assert!(output.documents.iter().all(|document| !document.content.contains("Operated Kubernetes")));
+        assert!(output
+            .documents
+            .iter()
+            .all(|document| !document.content.contains("Operated Kubernetes")));
         assert!(output.coverage.requirements[0].evidence.is_empty());
     }
 
@@ -1525,7 +1830,10 @@ Frontend developer with experience building React and TypeScript applications.
         let cv = &output.documents[0].content;
         assert!(cv.contains("Built reusable React and TypeScript components"));
         assert!(cv.contains("Integrated REST APIs"));
-        assert!(!cv.contains("Kubernetes"), "missing direct requirement is a gap, not new text");
+        assert!(
+            !cv.contains("Kubernetes"),
+            "missing direct requirement is a gap, not new text"
+        );
         let kubernetes = output
             .coverage
             .requirements
@@ -1555,8 +1863,16 @@ Frontend developer with experience building React and TypeScript applications.
         let first = compose_with(&report(), &["cv", "cover_letter"]);
         let second = compose_with(&report(), &["cv", "cover_letter"]);
         assert_eq!(
-            first.documents.iter().map(|document| &document.content).collect::<Vec<_>>(),
-            second.documents.iter().map(|document| &document.content).collect::<Vec<_>>()
+            first
+                .documents
+                .iter()
+                .map(|document| &document.content)
+                .collect::<Vec<_>>(),
+            second
+                .documents
+                .iter()
+                .map(|document| &document.content)
+                .collect::<Vec<_>>()
         );
         assert_eq!(first.coverage, second.coverage);
         assert_eq!(first.prompt, second.prompt);
@@ -1569,7 +1885,10 @@ Frontend developer with experience building React and TypeScript applications.
         assert_eq!(prompt["version"], PROMPT_VERSION);
         assert_eq!(prompt["origin"], "evaluation");
         assert_eq!(prompt["primaryCv"], "cv.md");
-        assert!(prompt["fingerprint"].as_str().unwrap().starts_with("fnv1a64:"));
+        assert!(prompt["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("fnv1a64:"));
         assert_eq!(prompt["criteria"].as_array().unwrap().len(), 3);
         assert!(!output.documents[0].content.contains("Kubernetes"));
     }

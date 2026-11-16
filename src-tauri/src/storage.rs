@@ -116,7 +116,12 @@ pub(crate) struct GenerationAttempt {
 }
 
 impl GenerationAttempt {
-    pub(crate) fn reject(&mut self, lifecycle: &'static str, outcome: &'static str, error: StorageError) {
+    pub(crate) fn reject(
+        &mut self,
+        lifecycle: &'static str,
+        outcome: &'static str,
+        error: StorageError,
+    ) {
         self.lifecycle = lifecycle;
         // Failed output may contain arbitrary provider bodies or credentials.
         // Retain only a fixed product-owned diagnostic, never raw failed streams.
@@ -255,7 +260,8 @@ pub struct RememberedQualification {
 }
 
 pub fn normalize_qualification(statement: &str) -> String {
-    statement.to_lowercase()
+    statement
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
@@ -263,7 +269,12 @@ pub fn normalize_qualification(statement: &str) -> String {
 }
 
 fn qualification_key(statement: &str) -> Result<String, StorageError> {
-    let invalid = || error("invalid", "Enter a qualification containing letters or numbers, with at most 8000 input bytes.");
+    let invalid = || {
+        error(
+            "invalid",
+            "Enter a qualification containing letters or numbers, with at most 8000 input bytes.",
+        )
+    };
     if statement.len() > 8000 {
         return Err(invalid());
     }
@@ -292,21 +303,36 @@ async fn remember_qualification_on<'a>(
     let row = sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ($1, $2) ON CONFLICT ((md5(normalized_statement))) DO UPDATE SET verdict = EXCLUDED.verdict, updated_at = clock_timestamp() WHERE remembered_qualifications.normalized_statement = EXCLUDED.normalized_statement RETURNING normalized_statement, verdict, updated_at::text")
         .bind(key).bind(verdict).fetch_one(executor).await.map_err(operation_error)?;
     Ok(RememberedQualification {
-        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
+        normalized_statement: row.get(0),
+        verdict: row.get(1),
+        updated_at: row.get(2),
     })
 }
 
-pub async fn list_remembered_qualifications(pool: &PgPool) -> Result<Vec<RememberedQualification>, StorageError> {
+pub async fn list_remembered_qualifications(
+    pool: &PgPool,
+) -> Result<Vec<RememberedQualification>, StorageError> {
     let rows = sqlx::query("SELECT normalized_statement, verdict, updated_at::text FROM remembered_qualifications ORDER BY normalized_statement")
         .fetch_all(pool).await.map_err(operation_error)?;
-    Ok(rows.into_iter().map(|row| RememberedQualification {
-        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
-    }).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| RememberedQualification {
+            normalized_statement: row.get(0),
+            verdict: row.get(1),
+            updated_at: row.get(2),
+        })
+        .collect())
 }
 
-pub async fn delete_remembered_qualification(pool: &PgPool, statement: &str) -> Result<(), StorageError> {
+pub async fn delete_remembered_qualification(
+    pool: &PgPool,
+    statement: &str,
+) -> Result<(), StorageError> {
     sqlx::query("DELETE FROM remembered_qualifications WHERE normalized_statement = $1")
-        .bind(qualification_key(statement)?).execute(pool).await.map_err(operation_error)?;
+        .bind(qualification_key(statement)?)
+        .execute(pool)
+        .await
+        .map_err(operation_error)?;
     Ok(())
 }
 
@@ -325,7 +351,8 @@ fn id(value: &str) -> Result<i64, StorageError> {
         .ok_or_else(|| error("invalid", INVALID_MESSAGE))
 }
 
-pub(crate) fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {    let mut unique = Vec::with_capacity(2);
+pub(crate) fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {
+    let mut unique = Vec::with_capacity(2);
     for kind in kinds {
         if !matches!(kind.as_str(), "cv" | "cover_letter") {
             return Err(error("invalid", INVALID_MESSAGE));
@@ -602,12 +629,14 @@ async fn check_evaluation_link(
         ));
     }
     if let Some(prior_run_id) = prior_run_id {
-        let purpose = sqlx::query_scalar::<_, String>("SELECT purpose FROM runs WHERE evaluation_id = $1 AND id = $2")
-            .bind(evaluation_id)
-            .bind(prior_run_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(operation_error)?;
+        let purpose = sqlx::query_scalar::<_, String>(
+            "SELECT purpose FROM runs WHERE evaluation_id = $1 AND id = $2",
+        )
+        .bind(evaluation_id)
+        .bind(prior_run_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(operation_error)?;
         if purpose.is_none() {
             return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
         }
@@ -714,7 +743,15 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         "FOR KEY SHARE",
     )
     .await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "evaluation", None).await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "evaluation",
+        None,
+    )
+    .await?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(run)
 }
@@ -738,7 +775,15 @@ pub async fn append_run_and_set_evaluation(
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "evaluation", None).await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "evaluation",
+        None,
+    )
+    .await?;
     // Only first acceptance selects an engine report. Later retries retain their
     // own Run/diagnostics without rewriting the original or a recalculated report.
     sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL THEN 'accepted' ELSE $1 END, accepted_report = COALESCE(accepted_report, $2), accepted_run_id = CASE WHEN accepted_report IS NULL AND $2 IS NOT NULL THEN $4 ELSE accepted_run_id END WHERE id = $3")
@@ -767,12 +812,25 @@ pub(crate) fn prepare_recalculation(
     confirmations: &[crate::evaluation::Confirmation],
 ) -> Result<PreparedRecalculation, StorageError> {
     if evaluation.report_run_id.as_deref() != Some(prior_run_id) {
-        return Err(error("conflict", "The report has changed. Reload this Evaluation before confirming its items."));
+        return Err(error(
+            "conflict",
+            "The report has changed. Reload this Evaluation before confirming its items.",
+        ));
     }
-    let prior = evaluation.runs.iter().find(|run| run.id == prior_run_id)
+    let prior = evaluation
+        .runs
+        .iter()
+        .find(|run| run.id == prior_run_id)
         .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
-    let original = evaluation.accepted_report.as_ref().ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
-    let paths = evaluation.snapshots.iter().map(|s| s.source_path.clone()).collect::<Vec<_>>();
+    let original = evaluation
+        .accepted_report
+        .as_ref()
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+    let paths = evaluation
+        .snapshots
+        .iter()
+        .map(|s| s.source_path.clone())
+        .collect::<Vec<_>>();
     let normalization_started = std::time::Instant::now();
     let report = crate::evaluation::recalculate_report(original, confirmations, &paths)
         .ok_or_else(|| error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
@@ -790,7 +848,12 @@ pub(crate) fn prepare_recalculation(
         }],
     };
     let prompt_build_ms = prompt_started.elapsed().as_millis() as i64;
-    Ok(PreparedRecalculation { request, report, normalization_ms, prompt_build_ms })
+    Ok(PreparedRecalculation {
+        request,
+        report,
+        normalization_ms,
+        prompt_build_ms,
+    })
 }
 
 pub async fn recalculate_evaluation(
@@ -803,22 +866,50 @@ pub async fn recalculate_evaluation(
     let evaluation_number = id(evaluation_id)?;
     let prior_number = id(prior_run_id)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    check_evaluation_link(&mut transaction, evaluation_number, Some(prior_number), "FOR UPDATE").await?;
+    check_evaluation_link(
+        &mut transaction,
+        evaluation_number,
+        Some(prior_number),
+        "FOR UPDATE",
+    )
+    .await?;
     let evaluation = load_evaluation_on(&mut transaction, evaluation_id).await?;
-    let PreparedRecalculation { request, report, normalization_ms, prompt_build_ms } =
-        prepare_recalculation(&evaluation, prior_run_id, confirmations)?;
+    let PreparedRecalculation {
+        request,
+        report,
+        normalization_ms,
+        prompt_build_ms,
+    } = prepare_recalculation(&evaluation, prior_run_id, confirmations)?;
     validate_run(&request)?;
     let persistence_started = std::time::Instant::now();
-    let original = evaluation.accepted_report.as_ref().ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+    let original = evaluation
+        .accepted_report
+        .as_ref()
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
     for confirmation in confirmations {
-        let statement = original["criteria"][confirmation.criterion_index]["title"].as_str()
+        let statement = original["criteria"][confirmation.criterion_index]["title"]
+            .as_str()
             .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
         remember_qualification_on(&mut *transaction, statement, confirmation.verdict).await?;
     }
-    let run = insert_run(&mut transaction, evaluation_number, Some(prior_number), request, "evaluation", Some(started.elapsed().as_millis() as i64)).await?;
-    sqlx::query("INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)")
-        .bind(evaluation_number).bind(id(&run.id)?).bind(sqlx::types::Json(report))
-        .execute(&mut *transaction).await.map_err(operation_error)?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_number,
+        Some(prior_number),
+        request,
+        "evaluation",
+        Some(started.elapsed().as_millis() as i64),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)",
+    )
+    .bind(evaluation_number)
+    .bind(id(&run.id)?)
+    .bind(sqlx::types::Json(report))
+    .execute(&mut *transaction)
+    .await
+    .map_err(operation_error)?;
     sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, 0, $3, $4)")
         .bind(id(&run.id)?).bind(prompt_build_ms).bind(normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
         .execute(&mut *transaction).await.map_err(operation_error)?;
@@ -843,13 +934,23 @@ pub async fn generated_documents_exist(
     .map_err(operation_error)
 }
 
-fn generation_request(evaluation_id: &str, report_run_id: &str, generation: &GenerationAttempt) -> PersistRunRequest {
+fn generation_request(
+    evaluation_id: &str,
+    report_run_id: &str,
+    generation: &GenerationAttempt,
+) -> PersistRunRequest {
     PersistRunRequest {
-        evaluation_id: evaluation_id.into(), prior_run_id: Some(report_run_id.into()),
-        prompt: generation.prompt.clone(), prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
+        evaluation_id: evaluation_id.into(),
+        prior_run_id: Some(report_run_id.into()),
+        prompt: generation.prompt.clone(),
+        prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION.into(),
         contract_version: crate::opencode::CONTRACT_VERSION.into(),
-        model: generation.model.clone(), effort: generation.effort.clone(), provider: "opencode".into(), endpoint: "unknown".into(),
-        lifecycle: generation.lifecycle.into(), diagnostics: generation.diagnostics.clone(),
+        model: generation.model.clone(),
+        effort: generation.effort.clone(),
+        provider: "opencode".into(),
+        endpoint: "unknown".into(),
+        lifecycle: generation.lifecycle.into(),
+        diagnostics: generation.diagnostics.clone(),
     }
 }
 
@@ -864,18 +965,36 @@ pub(crate) async fn persist_generation(
     replace_existing: bool,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
     let result = match &generation.result {
-        Ok(_) => persist_generated_documents(pool, evaluation_id, report_run_id, report, &generation, replace_existing).await,
+        Ok(_) => {
+            persist_generated_documents(
+                pool,
+                evaluation_id,
+                report_run_id,
+                report,
+                &generation,
+                replace_existing,
+            )
+            .await
+        }
         Err(error) => Err(error.clone()),
     };
     if let Err(error) = &result {
         if error.code == "unconfirmed_commit" {
             // PostgreSQL may already have accepted the completed Run/documents.
             // Do not invent a second terminal outcome after a lost acknowledgement.
-            return Err(StorageError { code: "unavailable", message: OPERATION_MESSAGE });
+            return Err(StorageError {
+                code: "unavailable",
+                message: OPERATION_MESSAGE,
+            });
         }
         if generation.result.is_ok() {
-            let outcome = if error.message == STALE_GENERATION_MESSAGE { "stale_report" }
-                else if error.code == "document_exists" { "document_exists" } else { "persistence_failed" };
+            let outcome = if error.message == STALE_GENERATION_MESSAGE {
+                "stale_report"
+            } else if error.code == "document_exists" {
+                "document_exists"
+            } else {
+                "persistence_failed"
+            };
             generation.reject("failed", outcome, error.clone());
         }
         persist_generation_outcome(pool, evaluation_id, report_run_id, &generation).await?;
@@ -894,7 +1013,15 @@ async fn persist_generation_outcome(
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(generation.duration_ms)).await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "document_generation",
+        Some(generation.duration_ms),
+    )
+    .await?;
     sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
         .bind(id(&run.id)?).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
         .bind(generation.stage_timings.normalization_ms).bind(started.elapsed().as_millis() as i64)
@@ -932,8 +1059,13 @@ pub(crate) async fn persist_generated_documents(
     }
     // Read AFTER acquiring the Evaluation lock: a recalculation that committed
     // while this writer waited must be visible, not the locking statement's snapshot.
-    let selected = sqlx::query("SELECT run_id, report FROM current_evaluation_reports WHERE evaluation_id = $1")
-        .bind(evaluation_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
+    let selected = sqlx::query(
+        "SELECT run_id, report FROM current_evaluation_reports WHERE evaluation_id = $1",
+    )
+    .bind(evaluation_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(operation_error)?;
     if selected.get::<Option<i64>, _>(0) != prior_run_id
         || selected.get::<Option<serde_json::Value>, _>(1).as_ref() != Some(report)
     {
@@ -956,7 +1088,15 @@ pub(crate) async fn persist_generated_documents(
     {
         return Err(error("document_exists", DOCUMENT_EXISTS_MESSAGE));
     }
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, "document_generation", Some(generation.duration_ms)).await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "document_generation",
+        Some(generation.duration_ms),
+    )
+    .await?;
     let generation_run_id = id(&run.id)?;
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
@@ -986,8 +1126,13 @@ pub(crate) async fn persist_generated_documents(
             // A server-reported rejection, including query_canceled (57014),
             // confirms rollback. Connection/shutdown errors and missing responses
             // leave acceptance unknown. This internal code never crosses IPC.
-            sqlx::Error::Database(database) if database.code().is_some_and(|code|
-                !code.starts_with("08") && (!code.starts_with("57") || code == "57014")) => operation_error(failure),
+            sqlx::Error::Database(database)
+                if database.code().is_some_and(|code| {
+                    !code.starts_with("08") && (!code.starts_with("57") || code == "57014")
+                }) =>
+            {
+                operation_error(failure)
+            }
             _ => error("unconfirmed_commit", OPERATION_MESSAGE),
         }
     })?;
@@ -1032,7 +1177,11 @@ pub async fn load_evaluation(
 
 /// Read a sealed report for diagnostics without substituting later Confirmations.
 #[allow(dead_code)] // Used by the opt-in recall example, not the desktop IPC.
-pub async fn load_run_report(pool: &PgPool, evaluation_id: &str, run_id: &str) -> Result<Option<serde_json::Value>, StorageError> {
+pub async fn load_run_report(
+    pool: &PgPool,
+    evaluation_id: &str,
+    run_id: &str,
+) -> Result<Option<serde_json::Value>, StorageError> {
     let row = sqlx::query("SELECT COALESCE(c.report, CASE WHEN r.id = COALESCE(e.accepted_run_id, (SELECT id FROM runs WHERE evaluation_id = e.id AND purpose = 'evaluation' AND lifecycle = 'completed' ORDER BY created_at, id LIMIT 1)) THEN e.accepted_report END) FROM runs r JOIN evaluations e ON e.id = r.evaluation_id LEFT JOIN recalculated_reports c ON c.run_id = r.id WHERE r.evaluation_id = $1 AND r.id = $2")
         .bind(id(evaluation_id)?).bind(id(run_id)?).fetch_optional(pool).await.map_err(operation_error)?
         .ok_or_else(|| error("not_found", "The requested Run does not belong to this Evaluation."))?;
@@ -1073,15 +1222,24 @@ async fn load_evaluation_on(
             prior_run_id: run_row.get(2),
             purpose: run_row.get(14),
             duration_ms: run_row.get(15),
-            stage_timings: run_row.get::<Option<i64>, _>(16).map(|prompt_build_ms| StageTimings {
-                prompt_build_ms, model_run_ms: run_row.get(17), normalization_ms: run_row.get(18), persistence_ms: run_row.get(19),
-            }),
+            stage_timings: run_row
+                .get::<Option<i64>, _>(16)
+                .map(|prompt_build_ms| StageTimings {
+                    prompt_build_ms,
+                    model_run_ms: run_row.get(17),
+                    normalization_ms: run_row.get(18),
+                    persistence_ms: run_row.get(19),
+                }),
             prompt: run_row.get(3),
             prompt_version: run_row.get(4),
             contract_version: run_row.get(5),
             model: run_row.get(6),
-            provider: run_row.try_get(7).unwrap_or_else(|_| default_run_provider()),
-            endpoint: run_row.try_get(8).unwrap_or_else(|_| default_run_endpoint()),
+            provider: run_row
+                .try_get(7)
+                .unwrap_or_else(|_| default_run_provider()),
+            endpoint: run_row
+                .try_get(8)
+                .unwrap_or_else(|_| default_run_endpoint()),
             effort: run_row.get(9),
             lifecycle: run_row.get(10),
             created_at: run_row.get(11),
@@ -1135,9 +1293,15 @@ async fn load_evaluation_on(
     })
 }
 
-pub async fn list_evaluations(pool: &PgPool, search: &str) -> Result<Vec<EvaluationHistory>, StorageError> {
+pub async fn list_evaluations(
+    pool: &PgPool,
+    search: &str,
+) -> Result<Vec<EvaluationHistory>, StorageError> {
     if search.len() > 4000 {
-        return Err(error("invalid", "Keep the history search within 1000 characters."));
+        return Err(error(
+            "invalid",
+            "Keep the history search within 1000 characters.",
+        ));
     }
     let rows = sqlx::query("SELECT e.id::text, LEFT(SPLIT_PART(posting, E'\\n', 1), 240), lifecycle, (c.report ->> 'score')::integer, c.report ->> 'recommendation', created_at::text FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id WHERE strpos(lower(posting), lower($1)) > 0 ORDER BY created_at DESC, e.id DESC LIMIT 100")
         .bind(search.trim())
@@ -1230,9 +1394,22 @@ mod tests {
 
     fn generation(documents: Vec<GeneratedDocumentInput>) -> GenerationAttempt {
         GenerationAttempt {
-            result: Ok(documents), lifecycle: "completed", prompt: "Frozen document fixture".into(), model: "fixture-model".into(), effort: "inherited".into(),
-            diagnostics: vec![DiagnosticInput { kind: "stdout".into(), content: b"fixture".to_vec() }], duration_ms: 12,
-            stage_timings: StageTimings { prompt_build_ms: 1, model_run_ms: 10, normalization_ms: 1, persistence_ms: 0 },
+            result: Ok(documents),
+            lifecycle: "completed",
+            prompt: "Frozen document fixture".into(),
+            model: "fixture-model".into(),
+            effort: "inherited".into(),
+            diagnostics: vec![DiagnosticInput {
+                kind: "stdout".into(),
+                content: b"fixture".to_vec(),
+            }],
+            duration_ms: 12,
+            stage_timings: StageTimings {
+                prompt_build_ms: 1,
+                model_run_ms: 10,
+                normalization_ms: 1,
+                persistence_ms: 0,
+            },
         }
     }
 
@@ -1329,12 +1506,36 @@ mod tests {
             validate_direct_documents_request(&request).unwrap(),
             vec!["cv", "cover_letter"]
         );
-        let empty_posting = DirectDocumentsRequest { posting: "  ".into(), ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&empty_posting).unwrap_err().code, "invalid");
-        let bad_kind = DirectDocumentsRequest { kinds: vec!["letter-SECRET".into()], ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&bad_kind).unwrap_err().code, "invalid");
-        let bad_path = DirectDocumentsRequest { paths: vec![" ".into()], ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&bad_path).unwrap_err().code, "invalid");
+        let empty_posting = DirectDocumentsRequest {
+            posting: "  ".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&empty_posting)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        let bad_kind = DirectDocumentsRequest {
+            kinds: vec!["letter-SECRET".into()],
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&bad_kind)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        let bad_path = DirectDocumentsRequest {
+            paths: vec![" ".into()],
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&bad_path)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
     }
 
     #[tokio::test]
@@ -1344,10 +1545,26 @@ mod tests {
             return;
         };
         let options: PgConnectOptions = url.parse().unwrap();
-        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
-        let database = format!("jobfinder_qualifications_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-        admin.execute(format!("CREATE DATABASE \"{database}\"").as_str()).await.unwrap();
-        let pool = connect_with_options(options.database(&database)).await.unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_qualifications_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
         let exercise_pool = pool.clone();
         let outcome = tokio::spawn(async move {
             assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
@@ -1382,7 +1599,10 @@ mod tests {
             assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
         }).await;
         pool.close().await;
-        admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
         admin.close().await;
         outcome.expect("Remembered qualification integration assertions failed");
     }
@@ -1396,10 +1616,26 @@ mod tests {
             return;
         };
         let options: PgConnectOptions = url.parse().unwrap();
-        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
-        let database = format!("jobfinder_recalculate_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-        admin.execute(format!("CREATE DATABASE \"{database}\"").as_str()).await.unwrap();
-        let pool = connect_with_options(options.database(&database)).await.unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_recalculate_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
         let exercise_pool = pool.clone();
         let outcome = tokio::spawn(async move {
             let pool = &exercise_pool;
@@ -1481,7 +1717,10 @@ mod tests {
             assert!(next["criteria"][1].get("suggestion").is_none());
         }).await;
         pool.close().await;
-        admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
         admin.close().await;
         outcome.expect("Recalculation integration assertions failed");
     }

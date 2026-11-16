@@ -55,17 +55,40 @@ fn remote_plaintext_endpoints_cannot_be_saved_or_loaded() {
     let mut config = fixture(temp.path());
     assert_eq!(store.save(&config).status, "ready");
     let saved = fs::read(store.directory.join("config.json")).unwrap();
-    for provider in [DECISION_PROVIDER_JEV, DECISION_PROVIDER_CLEF, DECISION_PROVIDER_LAYA, "custom"] {
-        for endpoint in ["http://example.com/v1/systemone", "http://192.168.1.5:8080/v1/systemone", "http://localhost.example/v1/systemone"] {
+    for provider in [
+        DECISION_PROVIDER_JEV,
+        DECISION_PROVIDER_CLEF,
+        DECISION_PROVIDER_LAYA,
+        "custom",
+    ] {
+        for endpoint in [
+            "http://example.com/v1/systemone",
+            "http://192.168.1.5:8080/v1/systemone",
+            "http://localhost.example/v1/systemone",
+        ] {
             config.decision_provider = provider.into();
             config.decision_endpoint = endpoint.into();
             config.community_consent_endpoint = Some(endpoint.into());
-            assert_eq!(store.save(&config).status, "invalid", "accepted {provider}: {endpoint}");
-            assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), saved);
+            assert_eq!(
+                store.save(&config).status,
+                "invalid",
+                "accepted {provider}: {endpoint}"
+            );
+            assert_eq!(
+                fs::read(store.directory.join("config.json")).unwrap(),
+                saved
+            );
         }
     }
-    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-    assert!(store.load().config.is_none(), "manually edited plaintext settings must fail closed");
+    fs::write(
+        store.directory.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.load().config.is_none(),
+        "manually edited plaintext settings must fail closed"
+    );
 }
 
 #[test]
@@ -73,7 +96,12 @@ fn https_and_loopback_http_endpoints_remain_supported() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
     let mut config = fixture(temp.path());
-    for endpoint in ["https://example.com/v1/systemone", "http://127.0.0.1:8080/v1/systemone", "http://[::1]:8080/v1/systemone", "http://localhost:8080/v1/systemone"] {
+    for endpoint in [
+        "https://example.com/v1/systemone",
+        "http://127.0.0.1:8080/v1/systemone",
+        "http://[::1]:8080/v1/systemone",
+        "http://localhost:8080/v1/systemone",
+    ] {
         config.decision_endpoint = endpoint.into();
         assert_eq!(store.save(&config).status, "ready", "rejected {endpoint}");
         assert_eq!(store.load().config.unwrap().decision_endpoint, endpoint);
@@ -110,8 +138,14 @@ fn local_decision_endpoint_saves_for_on_device_runs() {
 #[test]
 fn community_endpoint_discloses_storage_and_saves() {
     let privacy = super::provider_privacy(super::DECISION_PROVIDER_LAYA);
-    assert!(privacy.contains("stor"), "community privacy must disclose storage: {privacy}");
-    assert!(privacy.contains("rate-limit"), "community privacy must disclose per-IP rate limiting: {privacy}");
+    assert!(
+        privacy.contains("stor"),
+        "community privacy must disclose storage: {privacy}"
+    );
+    assert!(
+        privacy.contains("rate-limit"),
+        "community privacy must disclose per-IP rate limiting: {privacy}"
+    );
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
     let mut config = fixture(temp.path());
@@ -119,24 +153,52 @@ fn community_endpoint_discloses_storage_and_saves() {
     config.decision_endpoint = super::DECISION_ENDPOINT_LAYA.into();
     assert_eq!(store.save(&config).status, "invalid");
     fs::create_dir_all(&store.directory).unwrap();
-    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-    assert!(store.load().config.is_none(), "manually seeded legacy community config must fail closed");
+    fs::write(
+        store.directory.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.load().config.is_none(),
+        "manually seeded legacy community config must fail closed"
+    );
     config.community_consent_endpoint = Some(config.decision_endpoint.clone());
     assert_eq!(store.save(&config).status, "ready");
     let saved = store.load().config.unwrap();
     assert_eq!(saved.decision_provider, super::DECISION_PROVIDER_LAYA);
     assert_eq!(saved.decision_endpoint, super::DECISION_ENDPOINT_LAYA);
-    assert_eq!(saved.community_consent_endpoint, config.community_consent_endpoint);
+    assert_eq!(
+        saved.community_consent_endpoint,
+        config.community_consent_endpoint
+    );
     let saved_bytes = fs::read(store.directory.join("config.json")).unwrap();
     config.decision_endpoint = "https://another-community.example/v1/systemone".into();
-    assert_eq!(store.save(&config).status, "invalid", "consent must bind to the recipient");
-    assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), saved_bytes);
-    fs::write(store.directory.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
-    assert!(store.load().config.is_none(), "load must reject a changed recipient too");
+    assert_eq!(
+        store.save(&config).status,
+        "invalid",
+        "consent must bind to the recipient"
+    );
+    assert_eq!(
+        fs::read(store.directory.join("config.json")).unwrap(),
+        saved_bytes
+    );
+    fs::write(
+        store.directory.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store.load().config.is_none(),
+        "load must reject a changed recipient too"
+    );
     config.decision_provider = "jev".into();
     config.decision_endpoint = "https://API.LAYA.COMMUNITY:443/v1/systemone".into();
     config.community_consent_endpoint = None;
-    assert_eq!(store.save(&config).status, "invalid", "URL spelling/provider label cannot bypass community consent");
+    assert_eq!(
+        store.save(&config).status,
+        "invalid",
+        "URL spelling/provider label cannot bypass community consent"
+    );
 }
 
 #[test]
@@ -148,7 +210,10 @@ fn local_provider_defaults_to_localhost_and_rejects_off_device_endpoints() {
     config.decision_provider = super::DECISION_PROVIDER_LOCAL.into();
     config.decision_endpoint.clear();
     assert_eq!(store.save(&config).status, "ready");
-    assert_eq!(store.load().config.unwrap().decision_endpoint, super::DECISION_ENDPOINT_LOCAL);
+    assert_eq!(
+        store.load().config.unwrap().decision_endpoint,
+        super::DECISION_ENDPOINT_LOCAL
+    );
     // Off-device endpoints fail closed so career text cannot leave the machine.
     for endpoint in [
         "https://example.com/v1/systemone",
@@ -156,7 +221,11 @@ fn local_provider_defaults_to_localhost_and_rejects_off_device_endpoints() {
     ] {
         let mut off_device = config.clone();
         off_device.decision_endpoint = endpoint.into();
-        assert_eq!(store.save(&off_device).status, "invalid", "accepted {endpoint}");
+        assert_eq!(
+            store.save(&off_device).status,
+            "invalid",
+            "accepted {endpoint}"
+        );
     }
     // Loopback URLs still save.
     let mut loopback = config.clone();
@@ -232,9 +301,14 @@ fn default_working_directory_is_created_without_broadening_persistence_boundarie
     config.working_directory.clear();
     assert_eq!(store.save(&config).status, "ready");
     let saved = store.load().config.unwrap();
-    assert!(same_path(Path::new(&saved.working_directory), &store.directory.join("working")));
+    assert!(same_path(
+        Path::new(&saved.working_directory),
+        &store.directory.join("working")
+    ));
     assert_eq!(saved.db_user, "jobfinder");
-    assert!(!fs::read_to_string(store.directory.join("config.json")).unwrap().contains("passwordEnv"));
+    assert!(!fs::read_to_string(store.directory.join("config.json"))
+        .unwrap()
+        .contains("passwordEnv"));
     config.working_directory = display_path(&store.directory);
     assert_eq!(store.save(&config).status, "invalid");
     config.working_directory = saved.working_directory;
@@ -260,10 +334,21 @@ fn legacy_migration_keeps_one_backup_and_moves_password_to_secret_store() {
     std::env::remove_var(&config.password_env);
     assert_eq!(migrated.schema_version, 2);
     assert!(migrated.password_env.is_empty());
-    assert_eq!(crate::secrets::get(&crate::secrets::database(&migrated)).unwrap().as_deref(), Some("migration-secret"));
-    assert_eq!(fs::read(store.directory.join("config.json.bak")).unwrap(), original);
+    assert_eq!(
+        crate::secrets::get(&crate::secrets::database(&migrated))
+            .unwrap()
+            .as_deref(),
+        Some("migration-secret")
+    );
+    assert_eq!(
+        fs::read(store.directory.join("config.json.bak")).unwrap(),
+        original
+    );
     assert_eq!(store.load().config, Some(migrated));
-    assert_eq!(fs::read(store.directory.join("config.json.bak")).unwrap(), original);
+    assert_eq!(
+        fs::read(store.directory.join("config.json.bak")).unwrap(),
+        original
+    );
     let disk = fs::read_to_string(store.directory.join("config.json")).unwrap();
     assert!(!disk.contains("migration-secret"));
     assert!(!disk.contains("passwordEnv"));
@@ -280,14 +365,19 @@ fn missing_legacy_secret_preserves_original_without_backup_or_partial_migration(
     fs::create_dir_all(&store.directory).unwrap();
     fs::write(store.directory.join("config.json"), &original).unwrap();
     assert_eq!(store.load().diagnostic.status, "missing");
-    assert_eq!(fs::read(store.directory.join("config.json")).unwrap(), original);
+    assert_eq!(
+        fs::read(store.directory.join("config.json")).unwrap(),
+        original
+    );
     assert!(!store.directory.join("config.json.bak").exists());
 }
 
 #[tokio::test]
 async fn provisioning_creates_a_limited_role_resumes_and_migrates() {
     let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
-        eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; provisioning integration was not run.");
+        eprintln!(
+            "SKIP: JOBFINDER_TEST_DATABASE_URL is not set; provisioning integration was not run."
+        );
         return;
     };
     let parsed = url::Url::parse(&url).unwrap();
@@ -295,7 +385,14 @@ async fn provisioning_creates_a_limited_role_resumes_and_migrates() {
     let mut config = fixture(temp.path());
     config.db_host = parsed.host_str().unwrap().into();
     config.db_port = parsed.port().unwrap_or(5432);
-    config.db_name = format!("jf_setup_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    config.db_name = format!(
+        "jf_setup_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     config.db_user = config.db_name.clone();
     let mut admin = PgConnection::connect(&url).await.unwrap();
     let test_config = config.clone();
@@ -304,31 +401,77 @@ async fn provisioning_creates_a_limited_role_resumes_and_migrates() {
         if parsed.password().is_some() {
             let rejected = provision(&config, parsed.username(), "wrong-disposable-password").await;
             assert_eq!(rejected.status, "invalid");
-            assert!(crate::secrets::get(&crate::secrets::database(&config)).unwrap().is_none());
+            assert!(crate::secrets::get(&crate::secrets::database(&config))
+                .unwrap()
+                .is_none());
         }
         let ready = provision(&config, parsed.username(), parsed.password().unwrap_or("")).await;
         assert_eq!(ready.status, "ready", "{}", ready.message);
-        let password = crate::secrets::get(&crate::secrets::database(&config)).unwrap().unwrap();
+        let password = crate::secrets::get(&crate::secrets::database(&config))
+            .unwrap()
+            .unwrap();
         assert_eq!(password.len(), 64);
         let elevated: bool = sqlx::query_scalar("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = $1")
             .bind(&config.db_user).fetch_one(&mut admin).await.unwrap();
         assert!(!elevated);
         // Remove only the disposable database, leaving the role/secret as an interrupted setup would.
-        admin.execute(format!("DROP DATABASE \"{}\" WITH (FORCE)", config.db_name).as_str()).await.unwrap();
-        assert_eq!(provision(&config, parsed.username(), parsed.password().unwrap_or("")).await.status, "ready");
-        assert_eq!(crate::secrets::get(&crate::secrets::database(&config)).unwrap().unwrap(), password);
-        assert_eq!(provision(&config, parsed.username(), parsed.password().unwrap_or("")).await.status, "ready");
+        admin
+            .execute(format!("DROP DATABASE \"{}\" WITH (FORCE)", config.db_name).as_str())
+            .await
+            .unwrap();
+        assert_eq!(
+            provision(&config, parsed.username(), parsed.password().unwrap_or(""))
+                .await
+                .status,
+            "ready"
+        );
+        assert_eq!(
+            crate::secrets::get(&crate::secrets::database(&config))
+                .unwrap()
+                .unwrap(),
+            password
+        );
+        assert_eq!(
+            provision(&config, parsed.username(), parsed.password().unwrap_or(""))
+                .await
+                .status,
+            "ready"
+        );
         assert_eq!(migrations(Some(&config)).await.status, "ready");
         let mut unrelated = config.clone();
         unrelated.db_name.push_str("_other");
-        assert_eq!(provision(&unrelated, parsed.username(), parsed.password().unwrap_or("")).await.status, "unavailable");
-        assert_eq!(provision(&config, &config.db_user, &password).await.status, "invalid");
+        assert_eq!(
+            provision(
+                &unrelated,
+                parsed.username(),
+                parsed.password().unwrap_or("")
+            )
+            .await
+            .status,
+            "unavailable"
+        );
+        assert_eq!(
+            provision(&config, &config.db_user, &password).await.status,
+            "invalid"
+        );
     };
     // Capture assertions so cleanup still runs on regression failures.
     let outcome = tokio::spawn(result).await;
     let mut cleanup = PgConnection::connect(&url).await.unwrap();
-    cleanup.execute(format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", config.db_name).as_str()).await.unwrap();
-    cleanup.execute(format!("DROP ROLE IF EXISTS \"{}\"", config.db_user).as_str()).await.unwrap();
+    cleanup
+        .execute(
+            format!(
+                "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                config.db_name
+            )
+            .as_str(),
+        )
+        .await
+        .unwrap();
+    cleanup
+        .execute(format!("DROP ROLE IF EXISTS \"{}\"", config.db_user).as_str())
+        .await
+        .unwrap();
     cleanup.close().await.unwrap();
     outcome.unwrap();
 }

@@ -21,7 +21,9 @@ static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
 pub(super) async fn pause(config: &Config, phase: Phase) {
     let pause = {
         let mut pauses = PAUSES.lock().unwrap();
-        pauses.iter().position(|p| p.directory == config.working_directory && p.phase == phase)
+        pauses
+            .iter()
+            .position(|p| p.directory == config.working_directory && p.phase == phase)
             .map(|index| pauses.remove(index))
     };
     if let Some(pause) = pause {
@@ -42,13 +44,23 @@ impl Gate {
         let (entered, receiver) = mpsc::channel();
         let (resume, wait) = tokio::sync::oneshot::channel();
         PAUSES.lock().unwrap().push(Pause {
-            directory: config.working_directory.clone(), phase, entered, resume: wait,
+            directory: config.working_directory.clone(),
+            phase,
+            entered,
+            resume: wait,
         });
-        Self { entered: receiver, resume: Some(resume), directory: config.working_directory.clone(), phase }
+        Self {
+            entered: receiver,
+            resume: Some(resume),
+            directory: config.working_directory.clone(),
+            phase,
+        }
     }
 
     fn wait(&self) {
-        self.entered.recv_timeout(Duration::from_secs(15)).expect("command did not reach the lifecycle gate");
+        self.entered
+            .recv_timeout(Duration::from_secs(15))
+            .expect("command did not reach the lifecycle gate");
     }
 
     fn open(mut self) {
@@ -58,7 +70,10 @@ impl Gate {
 
 impl Drop for Gate {
     fn drop(&mut self) {
-        PAUSES.lock().unwrap().retain(|p| p.directory != self.directory || p.phase != self.phase);
+        PAUSES
+            .lock()
+            .unwrap()
+            .retain(|p| p.directory != self.directory || p.phase != self.phase);
         // Dropping the sender also unblocks a command when an assertion fails.
     }
 }
@@ -72,7 +87,11 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
     tauri::test::mock_builder()
         .channel_interceptor(move |_, _, _, body| {
             if let tauri::ipc::InvokeResponseBody::Json(body) = body {
-                captured.0.lock().unwrap().push(serde_json::from_str(body).unwrap());
+                captured
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(body).unwrap());
             }
             true
         })
@@ -81,12 +100,25 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(Session::default())
         .manage(ActiveOperations::default())
         .invoke_handler(tauri::generate_handler![
-            load_config, save_config, run_diagnostics, start_evaluation, retry_evaluation, cancel_active_evaluation,
-            recalculate_evaluation, create_evaluation, persist_run, load_evaluation, list_evaluations,
-            remember_qualification, list_remembered_qualifications,
-            generate_documents, generate_documents_direct, save_generated_document,
+            load_config,
+            save_config,
+            run_diagnostics,
+            start_evaluation,
+            retry_evaluation,
+            cancel_active_evaluation,
+            recalculate_evaluation,
+            create_evaluation,
+            persist_run,
+            load_evaluation,
+            list_evaluations,
+            remember_qualification,
+            list_remembered_qualifications,
+            generate_documents,
+            generate_documents_direct,
+            save_generated_document,
         ])
-        .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap()
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap()
 }
 
 struct Fixture {
@@ -106,8 +138,16 @@ impl Fixture {
         let mut config = setup::tests::fixture(root.path());
         config.db_port = 1;
         let app = app(root.path());
-        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
-        let fixture = Self { _environment: environment, _root: root, config, app, window };
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let fixture = Self {
+            _environment: environment,
+            _root: root,
+            config,
+            app,
+            window,
+        };
         fixture.save_config();
         fixture
     }
@@ -117,7 +157,11 @@ impl Fixture {
     }
 
     fn save_config(&self) {
-        assert_eq!(self.call("save_config", json!({"config": self.config})).unwrap()["status"], "ready");
+        assert_eq!(
+            self.call("save_config", json!({"config": self.config}))
+                .unwrap()["status"],
+            "ready"
+        );
     }
 
     fn take_events(&self) -> Vec<Value> {
@@ -161,13 +205,30 @@ impl TestDatabase {
             return None;
         };
         let parsed = url::Url::parse(&admin_url).expect("invalid test admin URL");
-        assert!(matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")), "test database must be local");
-        let name = format!("jobfinder_operation_{}_{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        assert!(
+            matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+            "test database must be local"
+        );
+        let name = format!(
+            "jobfinder_operation_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let admin = tauri::async_runtime::block_on(async {
-            let options: sqlx::postgres::PgConnectOptions = admin_url.parse().expect("invalid test admin URL");
-            let admin = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect_with(options).await.unwrap();
-            sqlx::query(&format!("CREATE DATABASE \"{name}\"")).execute(&admin).await.unwrap();
+            let options: sqlx::postgres::PgConnectOptions =
+                admin_url.parse().expect("invalid test admin URL");
+            let admin = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+                .execute(&admin)
+                .await
+                .unwrap();
             admin
         });
         fixture.config.db_host = parsed.host_str().unwrap().trim_matches(['[', ']']).into();
@@ -175,10 +236,18 @@ impl TestDatabase {
         fixture.config.db_user = parsed.username().into();
         fixture.config.db_name = name.clone();
         // This is the existing in-memory credential stand-in, never the user's OS store.
-        secrets::set(&secrets::database(&fixture.config), parsed.password().unwrap_or("")).unwrap();
+        secrets::set(
+            &secrets::database(&fixture.config),
+            parsed.password().unwrap_or(""),
+        )
+        .unwrap();
         fixture.save_config();
-        let pool = tauri::async_runtime::block_on(sqlx::postgres::PgPoolOptions::new().max_connections(5)
-            .connect_with(setup::postgres_options(&fixture.config).unwrap())).unwrap();
+        let pool = tauri::async_runtime::block_on(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(5)
+                .connect_with(setup::postgres_options(&fixture.config).unwrap()),
+        )
+        .unwrap();
         Some(Self { admin, pool, name })
     }
 
@@ -210,7 +279,9 @@ impl Drop for TestDatabase {
         tauri::async_runtime::block_on(async {
             self.pool.close().await;
             sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.name))
-                .execute(&self.admin).await.unwrap();
+                .execute(&self.admin)
+                .await
+                .unwrap();
             self.admin.close().await;
         });
     }
@@ -230,10 +301,21 @@ fn submit() -> Value {
         "timeout_ms": null, "on_event": "__CHANNEL__:1"})
 }
 
-fn assert_terminal_record(fixture: &Fixture, result: &Value, lifecycle: &str, outcome: &str) -> Value {
+fn assert_terminal_record(
+    fixture: &Fixture,
+    result: &Value,
+    lifecycle: &str,
+    outcome: &str,
+) -> Value {
     let events = fixture.take_events();
     assert_eq!(events.first().unwrap()["type"], "started");
-    assert_eq!(events.iter().filter(|event| event["type"] == "finished").count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "finished")
+            .count(),
+        1
+    );
     let terminal = events.last().unwrap();
     assert_eq!(terminal["type"], "finished");
     assert_eq!(terminal["contractVersion"], evaluation::CONTRACT_VERSION);
@@ -241,27 +323,71 @@ fn assert_terminal_record(fixture: &Fixture, result: &Value, lifecycle: &str, ou
     assert_eq!(terminal["outcome"], outcome);
     let run = result["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(run["lifecycle"], lifecycle);
-    assert_eq!(run["model"], terminal["resolvedModel"].as_str().unwrap_or("unresolved"));
-    assert_eq!(run["effort"], terminal["effort"].as_str().unwrap_or("unresolved"));
+    assert_eq!(
+        run["model"],
+        terminal["resolvedModel"].as_str().unwrap_or("unresolved")
+    );
+    assert_eq!(
+        run["effort"],
+        terminal["effort"].as_str().unwrap_or("unresolved")
+    );
     assert_eq!(run["promptVersion"], evaluation::PROMPT_VERSION);
     assert_eq!(run["contractVersion"], evaluation::CONTRACT_VERSION);
     assert!(run["startedAt"].is_string() && run["finishedAt"].is_string());
     assert!(!run["diagnostics"].as_array().unwrap().is_empty());
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": result["id"]})).unwrap(), *result);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": result["id"]}))
+            .unwrap(),
+        *result
+    );
     terminal.clone()
 }
 
 fn terminal_outcomes(fixture: &Fixture) {
     let mut accepted = Value::Null;
     for (mode, posting, lifecycle, outcome) in [
-        ("success", "Requirements:\nRust systems experience", "completed", "completed"),
-        ("success", "Requirements:\nAge under 30", "failed", "rejected_output"),
-        ("malformed", "Requirements:\nRust systems experience", "failed", "malformed_output"),
-        ("failure", "Requirements:\nRust systems experience", "failed", "unavailable"),
-        ("incomplete", "Requirements:\nRust systems experience", "incomplete", "incomplete_output"),
-        ("cancel", "Requirements:\nRust systems experience", "cancelled", "cancelled"),
+        (
+            "success",
+            "Requirements:\nRust systems experience",
+            "completed",
+            "completed",
+        ),
+        (
+            "success",
+            "Requirements:\nAge under 30",
+            "failed",
+            "rejected_output",
+        ),
+        (
+            "malformed",
+            "Requirements:\nRust systems experience",
+            "failed",
+            "malformed_output",
+        ),
+        (
+            "failure",
+            "Requirements:\nRust systems experience",
+            "failed",
+            "unavailable",
+        ),
+        (
+            "incomplete",
+            "Requirements:\nRust systems experience",
+            "incomplete",
+            "incomplete_output",
+        ),
+        (
+            "cancel",
+            "Requirements:\nRust systems experience",
+            "cancelled",
+            "cancelled",
+        ),
     ] {
-        std::env::set_var("JOBFINDER_FAKE_JEV", if mode == "cancel" { "success" } else { mode });
+        std::env::set_var(
+            "JOBFINDER_FAKE_JEV",
+            if mode == "cancel" { "success" } else { mode },
+        );
         let mut request = submit();
         request["posting"] = json!(posting);
         let result = if mode == "cancel" {
@@ -287,21 +413,30 @@ fn terminal_outcomes(fixture: &Fixture) {
         ("incomplete", "incomplete", "incomplete_output"),
         ("cancel", "cancelled", "cancelled"),
     ] {
-        std::env::set_var("JOBFINDER_FAKE_JEV", if mode == "cancel" { "success" } else { mode });
+        std::env::set_var(
+            "JOBFINDER_FAKE_JEV",
+            if mode == "cancel" { "success" } else { mode },
+        );
         let result = if mode == "cancel" {
             fixture.cancel_after_output("retry_evaluation", retry(&accepted))
         } else {
             fixture.call("retry_evaluation", retry(&accepted)).unwrap()
         };
         let terminal = assert_terminal_record(fixture, &result, lifecycle, outcome);
-        assert!(terminal["report"].is_null(), "an unsuccessful retry has no new accepted report");
+        assert!(
+            terminal["report"].is_null(),
+            "an unsuccessful retry has no new accepted report"
+        );
         assert_eq!(result["lifecycle"], "accepted");
         assert_eq!(result["acceptedReport"], accepted["acceptedReport"]);
         assert_eq!(result["reportRunId"], accepted["reportRunId"]);
         assert_eq!(result["runs"][0], accepted["runs"][0]);
         accepted = result;
     }
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
 }
 
 #[test]
@@ -312,7 +447,9 @@ fn session_terminal_outcomes_agree_with_events_and_reload() {
 #[test]
 fn postgres_terminal_outcomes_agree_with_events_and_reload() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     terminal_outcomes(&fixture);
 }
 
@@ -336,10 +473,16 @@ fn changed_retry_preserves_accepted_history(fixture: &Fixture) {
     assert_eq!(retained["runs"][0], accepted["runs"][0]);
     assert_eq!(retained["runs"][1]["priorRunId"], accepted["reportRunId"]);
     assert_ne!(retained["runs"][1]["id"], retained["reportRunId"]);
-    assert_ne!(retained["runs"][1]["diagnostics"], accepted["runs"][0]["diagnostics"]);
+    assert_ne!(
+        retained["runs"][1]["diagnostics"],
+        accepted["runs"][0]["diagnostics"]
+    );
     let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
     assert_eq!(terminal["report"]["score"], 0);
-    assert_eq!(terminal["report"]["criteria"][0]["title"], "Available evidence");
+    assert_eq!(
+        terminal["report"]["criteria"][0]["title"],
+        "Available evidence"
+    );
     assert_ne!(terminal["report"], retained["acceptedReport"]);
 }
 
@@ -351,7 +494,9 @@ fn session_changed_result_retry_preserves_accepted_history() {
 #[test]
 fn postgres_changed_result_retry_preserves_accepted_history() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     changed_retry_preserves_accepted_history(&fixture);
 }
 
@@ -362,23 +507,41 @@ fn recalculate(evaluation: &Value, confirmations: Value) -> Value {
 
 fn retries_and_recalculation_preserve_selected_history(fixture: &Fixture, durable: bool) {
     let mut submission = submit();
-    submission["posting"] = json!("# Requirements\nRust systems experience\n# Preferred\nRust systems experience");
+    submission["posting"] =
+        json!("# Requirements\nRust systems experience\n# Preferred\nRust systems experience");
     let original = fixture.call("start_evaluation", submission).unwrap();
     fixture.take_events();
     assert_eq!(original["acceptedReport"]["score"], 0);
-    assert_eq!(original["acceptedReport"]["criteria"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        original["acceptedReport"]["criteria"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let operation = pending(&fixture.window, "retry_evaluation", retry(&original));
     gate.wait();
     // Recalculation remains available during retry and selects a report before
     // the older engine result is recorded. Neither adapter may replace it.
     let choices = json!([{"criterionIndex": 0, "verdict": "partially_have"}]);
-    let recalculated = fixture.call("recalculate_evaluation", recalculate(&original, choices.clone())).unwrap();
+    let recalculated = fixture
+        .call(
+            "recalculate_evaluation",
+            recalculate(&original, choices.clone()),
+        )
+        .unwrap();
     gate.open();
     let retained = operation.join().unwrap().unwrap();
     assert_eq!(recalculated["acceptedReport"]["score"], 50);
-    for criterion in recalculated["acceptedReport"]["criteria"].as_array().unwrap() {
-        assert_eq!(criterion["status"], "partially_meets", "duplicate titles share one Confirmation");
+    for criterion in recalculated["acceptedReport"]["criteria"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(
+            criterion["status"], "partially_meets",
+            "duplicate titles share one Confirmation"
+        );
         assert_eq!(criterion["weight"], 50);
         assert_eq!(criterion["qualification"]["source"], "confirmed_by_you");
     }
@@ -387,76 +550,158 @@ fn retries_and_recalculation_preserve_selected_history(fixture: &Fixture, durabl
     assert_eq!(local["id"], recalculated["reportRunId"]);
     assert_eq!(local["priorRunId"], original["reportRunId"]);
     assert_eq!(local["prompt"], format!("Recalculate Run {} from user confirmations; retain weights and use the existing score aggregation.", original["reportRunId"].as_str().unwrap()));
-    for (field, expected) in [("model", "jobfinder.local"), ("provider", "local"), ("endpoint", "local"),
-        ("effort", "user-confirmation"), ("lifecycle", "completed")] {
+    for (field, expected) in [
+        ("model", "jobfinder.local"),
+        ("provider", "local"),
+        ("endpoint", "local"),
+        ("effort", "user-confirmation"),
+        ("lifecycle", "completed"),
+    ] {
         assert_eq!(local[field], expected);
     }
     for field in ["promptVersion", "contractVersion"] {
         assert_eq!(local[field], original["runs"][0][field]);
     }
-    let bytes: Vec<u8> = serde_json::from_value(local["diagnostics"][0]["content"].clone()).unwrap();
+    let bytes: Vec<u8> =
+        serde_json::from_value(local["diagnostics"][0]["content"].clone()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), choices);
     assert_eq!(retained["acceptedReport"], recalculated["acceptedReport"]);
     assert_eq!(retained["reportRunId"], local["id"]);
     assert_eq!(retained["runs"][2]["priorRunId"], original["reportRunId"]);
-    assert_eq!(&retained["runs"].as_array().unwrap()[..2], recalculated["runs"].as_array().unwrap());
-    assert_eq!(assert_terminal_record(fixture, &retained, "completed", "completed")["report"]["score"], 0);
+    assert_eq!(
+        &retained["runs"].as_array().unwrap()[..2],
+        recalculated["runs"].as_array().unwrap()
+    );
+    assert_eq!(
+        assert_terminal_record(fixture, &retained, "completed", "completed")["report"]["score"],
+        0
+    );
 
     let mut previous = retained;
-    for (mode, lifecycle, outcome) in [("classification_mix", "completed", "completed"), ("failure", "failed", "unavailable")] {
+    for (mode, lifecycle, outcome) in [
+        ("classification_mix", "completed", "completed"),
+        ("failure", "failed", "unavailable"),
+    ] {
         std::env::set_var("JOBFINDER_FAKE_JEV", mode);
         let mut request = retry(&previous);
-        request["prior_run_id"] = previous["runs"].as_array().unwrap().last().unwrap()["id"].clone();
+        request["prior_run_id"] =
+            previous["runs"].as_array().unwrap().last().unwrap()["id"].clone();
         let result = fixture.call("retry_evaluation", request.clone()).unwrap();
         let terminal = assert_terminal_record(fixture, &result, lifecycle, outcome);
-        assert_eq!(terminal["report"]["score"], if lifecycle == "completed" { json!(if durable { 50 } else { 0 }) } else { Value::Null });
-        for field in ["lifecycle", "posting", "snapshots", "acceptedReport", "reportRunId"] {
+        assert_eq!(
+            terminal["report"]["score"],
+            if lifecycle == "completed" {
+                json!(if durable { 50 } else { 0 })
+            } else {
+                Value::Null
+            }
+        );
+        for field in [
+            "lifecycle",
+            "posting",
+            "snapshots",
+            "acceptedReport",
+            "reportRunId",
+        ] {
             assert_eq!(result[field], previous[field], "retry changed {field}");
         }
         let old_runs = previous["runs"].as_array().unwrap();
-        assert_eq!(&result["runs"].as_array().unwrap()[..old_runs.len()], old_runs);
-        assert_eq!(result["runs"].as_array().unwrap().last().unwrap()["priorRunId"], request["prior_run_id"]);
+        assert_eq!(
+            &result["runs"].as_array().unwrap()[..old_runs.len()],
+            old_runs
+        );
+        assert_eq!(
+            result["runs"].as_array().unwrap().last().unwrap()["priorRunId"],
+            request["prior_run_id"]
+        );
         previous = result;
     }
 
-    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    let remembered = fixture
+        .call("list_remembered_qualifications", json!({}))
+        .unwrap();
     if durable {
         assert_eq!(remembered.as_array().unwrap().len(), 1);
-        assert_eq!(remembered[0]["normalizedStatement"], "rust systems experience");
+        assert_eq!(
+            remembered[0]["normalizedStatement"],
+            "rust systems experience"
+        );
         assert_eq!(remembered[0]["verdict"], "partially_have");
     } else {
         assert_eq!(remembered, json!([]));
     }
-    for prior in [original["reportRunId"].clone(), previous["runs"].as_array().unwrap().last().unwrap()["id"].clone()] {
+    for prior in [
+        original["reportRunId"].clone(),
+        previous["runs"].as_array().unwrap().last().unwrap()["id"].clone(),
+    ] {
         let mut request = recalculate(&previous, choices.clone());
         request["prior_run_id"] = prior;
-        assert_eq!(fixture.call("recalculate_evaluation", request).unwrap_err()["code"], "conflict");
+        assert_eq!(
+            fixture.call("recalculate_evaluation", request).unwrap_err()["code"],
+            "conflict"
+        );
     }
-    for invalid in [json!([]), json!([{"criterionIndex": 64, "verdict": "have"}]),
+    for invalid in [
+        json!([]),
+        json!([{"criterionIndex": 64, "verdict": "have"}]),
         json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 0, "verdict": "have_not"}]),
-        json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have_not"}])] {
-        assert_eq!(fixture.call("recalculate_evaluation", recalculate(&previous, invalid)).unwrap_err()["code"], "invalid");
+        json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have_not"}]),
+    ] {
+        assert_eq!(
+            fixture
+                .call("recalculate_evaluation", recalculate(&previous, invalid))
+                .unwrap_err()["code"],
+            "invalid"
+        );
     }
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), previous);
-    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": original["id"]}))
+            .unwrap(),
+        previous
+    );
+    assert_eq!(
+        fixture
+            .call("list_remembered_qualifications", json!({}))
+            .unwrap(),
+        remembered
+    );
 
     std::env::set_var("JOBFINDER_FAKE_JEV", "success");
     let other = fixture.call("start_evaluation", submit()).unwrap();
     fixture.take_events();
     let mut cross_retry = retry(&previous);
     cross_retry["prior_run_id"] = other["reportRunId"].clone();
-    assert_eq!(fixture.call("retry_evaluation", cross_retry).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture.call("retry_evaluation", cross_retry).unwrap_err()["code"],
+        "conflict"
+    );
     let mut cross_recalculation = recalculate(&previous, choices);
     cross_recalculation["prior_run_id"] = other["reportRunId"].clone();
-    assert_eq!(fixture.call("recalculate_evaluation", cross_recalculation).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture
+            .call("recalculate_evaluation", cross_recalculation)
+            .unwrap_err()["code"],
+        "conflict"
+    );
     assert_eq!(fixture.call("persist_run", json!({"request": {
         "evaluationId": previous["id"], "priorRunId": other["reportRunId"], "prompt": "Rejected cross-Evaluation link",
         "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
         "model": "unresolved", "effort": "structured-decision", "lifecycle": "failed",
     }})).unwrap_err()["code"], "conflict");
     assert!(fixture.take_events().is_empty());
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), previous);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": other["id"]})).unwrap(), other);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": original["id"]}))
+            .unwrap(),
+        previous
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": other["id"]}))
+            .unwrap(),
+        other
+    );
 }
 
 #[test]
@@ -467,7 +712,9 @@ fn session_retries_and_recalculation_preserve_selected_history() {
 #[test]
 fn postgres_retries_and_recalculation_preserve_selected_history() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     retries_and_recalculation_preserve_selected_history(&fixture, true);
 }
 
@@ -489,27 +736,56 @@ fn retry_uses_frozen_inputs_and_current_policy(fixture: &mut Fixture, durable: b
     fixture.config.career_material_paths = vec![replacement.to_string_lossy().into_owned()];
     let mut previous = failed.clone();
     for (index, verdict) in ["have_not", "have"].into_iter().enumerate() {
-        let memory = fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": verdict}));
-        if durable { assert_eq!(memory.unwrap()["verdict"], verdict); }
-        else { assert_eq!(memory.unwrap_err()["code"], "missing"); }
-        let (endpoint, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("retry-policy-model"));
+        let memory = fixture.call(
+            "remember_qualification",
+            json!({"statement": "Rust systems experience", "verdict": verdict}),
+        );
+        if durable {
+            assert_eq!(memory.unwrap()["verdict"], verdict);
+        } else {
+            assert_eq!(memory.unwrap_err()["code"], "missing");
+        }
+        let (endpoint, server) = tauri::async_runtime::block_on(
+            jev::tests::provider_contract_fixture("retry-policy-model"),
+        );
         fixture.config.decision_endpoint = endpoint.clone();
         fixture.save_config();
-        if index == 1 { std::fs::remove_file(&source).unwrap(); }
+        if index == 1 {
+            std::fs::remove_file(&source).unwrap();
+        }
         let request = json!({"evaluation_id": failed["id"], "prior_run_id": previous["runs"].as_array().unwrap().last().unwrap()["id"],
             "timeout_ms": 5000, "on_event": "__CHANNEL__:2"});
         let retained = fixture.call("retry_evaluation", request.clone()).unwrap();
         let terminal = assert_terminal_record(fixture, &retained, "completed", "completed");
-        assert_eq!(terminal["report"]["score"], if durable && index == 0 { 0 } else { 100 });
+        assert_eq!(
+            terminal["report"]["score"],
+            if durable && index == 0 { 0 } else { 100 }
+        );
         if durable {
-            assert_eq!(terminal["report"]["criteria"][0]["qualification"]["source"], "remembered");
-            assert_eq!(terminal["report"]["criteria"][0]["qualification"]["verdict"], verdict);
+            assert_eq!(
+                terminal["report"]["criteria"][0]["qualification"]["source"],
+                "remembered"
+            );
+            assert_eq!(
+                terminal["report"]["criteria"][0]["qualification"]["verdict"],
+                verdict
+            );
         } else {
             assert!(terminal["report"]["criteria"][0]["qualification"].is_null());
-            assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
-            assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
+            assert_eq!(
+                fixture
+                    .call("list_remembered_qualifications", json!({}))
+                    .unwrap(),
+                json!([])
+            );
+            assert_eq!(
+                fixture.call("list_evaluations", json!({})).unwrap(),
+                json!([])
+            );
         }
-        for field in ["posting", "snapshots"] { assert_eq!(retained[field], failed[field]); }
+        for field in ["posting", "snapshots"] {
+            assert_eq!(retained[field], failed[field]);
+        }
         assert_eq!(retained["runs"][0], failed["runs"][0]);
         let latest = retained["runs"].as_array().unwrap().last().unwrap();
         assert_eq!(latest["priorRunId"], request["prior_run_id"]);
@@ -517,17 +793,27 @@ fn retry_uses_frozen_inputs_and_current_policy(fixture: &mut Fixture, durable: b
         assert_eq!(latest["endpoint"], endpoint);
         assert_eq!(latest["model"], "retry-policy-model");
         if index == 0 {
-            assert_eq!(retained["reportRunId"], latest["id"], "retry may supply first acceptance");
+            assert_eq!(
+                retained["reportRunId"], latest["id"],
+                "retry may supply first acceptance"
+            );
         } else {
             assert_eq!(retained["acceptedReport"], previous["acceptedReport"]);
             assert_eq!(retained["reportRunId"], previous["reportRunId"]);
             assert_ne!(retained["reportRunId"], latest["id"]);
         }
         let requests = tauri::async_runtime::block_on(server).unwrap();
-        assert_eq!(requests.len(), 2, "classification and career matching use the selected recipient");
+        assert_eq!(
+            requests.len(),
+            2,
+            "classification and career matching use the selected recipient"
+        );
         assert!(requests[0].contains("Rust systems experience"));
         assert!(requests[1].contains("FROZEN_CAREER"));
-        assert!(requests.iter().all(|request| !request.contains("CHANGED_CAREER") && !request.contains("UNRELATED_NEW_SELECTION")));
+        assert!(requests
+            .iter()
+            .all(|request| !request.contains("CHANGED_CAREER")
+                && !request.contains("UNRELATED_NEW_SELECTION")));
         previous = retained;
     }
     // The selected local server is now gone. No fallback may rescue this Run.
@@ -550,73 +836,153 @@ fn session_retry_uses_frozen_inputs_and_never_remembers_qualifications() {
 #[test]
 fn postgres_retry_uses_frozen_inputs_and_current_qualifications_and_provider() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     retry_uses_frozen_inputs_and_current_policy(&mut fixture, true);
 }
 
 #[test]
 fn postgres_recalculation_rolls_back_memory_and_rejects_queued_stale_work() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let mut submission = submit();
     submission["posting"] = json!("Requirements:\nRust systems experience\nGerman B2");
     let original = fixture.call("start_evaluation", submission).unwrap();
     fixture.take_events();
-    fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": "have_not"})).unwrap();
-    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
-    let choices = json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have"}]);
+    fixture
+        .call(
+            "remember_qualification",
+            json!({"statement": "Rust systems experience", "verdict": "have_not"}),
+        )
+        .unwrap();
+    let remembered = fixture
+        .call("list_remembered_qualifications", json!({}))
+        .unwrap();
+    let choices =
+        json!([{"criterionIndex": 0, "verdict": "have"}, {"criterionIndex": 1, "verdict": "have"}]);
     let request = recalculate(&original, choices);
     // Fail at COMMIT after both memory writes, the Run, report and stage timings.
     database.sql("CREATE FUNCTION reject_test_recalculation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE commit detail'; END $$; CREATE CONSTRAINT TRIGGER reject_test_recalculation AFTER INSERT ON recalculated_reports DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_test_recalculation()");
-    let error = fixture.call("recalculate_evaluation", request.clone()).unwrap_err();
+    let error = fixture
+        .call("recalculate_evaluation", request.clone())
+        .unwrap_err();
     assert_eq!(error["code"], "unavailable");
     assert_eq!(error["message"], "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), original);
-    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": original["id"]}))
+            .unwrap(),
+        original
+    );
+    assert_eq!(
+        fixture
+            .call("list_remembered_qualifications", json!({}))
+            .unwrap(),
+        remembered
+    );
     database.sql("DROP TRIGGER reject_test_recalculation ON recalculated_reports; DROP FUNCTION reject_test_recalculation()");
 
     let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(original["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(original["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *transaction),
+    )
+    .unwrap();
     let first = pending(&fixture.window, "recalculate_evaluation", request.clone());
     let second = pending(&fixture.window, "recalculate_evaluation", request);
     database.wait_for_blocked_write();
-    let before_commit = fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap();
+    let before_commit = fixture
+        .call("load_evaluation", json!({"evaluation_id": original["id"]}))
+        .unwrap();
     tauri::async_runtime::block_on(transaction.commit()).unwrap();
     let results = [first.join().unwrap(), second.join().unwrap()];
     assert_eq!(before_commit, original);
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-    let winner = results.iter().find_map(|result| result.as_ref().ok()).unwrap();
-    let stale = results.iter().find_map(|result| result.as_ref().err()).unwrap();
+    let winner = results
+        .iter()
+        .find_map(|result| result.as_ref().ok())
+        .unwrap();
+    let stale = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
     assert_eq!(stale["code"], "conflict");
     assert_eq!(winner["acceptedReport"]["score"], 100);
     assert_eq!(winner["runs"].as_array().unwrap().len(), 2);
     assert_eq!(winner["runs"][0], original["runs"][0]);
     assert_eq!(winner["reportRunId"], winner["runs"][1]["id"]);
-    let memories = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    let memories = fixture
+        .call("list_remembered_qualifications", json!({}))
+        .unwrap();
     assert_eq!(memories.as_array().unwrap().len(), 2);
-    assert!(memories.as_array().unwrap().iter().all(|memory| memory["verdict"] == "have"));
-    let sealed = tauri::async_runtime::block_on(storage::load_run_report(&database.pool,
-        original["id"].as_str().unwrap(), original["reportRunId"].as_str().unwrap())).unwrap().unwrap();
+    assert!(memories
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|memory| memory["verdict"] == "have"));
+    let sealed = tauri::async_runtime::block_on(storage::load_run_report(
+        &database.pool,
+        original["id"].as_str().unwrap(),
+        original["reportRunId"].as_str().unwrap(),
+    ))
+    .unwrap()
+    .unwrap();
     assert_eq!(sealed, original["acceptedReport"]);
     // Keep immutable database protections active, including original provenance.
-    for query in ["UPDATE evaluations SET accepted_report = '{}'", "UPDATE evaluations SET accepted_run_id = NULL",
-        "UPDATE recalculated_reports SET report = '{}'", "UPDATE runs SET model = 'rewritten'",
-        "UPDATE diagnostics SET content = content", "UPDATE run_stage_timings SET model_run_ms = 1"] {
-        assert!(tauri::async_runtime::block_on(sqlx::raw_sql(query).execute(&database.pool)).is_err(), "{query}");
+    for query in [
+        "UPDATE evaluations SET accepted_report = '{}'",
+        "UPDATE evaluations SET accepted_run_id = NULL",
+        "UPDATE recalculated_reports SET report = '{}'",
+        "UPDATE runs SET model = 'rewritten'",
+        "UPDATE diagnostics SET content = content",
+        "UPDATE run_stage_timings SET model_run_ms = 1",
+    ] {
+        assert!(
+            tauri::async_runtime::block_on(sqlx::raw_sql(query).execute(&database.pool)).is_err(),
+            "{query}"
+        );
     }
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": original["id"]})).unwrap(), *winner);
-    assert!(fixture.take_events().is_empty(), "local recalculation has no engine lifecycle channel");
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": original["id"]}))
+            .unwrap(),
+        *winner
+    );
+    assert!(
+        fixture.take_events().is_empty(),
+        "local recalculation has no engine lifecycle channel"
+    );
 }
 
 fn direct() -> Value {
     json!({"request": {"posting": "Seeking a Rust developer", "paths": [], "kinds": ["cv"]}})
 }
 
-fn assert_rejected_generation(fixture: &Fixture, before: &Value, lifecycle: &str, outcome: &str) -> Value {
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": before["id"]})).unwrap();
-    for field in ["posting", "snapshots", "lifecycle", "acceptedReport", "reportRunId", "documents"] {
-        assert_eq!(loaded[field], before[field], "generation rejection changed {field}");
+fn assert_rejected_generation(
+    fixture: &Fixture,
+    before: &Value,
+    lifecycle: &str,
+    outcome: &str,
+) -> Value {
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": before["id"]}))
+        .unwrap();
+    for field in [
+        "posting",
+        "snapshots",
+        "lifecycle",
+        "acceptedReport",
+        "reportRunId",
+        "documents",
+    ] {
+        assert_eq!(
+            loaded[field], before[field],
+            "generation rejection changed {field}"
+        );
     }
     let count = before["runs"].as_array().unwrap().len();
     let runs = loaded["runs"].as_array().unwrap();
@@ -630,12 +996,22 @@ fn assert_rejected_generation(fixture: &Fixture, before: &Value, lifecycle: &str
     assert_eq!(run["endpoint"], "unknown");
     assert!(run["startedAt"].is_string() && run["finishedAt"].is_string());
     assert!(run["durationMs"].as_i64().unwrap() >= 0);
-    for field in ["promptBuildMs", "modelRunMs", "normalizationMs", "persistenceMs"] {
+    for field in [
+        "promptBuildMs",
+        "modelRunMs",
+        "normalizationMs",
+        "persistenceMs",
+    ] {
         assert!(run["stageTimings"][field].as_i64().unwrap() >= 0);
     }
-    assert_eq!(run["diagnostics"].as_array().unwrap().len(), 1, "raw rejected output must not be retained");
+    assert_eq!(
+        run["diagnostics"].as_array().unwrap().len(),
+        1,
+        "raw rejected output must not be retained"
+    );
     assert_eq!(run["diagnostics"][0]["kind"], "generation_outcome");
-    let bytes = serde_json::from_value::<Vec<u8>>(run["diagnostics"][0]["content"].clone()).unwrap();
+    let bytes =
+        serde_json::from_value::<Vec<u8>>(run["diagnostics"][0]["content"].clone()).unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("PRIVATE"));
     let diagnostic: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(diagnostic["outcome"], outcome);
@@ -645,13 +1021,24 @@ fn assert_rejected_generation(fixture: &Fixture, before: &Value, lifecycle: &str
 #[test]
 fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    let edited = fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# My saved edit"})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    let edited = fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# My saved edit"}),
+        )
+        .unwrap();
     assert_eq!(edited["generatedContent"], documents[0]["generatedContent"]);
-    let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let saved = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let generation = &saved["runs"][1];
     assert_eq!(generation["purpose"], "document_generation");
     assert_eq!(generation["priorRunId"], accepted["reportRunId"]);
@@ -659,23 +1046,48 @@ fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
     assert_eq!(edited["generationRunId"], generation["id"]);
     assert_eq!(generation["model"], "fake-model");
     assert_eq!(generation["provider"], "opencode");
-    assert_eq!(generation["endpoint"], "unknown", "OpenCode's downstream recipient was not observed");
+    assert_eq!(
+        generation["endpoint"], "unknown",
+        "OpenCode's downstream recipient was not observed"
+    );
     assert_eq!(generation["effort"], "low");
     assert_eq!(generation["promptVersion"], "documents.v2");
     assert_eq!(generation["contractVersion"], "jobfinder.run.v1");
-    assert!(generation["prompt"].as_str().unwrap().contains("Accepted report:"));
+    assert!(generation["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Accepted report:"));
     assert_eq!(generation["lifecycle"], "completed");
     assert!(generation["durationMs"].as_i64().unwrap() >= 0);
-    for field in ["promptBuildMs", "modelRunMs", "normalizationMs", "persistenceMs"] {
+    for field in [
+        "promptBuildMs",
+        "modelRunMs",
+        "normalizationMs",
+        "persistenceMs",
+    ] {
         assert!(generation["stageTimings"][field].as_i64().unwrap() >= 0);
     }
     assert_eq!(generation["diagnostics"][0]["kind"], "stdout");
     assert_eq!(generation["diagnostics"][0]["content"], json!(b"fake"));
-    assert_eq!(fixture.call("generate_documents", generate(&accepted, false)).unwrap_err()["code"], "document_exists");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+    assert_eq!(
+        fixture
+            .call("generate_documents", generate(&accepted, false))
+            .unwrap_err()["code"],
+        "document_exists"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        saved
+    );
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
-    let replaced = fixture.call("generate_documents", generate(&accepted, true)).unwrap();
-    let reloaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let replaced = fixture
+        .call("generate_documents", generate(&accepted, true))
+        .unwrap();
+    let reloaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     assert_eq!(replaced[0]["id"], edited["id"]);
     assert_ne!(replaced[0]["generatedContent"], edited["generatedContent"]);
     assert_eq!(replaced[0]["content"], replaced[0]["generatedContent"]);
@@ -692,35 +1104,71 @@ fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
 #[test]
 fn postgres_generation_activity_cannot_be_an_evaluation_retry_target() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    let saved = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let generation_id = &documents[0]["generationRunId"];
     fixture.take_events();
-    let rejected = fixture.call("retry_evaluation", json!({"evaluation_id": accepted["id"],
-        "prior_run_id": generation_id, "timeout_ms": null, "on_event": "__CHANNEL__:2"})).unwrap_err();
-    assert_eq!(rejected, json!({"code": "conflict", "message": "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again."}));
+    let rejected = fixture
+        .call(
+            "retry_evaluation",
+            json!({"evaluation_id": accepted["id"],
+        "prior_run_id": generation_id, "timeout_ms": null, "on_event": "__CHANNEL__:2"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        json!({"code": "conflict", "message": "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again."})
+    );
     assert_eq!(fixture.call("persist_run", json!({"request": {
         "evaluationId": accepted["id"], "priorRunId": generation_id, "prompt": "Not an Evaluation retry",
         "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
         "model": "fake-jev", "effort": "structured-decision", "lifecycle": "completed",
     }})).unwrap_err()["code"], "conflict");
-    assert!(fixture.take_events().is_empty(), "rejected generation targets must not execute the Decision Engine");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+    assert!(
+        fixture.take_events().is_empty(),
+        "rejected generation targets must not execute the Decision Engine"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        saved
+    );
     let retried = fixture.call("retry_evaluation", retry(&accepted)).unwrap();
     assert_eq!(retried["runs"][2]["purpose"], "evaluation");
     assert_eq!(retried["runs"][2]["priorRunId"], accepted["reportRunId"]);
     assert_eq!(retried["reportRunId"], accepted["reportRunId"]);
     assert_eq!(retried["acceptedReport"], accepted["acceptedReport"]);
-    assert_eq!(&retried["runs"].as_array().unwrap()[..2], saved["runs"].as_array().unwrap());
+    assert_eq!(
+        &retried["runs"].as_array().unwrap()[..2],
+        saved["runs"].as_array().unwrap()
+    );
     assert_eq!(retried["documents"], documents);
-    let recalculated = fixture.call("recalculate_evaluation", recalculate(&retried,
-        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap();
-    let replacement = fixture.call("generate_documents", generate(&recalculated, true)).unwrap();
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let recalculated = fixture
+        .call(
+            "recalculate_evaluation",
+            recalculate(&retried, json!([{"criterionIndex": 0, "verdict": "have"}])),
+        )
+        .unwrap();
+    let replacement = fixture
+        .call("generate_documents", generate(&recalculated, true))
+        .unwrap();
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     assert_eq!(loaded["runs"][4]["purpose"], "document_generation");
-    assert_eq!(loaded["runs"][4]["priorRunId"], recalculated["reportRunId"], "generation after recalculation uses that report producer");
+    assert_eq!(
+        loaded["runs"][4]["priorRunId"], recalculated["reportRunId"],
+        "generation after recalculation uses that report producer"
+    );
     assert_eq!(replacement[0]["generationRunId"], loaded["runs"][4]["id"]);
     assert_eq!(loaded["reportRunId"], recalculated["reportRunId"]);
     assert_eq!(loaded["acceptedReport"], recalculated["acceptedReport"]);
@@ -729,13 +1177,17 @@ fn postgres_generation_activity_cannot_be_an_evaluation_retry_target() {
 #[test]
 fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     let mut request = generate(&accepted, false);
     request["request"]["kinds"] = json!(["cv", "cover_letter"]);
     fixture.take_events();
     for replace in [false, true] {
-        let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+        let before = fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap();
         request["request"]["replaceExisting"] = json!(replace);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
         for (install, remove, retained) in [
@@ -770,11 +1222,18 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
             assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
             database.sql(remove);
         }
-        let prior = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+        let prior = fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap();
         let documents = fixture.call("generate_documents", request.clone()).unwrap();
-        let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+        let saved = fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap();
         let generation = saved["runs"].as_array().unwrap().last().unwrap();
-        assert_eq!(saved["runs"].as_array().unwrap().len(), prior["runs"].as_array().unwrap().len() + 1);
+        assert_eq!(
+            saved["runs"].as_array().unwrap().len(),
+            prior["runs"].as_array().unwrap().len() + 1
+        );
         assert_eq!(generation["purpose"], "document_generation");
         assert_eq!(generation["priorRunId"], accepted["reportRunId"]);
         assert!(generation["stageTimings"].is_object());
@@ -782,7 +1241,12 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
             assert_eq!(document["generationRunId"], generation["id"]);
             assert_eq!(document["content"], document["generatedContent"]);
             if replace {
-                let old = before["documents"].as_array().unwrap().iter().find(|old| old["kind"] == document["kind"]).unwrap();
+                let old = before["documents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|old| old["kind"] == document["kind"])
+                    .unwrap();
                 assert_eq!(document["id"], old["id"]);
                 assert_ne!(document["generatedContent"], old["generatedContent"]);
                 assert_ne!(document["generationRunId"], old["generationRunId"]);
@@ -793,14 +1257,36 @@ fn postgres_multikind_generation_rolls_back_all_documents_and_successful_runs() 
             assert_eq!(edited["generationRunId"], document["generationRunId"]);
         }
     }
-    let saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let saved = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let restarted = app(fixture._root.path());
-    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
-    assert_eq!(session_tests::call(&window, "load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
-    assert!(fixture.take_events().is_empty(), "generation does not publish Evaluation lifecycle events");
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        session_tests::call(
+            &window,
+            "load_evaluation",
+            json!({"evaluation_id": accepted["id"]})
+        )
+        .unwrap(),
+        saved
+    );
+    assert!(
+        fixture.take_events().is_empty(),
+        "generation does not publish Evaluation lifecycle events"
+    );
 }
 
-fn assert_frozen_document(fixture: &Fixture, document: &Value, bytes: &[u8], kinds: &[&str], score: Option<u8>, source: &std::path::Path) {
+fn assert_frozen_document(
+    fixture: &Fixture,
+    document: &Value,
+    bytes: &[u8],
+    kinds: &[&str],
+    score: Option<u8>,
+    source: &std::path::Path,
+) {
     let echoed: Value = serde_json::from_str(document["content"].as_str().unwrap()).unwrap();
     assert_eq!(echoed["snapshots"], json!([bytes]));
     let prompt = echoed["prompt"].as_str().unwrap();
@@ -810,14 +1296,41 @@ fn assert_frozen_document(fixture: &Fixture, document: &Value, bytes: &[u8], kin
     assert!(!prompt.contains(source.to_string_lossy().as_ref()));
     assert_eq!(prompt.contains("\nAccepted report:\n"), score.is_some());
     if let Some(score) = score {
-        let summary: Value = serde_json::from_str(prompt.split_once("\nAccepted report:\n").unwrap().1.lines().next().unwrap()).unwrap();
+        let summary: Value = serde_json::from_str(
+            prompt
+                .split_once("\nAccepted report:\n")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(summary["score"], score);
     }
     let requested = prompt.split_once("Requested document kinds:\n").unwrap().1;
-    assert_eq!(requested.lines().collect::<Vec<_>>(), kinds.iter().map(|kind| format!("- {kind}")).collect::<Vec<_>>());
-    let directory = prompt.split_once("\nFrozen directory:\n").unwrap().1.lines().next().unwrap();
-    assert_eq!(std::path::Path::new(directory).parent().unwrap(), std::path::Path::new(&fixture.config.working_directory));
-    assert!(!std::path::Path::new(directory).exists(), "cleanup must finish before success");
+    assert_eq!(
+        requested.lines().collect::<Vec<_>>(),
+        kinds
+            .iter()
+            .map(|kind| format!("- {kind}"))
+            .collect::<Vec<_>>()
+    );
+    let directory = prompt
+        .split_once("\nFrozen directory:\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(
+        std::path::Path::new(directory).parent().unwrap(),
+        std::path::Path::new(&fixture.config.working_directory)
+    );
+    assert!(
+        !std::path::Path::new(directory).exists(),
+        "cleanup must finish before success"
+    );
 }
 
 #[test]
@@ -836,26 +1349,49 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         for document in documents.as_array().unwrap() {
             assert_frozen_document(&fixture, document, bytes.as_bytes(), &kinds, None, &source);
         }
-        assert_eq!(session_tests::disk(fixture._root.path()), before, "drafts must not change sources or persist history");
-        assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
-        assert!(fixture.take_events().is_empty(), "generation does not stream Evaluation events");
+        assert_eq!(
+            session_tests::disk(fixture._root.path()),
+            before,
+            "drafts must not change sources or persist history"
+        );
+        assert_eq!(
+            fixture.call("list_evaluations", json!({})).unwrap(),
+            json!([])
+        );
+        assert!(
+            fixture.take_events().is_empty(),
+            "generation does not stream Evaluation events"
+        );
     }
     let outside = fixture._root.path().join("PRIVATE-outside.md");
     std::fs::write(&outside, "PRIVATE unauthorized bytes").unwrap();
     let before = session_tests::disk(fixture._root.path());
-    let rejected = fixture.call("generate_documents_direct", json!({"request": {
-        "posting": "Rust systems experience", "paths": [outside], "kinds": ["cv"],
-    }})).unwrap_err();
-    assert_eq!(rejected, json!({"code": "denied", "message": "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated."}));
+    let rejected = fixture
+        .call(
+            "generate_documents_direct",
+            json!({"request": {
+                "posting": "Rust systems experience", "paths": [outside], "kinds": ["cv"],
+            }}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        json!({"code": "denied", "message": "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated."})
+    );
     assert_eq!(session_tests::disk(fixture._root.path()), before);
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
 }
 
 #[test]
 fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
     std::fs::write(&source, "Rust systems experience, frozen").unwrap();
     let mut submission = submit();
@@ -870,38 +1406,91 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     let request = json!({"request": {"evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": false}});
     let documents = fixture.call("generate_documents", request.clone()).unwrap();
     for document in documents.as_array().unwrap() {
-        assert_frozen_document(&fixture, document, b"Rust systems experience, frozen", &kinds, Some(0), &source);
-        fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-            "documentId": document["id"], "content": format!("Saved {} edits", document["kind"])})).unwrap();
+        assert_frozen_document(
+            &fixture,
+            document,
+            b"Rust systems experience, frozen",
+            &kinds,
+            Some(0),
+            &source,
+        );
+        fixture
+            .call(
+                "save_generated_document",
+                json!({"evaluationId": accepted["id"],
+            "documentId": document["id"], "content": format!("Saved {} edits", document["kind"])}),
+            )
+            .unwrap();
     }
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
-    let generation = pending(&fixture.window, "generate_documents", json!({"request": {
-        "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": true,
-    }}));
+    let generation = pending(
+        &fixture.window,
+        "generate_documents",
+        json!({"request": {
+            "evaluationId": accepted["id"], "kinds": kinds, "replaceExisting": true,
+        }}),
+    );
     gate.wait();
-    let recalculated = fixture.call("recalculate_evaluation", recalculate(&accepted,
-        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap();
+    let recalculated = fixture
+        .call(
+            "recalculate_evaluation",
+            recalculate(&accepted, json!([{"criterionIndex": 0, "verdict": "have"}])),
+        )
+        .unwrap();
     gate.open();
     let conflict = generation.join().unwrap().unwrap_err();
-    assert_eq!(conflict, json!({"code": "conflict", "message": "The accepted report changed during document generation. Reload this Evaluation and generate again; existing documents and edits are preserved."}));
+    assert_eq!(
+        conflict,
+        json!({"code": "conflict", "message": "The accepted report changed during document generation. Reload this Evaluation and generate again; existing documents and edits are preserved."})
+    );
     assert_eq!(recalculated["acceptedReport"]["score"], 100);
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
-    assert_eq!(loaded["documents"], before["documents"], "a stale result must not replace either kind or saved edits");
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    assert_eq!(
+        loaded["documents"], before["documents"],
+        "a stale result must not replace either kind or saved edits"
+    );
     for field in ["posting", "snapshots", "acceptedReport", "reportRunId"] {
         assert_eq!(loaded[field], recalculated[field]);
     }
-    assert_eq!(&loaded["runs"].as_array().unwrap()[..3], recalculated["runs"].as_array().unwrap());
+    assert_eq!(
+        &loaded["runs"].as_array().unwrap()[..3],
+        recalculated["runs"].as_array().unwrap()
+    );
     assert_eq!(loaded["runs"].as_array().unwrap().len(), 4);
     let stale = &loaded["runs"][3];
     assert_eq!(stale["purpose"], "document_generation");
     assert_eq!(stale["lifecycle"], "failed");
-    assert_eq!(stale["priorRunId"], accepted["reportRunId"], "failed generation links to its captured report, not the newer selection");
-    let prompt_report: Value = serde_json::from_str(stale["prompt"].as_str().unwrap().split_once("\nAccepted report:\n").unwrap().1.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        stale["priorRunId"], accepted["reportRunId"],
+        "failed generation links to its captured report, not the newer selection"
+    );
+    let prompt_report: Value = serde_json::from_str(
+        stale["prompt"]
+            .as_str()
+            .unwrap()
+            .split_once("\nAccepted report:\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(prompt_report["score"], 0);
-    let diagnostic: Value = serde_json::from_slice(&serde_json::from_value::<Vec<u8>>(stale["diagnostics"][0]["content"].clone()).unwrap()).unwrap();
+    let diagnostic: Value = serde_json::from_slice(
+        &serde_json::from_value::<Vec<u8>>(stale["diagnostics"][0]["content"].clone()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(diagnostic["outcome"], "stale_report");
-    assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
+    assert!(std::fs::read_dir(&fixture.config.working_directory)
+        .unwrap()
+        .next()
+        .is_none());
     assert!(!source.exists());
     assert_ne!(loaded["reportRunId"], accepted["reportRunId"]);
     assert!(fixture.take_events().is_empty());
@@ -911,33 +1500,117 @@ fn postgres_documents_use_frozen_evaluation_bytes_and_captured_report() {
     std::fs::write(&source, "Rust systems experience, fresh direct draft").unwrap();
     let before = session_tests::disk(fixture._root.path());
     let history = fixture.call("list_evaluations", json!({})).unwrap();
-    let drafts = fixture.call("generate_documents_direct", json!({"request": {
-        "posting": "Rust systems experience", "paths": [source], "kinds": kinds,
-    }})).unwrap();
+    let drafts = fixture
+        .call(
+            "generate_documents_direct",
+            json!({"request": {
+                "posting": "Rust systems experience", "paths": [source], "kinds": kinds,
+            }}),
+        )
+        .unwrap();
     for document in drafts.as_array().unwrap() {
-        assert_frozen_document(&fixture, document, b"Rust systems experience, fresh direct draft", &kinds, None, &source);
+        assert_frozen_document(
+            &fixture,
+            document,
+            b"Rust systems experience, fresh direct draft",
+            &kinds,
+            None,
+            &source,
+        );
     }
     assert_eq!(session_tests::disk(fixture._root.path()), before);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), loaded);
-    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), history);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        loaded
+    );
+    assert_eq!(
+        fixture.call("list_evaluations", json!({})).unwrap(),
+        history
+    );
 }
 
 fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
-    let command = if evaluation.is_some() { "generate_documents" } else { "generate_documents_direct" };
-    let mut before = evaluation.map(|evaluation|
-        fixture.call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).unwrap());
+    let command = if evaluation.is_some() {
+        "generate_documents"
+    } else {
+        "generate_documents_direct"
+    };
+    let mut before = evaluation.map(|evaluation| {
+        fixture
+            .call(
+                "load_evaluation",
+                json!({"evaluation_id": evaluation["id"]}),
+            )
+            .unwrap()
+    });
     for (mode, kinds, code, lifecycle, outcome) in [
         ("missing", vec!["cv"], "opencode_unavailable", "", ""),
         ("failure", vec!["cv"], "invalid", "failed", "process_failed"),
-        ("incomplete", vec!["cv"], "invalid", "incomplete", "incomplete_output"),
-        ("documents_malformed", vec!["cv"], "invalid", "failed", "malformed_output"),
-        ("documents_wrong_kind", vec!["cv"], "invalid", "failed", "invalid_documents"),
-        ("documents_missing_kind", vec!["cv", "cover_letter"], "invalid", "failed", "invalid_documents"),
-        ("documents_extra_kind", vec!["cv"], "invalid", "failed", "invalid_documents"),
-        ("documents_cancelled", vec!["cv"], "cancelled", "cancelled", "cancelled"),
-        ("documents_provider_error", vec!["cv"], "provider_error", "failed", "provider_error"),
-        ("documents_unavailable", vec!["cv"], "opencode_unavailable", "failed", "unavailable"),
-        ("documents_incompatible_version", vec!["cv"], "opencode_unavailable", "failed", "incompatible_version"),
+        (
+            "incomplete",
+            vec!["cv"],
+            "invalid",
+            "incomplete",
+            "incomplete_output",
+        ),
+        (
+            "documents_malformed",
+            vec!["cv"],
+            "invalid",
+            "failed",
+            "malformed_output",
+        ),
+        (
+            "documents_wrong_kind",
+            vec!["cv"],
+            "invalid",
+            "failed",
+            "invalid_documents",
+        ),
+        (
+            "documents_missing_kind",
+            vec!["cv", "cover_letter"],
+            "invalid",
+            "failed",
+            "invalid_documents",
+        ),
+        (
+            "documents_extra_kind",
+            vec!["cv"],
+            "invalid",
+            "failed",
+            "invalid_documents",
+        ),
+        (
+            "documents_cancelled",
+            vec!["cv"],
+            "cancelled",
+            "cancelled",
+            "cancelled",
+        ),
+        (
+            "documents_provider_error",
+            vec!["cv"],
+            "provider_error",
+            "failed",
+            "provider_error",
+        ),
+        (
+            "documents_unavailable",
+            vec!["cv"],
+            "opencode_unavailable",
+            "failed",
+            "unavailable",
+        ),
+        (
+            "documents_incompatible_version",
+            vec!["cv"],
+            "opencode_unavailable",
+            "failed",
+            "incompatible_version",
+        ),
     ] {
         let mut request = evaluation.map_or_else(direct, |evaluation| generate(evaluation, true));
         request["request"]["kinds"] = json!(kinds);
@@ -959,17 +1632,34 @@ fn document_execution_outcomes(fixture: &Fixture, evaluation: Option<&Value>) {
         };
         assert_eq!(error["message"], message);
         assert!(!error.to_string().contains("PRIVATE"));
-        assert!(std::fs::read_dir(&fixture.config.working_directory).unwrap().next().is_none());
-        assert_eq!(session_tests::disk(fixture._root.path()), disk, "execution must not write inputs or durable draft history");
+        assert!(std::fs::read_dir(&fixture.config.working_directory)
+            .unwrap()
+            .next()
+            .is_none());
+        assert_eq!(
+            session_tests::disk(fixture._root.path()),
+            disk,
+            "execution must not write inputs or durable draft history"
+        );
         if let Some(prior) = &before {
             if mode == "missing" {
-                assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": prior["id"]})).unwrap(), *prior);
+                assert_eq!(
+                    fixture
+                        .call("load_evaluation", json!({"evaluation_id": prior["id"]}))
+                        .unwrap(),
+                    *prior
+                );
             } else {
-                before = Some(assert_rejected_generation(fixture, prior, lifecycle, outcome));
+                before = Some(assert_rejected_generation(
+                    fixture, prior, lifecycle, outcome,
+                ));
             }
         }
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
     assert!(fixture.take_events().is_empty());
 }
@@ -982,22 +1672,40 @@ fn direct_document_execution_classifies_outcomes_and_releases_ownership() {
 #[test]
 fn postgres_document_execution_classifies_outcomes_without_changing_saved_content() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     fixture.take_events();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# Saved user edits"})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved user edits"}),
+        )
+        .unwrap();
     document_execution_outcomes(&fixture, Some(&accepted));
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     document_execution_outcomes(&fixture, None);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), before,
-        "direct outcomes stay ephemeral even with connected PostgreSQL");
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        before,
+        "direct outcomes stay ephemeral even with connected PostgreSQL"
+    );
 }
 
-fn pending(window: &tauri::WebviewWindow<tauri::test::MockRuntime>, command: &'static str, body: Value)
-    -> std::thread::JoinHandle<Result<Value, Value>>
-{
+fn pending(
+    window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    command: &'static str,
+    body: Value,
+) -> std::thread::JoinHandle<Result<Value, Value>> {
     let window = window.clone();
     std::thread::spawn(move || session_tests::call(&window, command, body))
 }
@@ -1012,24 +1720,52 @@ fn guarded_commands_exclude_active_work_but_recalculation_remains_unguarded() {
     gate.wait();
     for (command, body) in [
         ("start_evaluation", submit()),
-        ("retry_evaluation", json!({"evaluation_id": accepted["id"], "prior_run_id": accepted["reportRunId"],
-            "timeout_ms": null, "on_event": "__CHANNEL__:2"})),
+        (
+            "retry_evaluation",
+            json!({"evaluation_id": accepted["id"], "prior_run_id": accepted["reportRunId"],
+            "timeout_ms": null, "on_event": "__CHANNEL__:2"}),
+        ),
         ("generate_documents_direct", direct()),
-        ("generate_documents", json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false}})),
+        (
+            "generate_documents",
+            json!({"request": {"evaluationId": "1", "kinds": ["cv"], "replaceExisting": false}}),
+        ),
     ] {
-        assert_eq!(call(command, body).unwrap_err()["code"], "conflict", "{command}");
+        assert_eq!(
+            call(command, body).unwrap_err()["code"],
+            "conflict",
+            "{command}"
+        );
     }
     let recalculated = call("recalculate_evaluation", json!({"evaluation_id": accepted["id"],
         "prior_run_id": accepted["reportRunId"], "confirmations": [{"criterionIndex": 0, "verdict": "have"}]})).unwrap();
     assert_eq!(recalculated["acceptedReport"]["score"], 100);
-    assert_eq!(call("cancel_active_evaluation", json!({})).unwrap(), Value::Null);
-    assert_eq!(call("cancel_active_evaluation", json!({})).unwrap(), Value::Null);
-    assert_eq!(call("start_evaluation", submit()).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        call("cancel_active_evaluation", json!({})).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        call("cancel_active_evaluation", json!({})).unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        call("start_evaluation", submit()).unwrap_err()["code"],
+        "conflict"
+    );
     gate.open();
     assert_eq!(generation.join().unwrap().unwrap_err()["code"], "cancelled");
-    assert_eq!(call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), recalculated);
-    assert_eq!(call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    assert_eq!(call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
+    assert_eq!(
+        call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(),
+        recalculated
+    );
+    assert_eq!(
+        call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        call("cancel_active_evaluation", json!({})).unwrap_err()["code"],
+        "not_found"
+    );
 }
 
 #[test]
@@ -1039,32 +1775,59 @@ fn document_acceptance_keeps_exclusion_until_cleanup_settles() {
     let gate = Gate::new(&fixture.config, Phase::Accepting);
     let generation = pending(&fixture.window, "generate_documents_direct", direct());
     gate.wait();
-    assert_eq!(call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
-    assert_eq!(call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict",
-        "non-cancellable acceptance must still own cleanup");
+    assert_eq!(
+        call("cancel_active_evaluation", json!({})).unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        call("generate_documents_direct", direct()).unwrap_err()["code"],
+        "conflict",
+        "non-cancellable acceptance must still own cleanup"
+    );
     gate.open();
     assert_eq!(generation.join().unwrap().unwrap()[0]["kind"], "cv");
-    assert_eq!(call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
 }
 
 #[test]
 fn cancellation_after_valid_evaluation_output_discards_start_and_retry_results() {
     let fixture = Fixture::new();
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    for (command, request) in [("start_evaluation", submit()), ("retry_evaluation", retry(&accepted))] {
+    for (command, request) in [
+        ("start_evaluation", submit()),
+        ("retry_evaluation", retry(&accepted)),
+    ] {
         let gate = Gate::new(&fixture.config, Phase::OutputReady);
         let operation = pending(&fixture.window, command, request);
         gate.wait();
         fixture.call("cancel_active_evaluation", json!({})).unwrap();
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+        assert_eq!(
+            fixture
+                .call("generate_documents_direct", direct())
+                .unwrap_err()["code"],
+            "conflict"
+        );
         gate.open();
         let result = operation.join().unwrap().unwrap();
-        assert_eq!(result["runs"].as_array().unwrap().last().unwrap()["lifecycle"], "cancelled");
+        assert_eq!(
+            result["runs"].as_array().unwrap().last().unwrap()["lifecycle"],
+            "cancelled"
+        );
         let events = fixture.app.state::<Events>();
         let events = events.0.lock().unwrap();
-        let terminal = events.iter().rev().find(|event| event["type"] == "finished").unwrap();
+        let terminal = events
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "finished")
+            .unwrap();
         assert_eq!(terminal["lifecycle"], "cancelled");
-        assert!(terminal["report"].is_null(), "late reports must not leak through terminal events");
+        assert!(
+            terminal["report"].is_null(),
+            "late reports must not leak through terminal events"
+        );
         drop(events);
         if command == "start_evaluation" {
             assert_eq!(result["lifecycle"], "cancelled");
@@ -1074,8 +1837,16 @@ fn cancellation_after_valid_evaluation_output_discards_start_and_retry_results()
             assert_eq!(result["reportRunId"], accepted["reportRunId"]);
             assert_eq!(result["runs"][0], accepted["runs"][0]);
         }
-        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": result["id"]})).unwrap(), result);
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture
+                .call("load_evaluation", json!({"evaluation_id": result["id"]}))
+                .unwrap(),
+            result
+        );
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
 }
 
@@ -1092,29 +1863,65 @@ fn validation_and_execution_failures_release_each_guarded_command() {
     for (command, request, code) in [
         ("start_evaluation", denied, "denied"),
         ("retry_evaluation", invalid_retry, "conflict"),
-        ("retry_evaluation", json!({"evaluation_id": "session-expired", "prior_run_id": "old-run",
-            "timeout_ms": null, "on_event": "__CHANNEL__:1"}), "not_found"),
-        ("generate_documents", generate(&json!({"id": "1"}), false), "missing"),
+        (
+            "retry_evaluation",
+            json!({"evaluation_id": "session-expired", "prior_run_id": "old-run",
+            "timeout_ms": null, "on_event": "__CHANNEL__:1"}),
+            "not_found",
+        ),
+        (
+            "generate_documents",
+            generate(&json!({"id": "1"}), false),
+            "missing",
+        ),
         // Posting validation succeeds, but the complete document prompt exceeds the adapter bound.
-        ("generate_documents_direct", json!({"request": {"posting": "x".repeat(1024 * 1024),
-            "paths": [], "kinds": ["cv"]}}), "invalid"),
+        (
+            "generate_documents_direct",
+            json!({"request": {"posting": "x".repeat(1024 * 1024),
+            "paths": [], "kinds": ["cv"]}}),
+            "invalid",
+        ),
     ] {
         let error = fixture.call(command, request).unwrap_err();
         assert_eq!(error["code"], code, "{command}: {error}");
         assert!(!error.to_string().contains("PRIVATE"));
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
     for mode in ["failure", "incomplete"] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "invalid");
+        assert_eq!(
+            fixture
+                .call("generate_documents_direct", direct())
+                .unwrap_err()["code"],
+            "invalid"
+        );
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
         std::env::set_var("JOBFINDER_FAKE_JEV", mode);
-        for (command, request) in [("start_evaluation", submit()), ("retry_evaluation", retry(&accepted))] {
+        for (command, request) in [
+            ("start_evaluation", submit()),
+            ("retry_evaluation", retry(&accepted)),
+        ] {
             let result = fixture.call(command, request).unwrap();
-            let expected = if mode == "failure" { "failed" } else { "incomplete" };
-            assert_eq!(result["runs"].as_array().unwrap().last().unwrap()["lifecycle"], expected);
-            assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+            let expected = if mode == "failure" {
+                "failed"
+            } else {
+                "incomplete"
+            };
+            assert_eq!(
+                result["runs"].as_array().unwrap().last().unwrap()["lifecycle"],
+                expected
+            );
+            assert_eq!(
+                fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+                "cv"
+            );
         }
     }
 }
@@ -1122,9 +1929,16 @@ fn validation_and_execution_failures_release_each_guarded_command() {
 #[cfg(windows)]
 fn lock_frozen_snapshot(config: &Config) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;
-    let frozen = std::fs::read_dir(&config.working_directory).unwrap()
-        .map(|entry| entry.unwrap().path()).find(|path| path.is_dir()).expect("frozen materialization");
-    std::fs::OpenOptions::new().read(true).share_mode(0).open(frozen.join("snapshot-0.bin")).unwrap()
+    let frozen = std::fs::read_dir(&config.working_directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .expect("frozen materialization");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(frozen.join("snapshot-0.bin"))
+        .unwrap()
 }
 
 #[cfg(windows)]
@@ -1139,7 +1953,12 @@ fn cleanup_failure_settles_before_a_subsequent_direct_operation_can_start() {
     let generation = pending(&fixture.window, "generate_documents_direct", request);
     gate.wait();
     let locked = lock_frozen_snapshot(&fixture.config);
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", direct())
+            .unwrap_err()["code"],
+        "conflict"
+    );
     gate.open();
     let error = generation.join().unwrap().unwrap_err();
     assert_eq!(error["code"], "unavailable");
@@ -1149,89 +1968,167 @@ fn cleanup_failure_settles_before_a_subsequent_direct_operation_can_start() {
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let next = pending(&fixture.window, "generate_documents_direct", direct());
     gate.wait();
-    assert_eq!(fixture.call("start_evaluation", submit()).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture.call("start_evaluation", submit()).unwrap_err()["code"],
+        "conflict"
+    );
     fixture.call("cancel_active_evaluation", json!({})).unwrap();
     gate.open();
     assert_eq!(next.join().unwrap().unwrap_err()["code"], "cancelled");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
     assert_eq!(std::fs::read(source).unwrap(), b"Rust systems experience");
 }
 
 #[test]
 fn postgres_evaluation_owns_the_slot_while_terminal_persistence_is_blocked() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *transaction),
+    )
+    .unwrap();
     let gate = Gate::new(&fixture.config, Phase::Accepting);
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
     gate.wait();
     gate.open();
     database.wait_for_blocked_write();
-    assert_eq!(fixture.call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), accepted);
+    assert_eq!(
+        fixture
+            .call("cancel_active_evaluation", json!({}))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", direct())
+            .unwrap_err()["code"],
+        "conflict"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        accepted
+    );
     tauri::async_runtime::block_on(transaction.commit()).unwrap();
     let result = operation.join().unwrap().unwrap();
     assert_eq!(result["runs"].as_array().unwrap().len(), 2);
     assert_eq!(result["acceptedReport"], accepted["acceptedReport"]);
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
     database.sql("CREATE FUNCTION reject_test_run() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_run BEFORE INSERT ON runs FOR EACH ROW EXECUTE FUNCTION reject_test_run()");
-    let error = fixture.call("retry_evaluation", retry(&accepted)).unwrap_err();
+    let error = fixture
+        .call("retry_evaluation", retry(&accepted))
+        .unwrap_err();
     assert_eq!(error["code"], "unavailable");
     assert!(!error.to_string().contains("PRIVATE"));
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), result);
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        result
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
     database.sql("DROP TRIGGER reject_test_run ON runs; DROP FUNCTION reject_test_run()");
-    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        fixture.call("retry_evaluation", retry(&accepted)).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[test]
 fn postgres_terminal_events_follow_recording_and_are_absent_on_rollback() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     fixture.app.state::<Events>().0.lock().unwrap().clear();
     let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *transaction),
+    )
+    .unwrap();
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
     database.wait_for_blocked_write();
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
-    let before_commit = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let before_commit = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     tauri::async_runtime::block_on(transaction.commit()).unwrap();
     let retained = operation.join().unwrap().unwrap();
     assert_eq!(events.first().unwrap()["type"], "started");
-    assert!(events.iter().all(|event| event["type"] != "finished"),
-        "no terminal event may announce an uncommitted Run: {events:?}");
-    assert_eq!(before_commit, accepted,
-        "the pending Run must not be visible before commit");
+    assert!(
+        events.iter().all(|event| event["type"] != "finished"),
+        "no terminal event may announce an uncommitted Run: {events:?}"
+    );
+    assert_eq!(
+        before_commit, accepted,
+        "the pending Run must not be visible before commit"
+    );
     assert_eq!(retained["runs"].as_array().unwrap().len(), 2);
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
-    assert_eq!(events.iter().filter(|event| event["type"] == "finished").count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "finished")
+            .count(),
+        1
+    );
     assert_eq!(events.last().unwrap()["lifecycle"], "completed");
     assert_eq!(events.last().unwrap()["report"], retained["acceptedReport"]);
 
     // Fail after the Run insert, while recording its diagnostics in the same transaction.
     database.sql("CREATE FUNCTION reject_test_diagnostic() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_diagnostic BEFORE INSERT ON diagnostics FOR EACH ROW EXECUTE FUNCTION reject_test_diagnostic()");
     fixture.app.state::<Events>().0.lock().unwrap().clear();
-    let error = fixture.call("retry_evaluation", retry(&accepted)).unwrap_err();
+    let error = fixture
+        .call("retry_evaluation", retry(&accepted))
+        .unwrap_err();
     assert_eq!(error["code"], "unavailable");
     assert!(!error.to_string().contains("PRIVATE"));
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
     assert_eq!(events.first().unwrap()["type"], "started");
-    assert!(events.iter().all(|event| event["type"] != "finished"),
-        "rolled-back Runs must not have a terminal announcement: {events:?}");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), retained);
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert!(
+        events.iter().all(|event| event["type"] != "finished"),
+        "rolled-back Runs must not have a terminal announcement: {events:?}"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        retained
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
 }
 
 #[test]
 fn postgres_first_acceptance_selects_its_producing_run_not_older_completed_activity() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let created = fixture.call("create_evaluation", submit()).unwrap();
     let older = fixture.call("persist_run", json!({"request": {
         "evaluationId": created["id"], "priorRunId": null,
@@ -1239,10 +2136,15 @@ fn postgres_first_acceptance_selects_its_producing_run_not_older_completed_activ
         "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
         "model": "older-model", "effort": "structured-decision", "lifecycle": "completed",
     }})).unwrap();
-    let result = fixture.call("retry_evaluation", json!({
-        "evaluation_id": created["id"], "prior_run_id": older["id"],
-        "timeout_ms": null, "on_event": "__CHANNEL__:2",
-    })).unwrap();
+    let result = fixture
+        .call(
+            "retry_evaluation",
+            json!({
+                "evaluation_id": created["id"], "prior_run_id": older["id"],
+                "timeout_ms": null, "on_event": "__CHANNEL__:2",
+            }),
+        )
+        .unwrap();
     assert_eq!(result["lifecycle"], "accepted");
     assert_eq!(result["reportRunId"], result["runs"][1]["id"],
         "first acceptance must record its actual producing Run, not use the legacy earliest-Run fallback");
@@ -1250,7 +2152,12 @@ fn postgres_first_acceptance_selects_its_producing_run_not_older_completed_activ
     assert_eq!(result["runs"][1]["priorRunId"], older["id"]);
     assert_eq!(result["runs"][1]["model"], "fake-jev");
     assert_eq!(result["runs"][0], older);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": created["id"]})).unwrap(), result);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": created["id"]}))
+            .unwrap(),
+        result
+    );
     let events = fixture.app.state::<Events>().0.lock().unwrap().clone();
     assert_eq!(events.last().unwrap()["report"], result["acceptedReport"]);
 }
@@ -1258,63 +2165,122 @@ fn postgres_first_acceptance_selects_its_producing_run_not_older_completed_activ
 #[test]
 fn postgres_commit_failure_rolls_back_first_acceptance_for_start_and_retry() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
     std::fs::write(&source, "Rust systems experience").unwrap();
     let mut request = submit();
     request["paths"] = json!([source]);
     // A deferred failure runs at COMMIT, after the Run, diagnostics and acceptance write.
     database.sql("CREATE FUNCTION reject_test_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE commit detail'; END $$; CREATE CONSTRAINT TRIGGER reject_test_commit AFTER UPDATE ON evaluations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.accepted_report IS NOT NULL) EXECUTE FUNCTION reject_test_commit()");
-    let error = fixture.call("start_evaluation", request.clone()).unwrap_err();
-    assert_eq!(error, json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."}));
+    let error = fixture
+        .call("start_evaluation", request.clone())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."})
+    );
     let events = fixture.take_events();
     assert_eq!(events.first().unwrap()["type"], "started");
     assert!(events.iter().all(|event| event["type"] != "finished"));
     let history = fixture.call("list_evaluations", json!({})).unwrap();
     assert_eq!(history.as_array().unwrap().len(), 1);
-    let submitted = fixture.call("load_evaluation", json!({"evaluation_id": history[0]["id"]})).unwrap();
+    let submitted = fixture
+        .call(
+            "load_evaluation",
+            json!({"evaluation_id": history[0]["id"]}),
+        )
+        .unwrap();
     assert_eq!(submitted["lifecycle"], "submitted");
     assert!(submitted["acceptedReport"].is_null() && submitted["reportRunId"].is_null());
     assert_eq!(submitted["runs"], json!([]));
-    assert_eq!(submitted["snapshots"][0]["content"], json!(b"Rust systems experience"));
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        submitted["snapshots"][0]["content"],
+        json!(b"Rust systems experience")
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
 
     let prior = fixture.call("persist_run", json!({"request": {
         "evaluationId": submitted["id"], "priorRunId": null, "prompt": "Earlier unsuccessful Run",
         "promptVersion": evaluation::PROMPT_VERSION, "contractVersion": evaluation::CONTRACT_VERSION,
         "model": "unresolved", "effort": "structured-decision", "lifecycle": "failed",
     }})).unwrap();
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": submitted["id"]}))
+        .unwrap();
     let request = json!({"evaluation_id": submitted["id"], "prior_run_id": prior["id"],
         "timeout_ms": null, "on_event": "__CHANNEL__:2"});
-    assert_eq!(fixture.call("retry_evaluation", request.clone()).unwrap_err(), error);
-    assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"));
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap(), before,
-        "neither the new Run/diagnostics nor first report/provenance may survive failed COMMIT");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    database.sql("DROP TRIGGER reject_test_commit ON evaluations; DROP FUNCTION reject_test_commit()");
+    assert_eq!(
+        fixture
+            .call("retry_evaluation", request.clone())
+            .unwrap_err(),
+        error
+    );
+    assert!(fixture
+        .take_events()
+        .iter()
+        .all(|event| event["type"] != "finished"));
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": submitted["id"]}))
+            .unwrap(),
+        before,
+        "neither the new Run/diagnostics nor first report/provenance may survive failed COMMIT"
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
+    database
+        .sql("DROP TRIGGER reject_test_commit ON evaluations; DROP FUNCTION reject_test_commit()");
     let recovered = fixture.call("retry_evaluation", request).unwrap();
     assert_eq!(recovered["acceptedReport"]["score"], 100);
     assert_eq!(recovered["reportRunId"], recovered["runs"][1]["id"]);
     assert_eq!(recovered["runs"][0], prior);
-    assert!(!recovered["runs"][1]["diagnostics"].as_array().unwrap().is_empty());
-    assert_eq!(fixture.take_events().last().unwrap()["report"], recovered["acceptedReport"]);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": submitted["id"]})).unwrap(), recovered);
+    assert!(!recovered["runs"][1]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fixture.take_events().last().unwrap()["report"],
+        recovered["acceptedReport"]
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": submitted["id"]}))
+            .unwrap(),
+        recovered
+    );
     assert_eq!(std::fs::read(source).unwrap(), b"Rust systems experience");
 }
 
 #[test]
 fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::unmigrated(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::unmigrated(&mut fixture) else {
+        return;
+    };
     // Start with shipped schema/history before Provider provenance was added.
     // Production load must apply the remaining migration, not a test shortcut.
     let mut migrations = sqlx::migrate!("./migrations");
-    migrations.migrations = migrations.iter().filter(|migration| migration.version < 202610080010)
-        .cloned().collect::<Vec<_>>().into();
+    migrations.migrations = migrations
+        .iter()
+        .filter(|migration| migration.version < 202610080010)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
     tauri::async_runtime::block_on(migrations.run(&database.pool)).unwrap();
-    let previously_applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
-        .fetch_all(&database.pool)).unwrap();
+    let previously_applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(
+        sqlx::query_as(
+            "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+        )
+        .fetch_all(&database.pool),
+    )
+    .unwrap();
     let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
     std::fs::write(&source, "CHANGED_CAREER must not replace frozen history").unwrap();
     let original = json!({"score": 0, "recommendation": "Insufficient evidence", "criteria": [
@@ -1326,7 +2292,8 @@ fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring(
     corrected["score"] = json!(25);
     corrected["recommendation"] = json!("Weak match");
     corrected["criteria"][0]["status"] = json!("partially_meets");
-    corrected["criteria"][0]["qualification"] = json!({"source": "confirmed_by_you", "verdict": "partially_have"});
+    corrected["criteria"][0]["qualification"] =
+        json!({"source": "confirmed_by_you", "verdict": "partially_have"});
     corrected["uncertainty"] = json!(["German B2"]);
     let (evaluation_id, original_run, corrected_run) = tauri::async_runtime::block_on(async {
         let mut tx = database.pool.begin().await.unwrap();
@@ -1339,61 +2306,110 @@ fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring(
             .bind(id).fetch_one(&mut *tx).await.unwrap();
         let correction: i64 = sqlx::query_scalar("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, effort, lifecycle) VALUES ($1, $2, 'Legacy Confirmation', 'evaluation.jev.v2', 'jobfinder.jev.v1', 'jobfinder.local', 'user-confirmation', 'completed') RETURNING id")
             .bind(id).bind(run).fetch_one(&mut *tx).await.unwrap();
-        sqlx::query("INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)")
-            .bind(id).bind(correction).bind(sqlx::types::Json(&corrected)).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)",
+        )
+        .bind(id)
+        .bind(correction)
+        .bind(sqlx::types::Json(&corrected))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO diagnostics (evaluation_id, run_id, position, kind, content) VALUES ($1, $2, 0, 'confirmations', $3)")
             .bind(id).bind(correction).bind(br#"[{"criterionIndex":0,"verdict":"partially_have"}]"#.as_slice()).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, 'cv', '# Legacy generated CV', '# Legacy saved edits')")
             .bind(id).execute(&mut *tx).await.unwrap();
         sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ('rust systems experience', 'partially_have')")
             .execute(&mut *tx).await.unwrap();
-        sqlx::query("UPDATE evaluations SET inputs_sealed = TRUE WHERE id = $1").bind(id).execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE evaluations SET inputs_sealed = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         (id.to_string(), run.to_string(), correction.to_string())
     });
     // A pre-refactor saved selection/custom recipient is loaded, not replaced by defaults.
     let mut legacy_config = serde_json::to_value(&fixture.config).unwrap();
     legacy_config["decisionProvider"] = json!("clef-omni");
-    legacy_config["decisionEndpoint"] = json!("https://saved-recipient.example/v1/systemone?tenant=legacy");
-    legacy_config.as_object_mut().unwrap().remove("communityConsentEndpoint");
+    legacy_config["decisionEndpoint"] =
+        json!("https://saved-recipient.example/v1/systemone?tenant=legacy");
+    legacy_config
+        .as_object_mut()
+        .unwrap()
+        .remove("communityConsentEndpoint");
     let config_path = fixture._root.path().join("app/config.json");
     let config_bytes = serde_json::to_vec(&legacy_config).unwrap();
     std::fs::write(&config_path, &config_bytes).unwrap();
     let config = fixture.call("load_config", json!({})).unwrap();
     assert_eq!(config["diagnostic"]["status"], "ready");
-    for field in ["decisionProvider", "decisionEndpoint", "dbName", "repository"] {
+    for field in [
+        "decisionProvider",
+        "decisionEndpoint",
+        "dbName",
+        "repository",
+    ] {
         assert_eq!(config["config"][field], legacy_config[field]);
     }
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap();
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": evaluation_id}))
+        .unwrap();
     assert_eq!(loaded["acceptedReport"], corrected);
     assert_eq!(loaded["reportRunId"], corrected_run);
     assert!(loaded["documents"][0]["generationRunId"].is_null());
     for run in loaded["runs"].as_array().unwrap() {
         assert_eq!(run["purpose"], "evaluation");
-        assert_eq!(run["provider"], "jev", "migration defaults do not reinterpret historical recipients");
+        assert_eq!(
+            run["provider"], "jev",
+            "migration defaults do not reinterpret historical recipients"
+        );
         assert!(run["durationMs"].is_null() && run["stageTimings"].is_null());
     }
-    assert_eq!(std::fs::read(&config_path).unwrap(), config_bytes, "reading v2 settings must not rewrite them");
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        config_bytes,
+        "reading v2 settings must not rewrite them"
+    );
     // Migration checksums/history are infrastructure assertions; all workflow reads use IPC.
-    let applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
-        .fetch_all(&database.pool)).unwrap();
+    let applied: Vec<(i64, Vec<u8>)> = tauri::async_runtime::block_on(
+        sqlx::query_as(
+            "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+        )
+        .fetch_all(&database.pool),
+    )
+    .unwrap();
     assert_eq!(applied.len(), 10);
-    assert_eq!(&applied[..9], previously_applied.as_slice(), "upgrade must retain applied migration checksums");
+    assert_eq!(
+        &applied[..9],
+        previously_applied.as_slice(),
+        "upgrade must retain applied migration checksums"
+    );
     assert_eq!(applied[9].0, 202610080010);
 
     // Manually switch and save the current Provider; retry must use frozen bytes.
     std::env::remove_var("JOBFINDER_FAKE_JEV");
-    let (endpoint, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture("upgrade-current-model"));
+    let (endpoint, server) = tauri::async_runtime::block_on(jev::tests::provider_contract_fixture(
+        "upgrade-current-model",
+    ));
     fixture.config.decision_provider = "local".into();
     fixture.config.decision_endpoint = format!("{endpoint}?tenant=upgrade");
     fixture.save_config();
     let retried = fixture.call("retry_evaluation", retry(&loaded)).unwrap();
     let terminal = assert_terminal_record(&fixture, &retried, "completed", "completed");
     assert_ne!(terminal["report"], corrected);
-    for field in ["posting", "snapshots", "acceptedReport", "reportRunId", "documents"] {
+    for field in [
+        "posting",
+        "snapshots",
+        "acceptedReport",
+        "reportRunId",
+        "documents",
+    ] {
         assert_eq!(retried[field], loaded[field]);
     }
-    assert_eq!(&retried["runs"].as_array().unwrap()[..2], loaded["runs"].as_array().unwrap());
+    assert_eq!(
+        &retried["runs"].as_array().unwrap()[..2],
+        loaded["runs"].as_array().unwrap()
+    );
     let current = &retried["runs"][2];
     assert_eq!(current["purpose"], "evaluation");
     assert_eq!(current["priorRunId"], corrected_run);
@@ -1401,71 +2417,172 @@ fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring(
     assert_eq!(current["endpoint"], fixture.config.decision_endpoint);
     assert_eq!(current["model"], "upgrade-current-model");
     let requests = tauri::async_runtime::block_on(server).unwrap();
-    assert!(requests.iter().all(|request| request.starts_with("POST /v1/systemone?tenant=upgrade ") && !request.contains("CHANGED_CAREER")));
-    assert!(requests.iter().any(|request| request.contains("FROZEN_CAREER")));
+    assert!(requests.iter().all(|request| request
+        .starts_with("POST /v1/systemone?tenant=upgrade ")
+        && !request.contains("CHANGED_CAREER")));
+    assert!(requests
+        .iter()
+        .any(|request| request.contains("FROZEN_CAREER")));
     std::env::set_var("JOBFINDER_FAKE_JEV", "failure");
     let failed = fixture.call("retry_evaluation", retry(&retried)).unwrap();
     assert_terminal_record(&fixture, &failed, "failed", "unavailable");
     assert_eq!(failed["acceptedReport"], corrected);
     assert_eq!(failed["reportRunId"], corrected_run);
 
-    let recalculated = fixture.call("recalculate_evaluation", recalculate(&failed,
-        json!([{"criterionIndex": 1, "verdict": "have"}]))).unwrap();
+    let recalculated = fixture
+        .call(
+            "recalculate_evaluation",
+            recalculate(&failed, json!([{"criterionIndex": 1, "verdict": "have"}])),
+        )
+        .unwrap();
     assert_eq!(recalculated["acceptedReport"]["score"], 75);
-    assert_eq!(recalculated["acceptedReport"]["criteria"][0]["qualification"]["verdict"], "partially_have");
+    assert_eq!(
+        recalculated["acceptedReport"]["criteria"][0]["qualification"]["verdict"],
+        "partially_have"
+    );
     let producer = &recalculated["runs"][4];
     assert_eq!(producer["id"], recalculated["reportRunId"]);
     assert_eq!(producer["priorRunId"], corrected_run);
     assert_eq!(producer["purpose"], "evaluation");
     assert_eq!(producer["effort"], "user-confirmation");
-    let letter = fixture.call("generate_documents", json!({"request": {
-        "evaluationId": evaluation_id, "kinds": ["cover_letter"], "replaceExisting": false,
-    }})).unwrap();
+    let letter = fixture
+        .call(
+            "generate_documents",
+            json!({"request": {
+                "evaluationId": evaluation_id, "kinds": ["cover_letter"], "replaceExisting": false,
+            }}),
+        )
+        .unwrap();
     assert!(!letter[0]["generationRunId"].is_null());
-    assert_eq!(fixture.call("generate_documents", generate(&loaded, false)).unwrap_err()["code"], "document_exists");
+    assert_eq!(
+        fixture
+            .call("generate_documents", generate(&loaded, false))
+            .unwrap_err()["code"],
+        "document_exists"
+    );
     let mut replacement = generate(&loaded, true);
     replacement["request"]["kinds"] = json!(["cv", "cover_letter"]);
     let replaced = fixture.call("generate_documents", replacement).unwrap();
-    assert_eq!(replaced[0]["generationRunId"], replaced[1]["generationRunId"]);
+    assert_eq!(
+        replaced[0]["generationRunId"],
+        replaced[1]["generationRunId"]
+    );
     assert_ne!(replaced[0]["generationRunId"], letter[0]["generationRunId"]);
-    let cv = replaced.as_array().unwrap().iter().find(|document| document["kind"] == "cv").unwrap();
+    let cv = replaced
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|document| document["kind"] == "cv")
+        .unwrap();
     assert_eq!(cv["id"], loaded["documents"][0]["id"]);
-    let edited = fixture.call("save_generated_document", json!({"evaluationId": evaluation_id,
-        "documentId": cv["id"], "content": "# Upgraded saved edit"})).unwrap();
+    let edited = fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": evaluation_id,
+        "documentId": cv["id"], "content": "# Upgraded saved edit"}),
+        )
+        .unwrap();
     assert_eq!(edited["generationRunId"], cv["generationRunId"]);
     assert_eq!(edited["generatedContent"], cv["generatedContent"]);
-    let final_state = fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap();
-    assert_eq!(final_state["acceptedReport"], recalculated["acceptedReport"]);
+    let final_state = fixture
+        .call("load_evaluation", json!({"evaluation_id": evaluation_id}))
+        .unwrap();
+    assert_eq!(
+        final_state["acceptedReport"],
+        recalculated["acceptedReport"]
+    );
     assert_eq!(final_state["reportRunId"], producer["id"]);
-    assert_eq!(final_state["documents"].as_array().unwrap().iter().find(|document| document["kind"] == "cv").unwrap(), &edited);
+    assert_eq!(
+        final_state["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|document| document["kind"] == "cv")
+            .unwrap(),
+        &edited
+    );
     for run in &final_state["runs"].as_array().unwrap()[5..] {
         assert_eq!(run["purpose"], "document_generation");
         assert_eq!(run["priorRunId"], producer["id"]);
         assert_eq!(run["provider"], "opencode");
-        assert_eq!(fixture.call("retry_evaluation", json!({"evaluation_id": evaluation_id,
-            "prior_run_id": run["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})).unwrap_err()["code"], "conflict");
+        assert_eq!(
+            fixture
+                .call(
+                    "retry_evaluation",
+                    json!({"evaluation_id": evaluation_id,
+            "prior_run_id": run["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})
+                )
+                .unwrap_err()["code"],
+            "conflict"
+        );
     }
     // The existing public sealed-report reader also retains both old versions.
     for (run, expected) in [(&original_run, &original), (&corrected_run, &corrected)] {
-        assert_eq!(tauri::async_runtime::block_on(storage::load_run_report(&database.pool, &evaluation_id, run)).unwrap().as_ref(), Some(expected));
+        assert_eq!(
+            tauri::async_runtime::block_on(storage::load_run_report(
+                &database.pool,
+                &evaluation_id,
+                run
+            ))
+            .unwrap()
+            .as_ref(),
+            Some(expected)
+        );
     }
     let restarted = app(fixture._root.path());
-    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
-    assert_eq!(session_tests::call(&window, "load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap(), final_state);
-    assert_eq!(tauri::async_runtime::block_on(sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version")
-        .fetch_all(&database.pool)).unwrap(), applied, "repeated production connections must not rewrite migration history");
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        session_tests::call(
+            &window,
+            "load_evaluation",
+            json!({"evaluation_id": evaluation_id})
+        )
+        .unwrap(),
+        final_state
+    );
+    assert_eq!(
+        tauri::async_runtime::block_on(
+            sqlx::query_as::<_, (i64, Vec<u8>)>(
+                "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version"
+            )
+            .fetch_all(&database.pool)
+        )
+        .unwrap(),
+        applied,
+        "repeated production connections must not rewrite migration history"
+    );
     // A checksum mismatch must block storage, not silently enter Session mode or repair metadata.
-    database.sql("UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = 202610080010");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap_err()["code"], "migration");
-    tauri::async_runtime::block_on(sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 202610080010")
-        .bind(&applied[9].1).execute(&database.pool)).unwrap();
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": evaluation_id})).unwrap(), final_state);
+    database.sql(
+        "UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = 202610080010",
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": evaluation_id}))
+            .unwrap_err()["code"],
+        "migration"
+    );
+    tauri::async_runtime::block_on(
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 202610080010")
+            .bind(&applied[9].1)
+            .execute(&database.pool),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": evaluation_id}))
+            .unwrap(),
+        final_state
+    );
 }
 
 #[test]
 fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     fixture.take_events();
     for has_completed_run in [true, false] {
@@ -1480,17 +2597,32 @@ fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
         }
         // Seed the old persisted shape: a sealed report with no explicit accepted_run_id.
         // Verify it only through the production load/retry commands, not SQL reads.
-        tauri::async_runtime::block_on(sqlx::query("UPDATE evaluations SET lifecycle = 'accepted', accepted_report = $1 WHERE id = $2")
+        tauri::async_runtime::block_on(
+            sqlx::query(
+                "UPDATE evaluations SET lifecycle = 'accepted', accepted_report = $1 WHERE id = $2",
+            )
             .bind(sqlx::types::Json(accepted["acceptedReport"].clone()))
             .bind(legacy["id"].as_str().unwrap().parse::<i64>().unwrap())
-            .execute(&database.pool)).unwrap();
+            .execute(&database.pool),
+        )
+        .unwrap();
         tauri::async_runtime::block_on(sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, 'cv', 'Legacy generated CV', 'Legacy saved edits')")
             .bind(legacy["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&database.pool)).unwrap();
-        let loaded = fixture.call("load_evaluation", json!({"evaluation_id": legacy["id"]})).unwrap();
+        let loaded = fixture
+            .call("load_evaluation", json!({"evaluation_id": legacy["id"]}))
+            .unwrap();
         assert_eq!(loaded["acceptedReport"], accepted["acceptedReport"]);
-        assert!(loaded["documents"][0]["generationRunId"].is_null(), "legacy document provenance stays unknown");
-        let edited = fixture.call("save_generated_document", json!({"evaluationId": legacy["id"],
-            "documentId": loaded["documents"][0]["id"], "content": "New edit to legacy CV"})).unwrap();
+        assert!(
+            loaded["documents"][0]["generationRunId"].is_null(),
+            "legacy document provenance stays unknown"
+        );
+        let edited = fixture
+            .call(
+                "save_generated_document",
+                json!({"evaluationId": legacy["id"],
+            "documentId": loaded["documents"][0]["id"], "content": "New edit to legacy CV"}),
+            )
+            .unwrap();
         assert!(edited["generationRunId"].is_null());
         assert_eq!(edited["generatedContent"], "Legacy generated CV");
         if has_completed_run {
@@ -1505,11 +2637,21 @@ fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
             assert_eq!(retried["runs"][0], older);
             assert_terminal_record(&fixture, &retried, "failed", "unavailable");
         } else {
-            assert!(loaded["reportRunId"].is_null(), "unknown legacy provenance must stay unknown");
+            assert!(
+                loaded["reportRunId"].is_null(),
+                "unknown legacy provenance must stay unknown"
+            );
             assert_eq!(loaded["runs"], json!([]));
-            assert_eq!(fixture.call("generate_documents", generate(&loaded, true)).unwrap_err()["code"], "conflict",
-                "new generation cannot invent a missing report producer");
-            let reloaded = fixture.call("load_evaluation", json!({"evaluation_id": legacy["id"]})).unwrap();
+            assert_eq!(
+                fixture
+                    .call("generate_documents", generate(&loaded, true))
+                    .unwrap_err()["code"],
+                "conflict",
+                "new generation cannot invent a missing report producer"
+            );
+            let reloaded = fixture
+                .call("load_evaluation", json!({"evaluation_id": legacy["id"]}))
+                .unwrap();
             assert_eq!(reloaded["runs"], json!([]));
             assert_eq!(reloaded["documents"][0], edited);
         }
@@ -1519,21 +2661,43 @@ fn postgres_legacy_acceptance_keeps_its_existing_provenance_fallbacks() {
 #[test]
 fn postgres_failed_generation_retains_safe_terminal_history_without_replacing_edits() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# Keep my saved edit"})).unwrap();
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Keep my saved edit"}),
+        )
+        .unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_provider_error");
-    let error = fixture.call("generate_documents", generate(&accepted, true)).unwrap_err();
+    let error = fixture
+        .call("generate_documents", generate(&accepted, true))
+        .unwrap_err();
     assert_eq!(error["code"], "provider_error");
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     assert_eq!(loaded["documents"], before["documents"]);
     assert_eq!(loaded["acceptedReport"], before["acceptedReport"]);
     assert_eq!(loaded["reportRunId"], before["reportRunId"]);
-    assert_eq!(&loaded["runs"].as_array().unwrap()[..2], before["runs"].as_array().unwrap());
-    assert_eq!(loaded["runs"].as_array().unwrap().len(), 3, "executed failures must remain inspectable");
+    assert_eq!(
+        &loaded["runs"].as_array().unwrap()[..2],
+        before["runs"].as_array().unwrap()
+    );
+    assert_eq!(
+        loaded["runs"].as_array().unwrap().len(),
+        3,
+        "executed failures must remain inspectable"
+    );
     let failed = &loaded["runs"][2];
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
@@ -1544,151 +2708,335 @@ fn postgres_failed_generation_retains_safe_terminal_history_without_replacing_ed
     assert!(failed["durationMs"].as_i64().unwrap() >= 0);
     assert!(failed["stageTimings"].is_object());
     assert_eq!(failed["diagnostics"][0]["kind"], "generation_outcome");
-    let diagnostic: Value = serde_json::from_slice(&serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap()).unwrap();
+    let diagnostic: Value = serde_json::from_slice(
+        &serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(diagnostic["outcome"], "provider_error");
     assert_eq!(diagnostic["code"], "provider_error");
     assert_eq!(diagnostic["message"], error["message"]);
-    assert!(!String::from_utf8(serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap()).unwrap().contains("PRIVATE"));
-    assert_eq!(fixture.call("retry_evaluation", json!({"evaluation_id": accepted["id"],
-        "prior_run_id": failed["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})).unwrap_err()["code"], "conflict");
+    assert!(!String::from_utf8(
+        serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap()
+    )
+    .unwrap()
+    .contains("PRIVATE"));
+    assert_eq!(
+        fixture
+            .call(
+                "retry_evaluation",
+                json!({"evaluation_id": accepted["id"],
+        "prior_run_id": failed["id"], "timeout_ms": null, "on_event": "__CHANNEL__:2"})
+            )
+            .unwrap_err()["code"],
+        "conflict"
+    );
     let restarted = app(fixture._root.path());
-    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
-    assert_eq!(session_tests::call(&window, "load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), loaded);
+    let window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default())
+        .build()
+        .unwrap();
+    assert_eq!(
+        session_tests::call(
+            &window,
+            "load_evaluation",
+            json!({"evaluation_id": accepted["id"]})
+        )
+        .unwrap(),
+        loaded
+    );
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap()[0]["kind"], "cv");
-    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
+    assert_eq!(
+        fixture
+            .call("generate_documents", generate(&accepted, true))
+            .unwrap()[0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"],
+        "accepted"
+    );
 }
 
 #[test]
 fn postgres_generation_cancellation_and_failures_preserve_saved_edits_and_release_ownership() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
     std::fs::write(&source, "Rust systems experience").unwrap();
     let mut request = submit();
     request["paths"] = json!([source]);
     let accepted = fixture.call("start_evaluation", request).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# User's saved edits"})).unwrap();
-    let mut saved = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# User's saved edits"}),
+        )
+        .unwrap();
+    let mut saved = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let unaccepted = fixture.call("create_evaluation", submit()).unwrap();
     for (request, code) in [
         (generate(&accepted, false), "document_exists"),
-        (generate(&json!({"id": "9223372036854775807"}), false), "not_found"),
+        (
+            generate(&json!({"id": "9223372036854775807"}), false),
+            "not_found",
+        ),
         (generate(&unaccepted, false), "conflict"),
     ] {
-        assert_eq!(fixture.call("generate_documents", request).unwrap_err()["code"], code);
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents", request).unwrap_err()["code"],
+            code
+        );
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
-    let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+    let generation = pending(
+        &fixture.window,
+        "generate_documents",
+        generate(&accepted, true),
+    );
     gate.wait();
     fixture.call("cancel_active_evaluation", json!({})).unwrap();
     let mut recording_lock = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *recording_lock)).unwrap();
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *recording_lock),
+    )
+    .unwrap();
     gate.open();
     database.wait_for_blocked_write();
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict",
-        "cancelled generation must retain ownership until terminal recording settles");
-    assert_eq!(fixture.call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), saved);
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", direct())
+            .unwrap_err()["code"],
+        "conflict",
+        "cancelled generation must retain ownership until terminal recording settles"
+    );
+    assert_eq!(
+        fixture
+            .call("cancel_active_evaluation", json!({}))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap(),
+        saved
+    );
     tauri::async_runtime::block_on(recording_lock.commit()).unwrap();
     assert_eq!(generation.join().unwrap().unwrap_err()["code"], "cancelled");
     saved = assert_rejected_generation(&fixture, &saved, "cancelled", "cancelled");
-    assert_eq!(saved["runs"].as_array().unwrap().last().unwrap()["model"], "fake-model", "retain observed metadata from discarded valid late output");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    for (mode, lifecycle, outcome) in [("failure", "failed", "process_failed"), ("incomplete", "incomplete", "incomplete_output")] {
+    assert_eq!(
+        saved["runs"].as_array().unwrap().last().unwrap()["model"],
+        "fake-model",
+        "retain observed metadata from discarded valid late output"
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
+    for (mode, lifecycle, outcome) in [
+        ("failure", "failed", "process_failed"),
+        ("incomplete", "incomplete", "incomplete_output"),
+    ] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
-        assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap_err()["code"], "invalid");
+        assert_eq!(
+            fixture
+                .call("generate_documents", generate(&accepted, true))
+                .unwrap_err()["code"],
+            "invalid"
+        );
         saved = assert_rejected_generation(&fixture, &saved, lifecycle, outcome);
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
     #[cfg(windows)]
     {
         let gate = Gate::new(&fixture.config, Phase::Accepting);
-        let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+        let generation = pending(
+            &fixture.window,
+            "generate_documents",
+            generate(&accepted, true),
+        );
         gate.wait();
         let locked = lock_frozen_snapshot(&fixture.config);
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+        assert_eq!(
+            fixture
+                .call("generate_documents_direct", direct())
+                .unwrap_err()["code"],
+            "conflict"
+        );
         gate.open();
-        assert_eq!(generation.join().unwrap().unwrap_err()["code"], "unavailable");
+        assert_eq!(
+            generation.join().unwrap().unwrap_err()["code"],
+            "unavailable"
+        );
         drop(locked);
         saved = assert_rejected_generation(&fixture, &saved, "failed", "cleanup_failed");
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
     // A genuine database error after generation must retain the saved content and free only this owner.
     database.sql("CREATE FUNCTION reject_test_document() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'PRIVATE database detail'; END $$; CREATE TRIGGER reject_test_document BEFORE INSERT ON generated_documents FOR EACH ROW EXECUTE FUNCTION reject_test_document()");
     let mut transaction = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *transaction)).unwrap();
-    let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *transaction),
+    )
+    .unwrap();
+    let generation = pending(
+        &fixture.window,
+        "generate_documents",
+        generate(&accepted, true),
+    );
     database.wait_for_blocked_write();
-    assert_eq!(fixture.call("cancel_active_evaluation", json!({})).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture
+            .call("cancel_active_evaluation", json!({}))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", direct())
+            .unwrap_err()["code"],
+        "conflict"
+    );
     tauri::async_runtime::block_on(transaction.commit()).unwrap();
     let error = generation.join().unwrap().unwrap_err();
     assert_eq!(error["code"], "unavailable");
     assert!(!error.to_string().contains("PRIVATE"));
     assert_rejected_generation(&fixture, &saved, "failed", "persistence_failed");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
     database.sql("DROP TRIGGER reject_test_document ON generated_documents; DROP FUNCTION reject_test_document()");
-    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(
+        fixture
+            .call("generate_documents", generate(&accepted, true))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
 fn postgres_report_change_queued_before_acceptance_rejects_initial_generation() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
-    let generation = pending(&fixture.window, "generate_documents", json!({"request": {
-        "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
-    }}));
+    let generation = pending(
+        &fixture.window,
+        "generate_documents",
+        json!({"request": {
+            "evaluationId": accepted["id"], "kinds": ["cv", "cover_letter"], "replaceExisting": false,
+        }}),
+    );
     gate.wait();
     let mut lock = tauri::async_runtime::block_on(database.pool.begin()).unwrap();
-    tauri::async_runtime::block_on(sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
-        .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap()).execute(&mut *lock)).unwrap();
+    tauri::async_runtime::block_on(
+        sqlx::query("SELECT id FROM evaluations WHERE id = $1 FOR UPDATE")
+            .bind(accepted["id"].as_str().unwrap().parse::<i64>().unwrap())
+            .execute(&mut *lock),
+    )
+    .unwrap();
     // Queue recalculation first, then let generation wait behind it. Its locking
     // statement starts before the new report commits; the comparison must not.
-    let recalculation = pending(&fixture.window, "recalculate_evaluation", recalculate(&accepted,
-        json!([{"criterionIndex": 0, "verdict": "have"}])));
+    let recalculation = pending(
+        &fixture.window,
+        "recalculate_evaluation",
+        recalculate(&accepted, json!([{"criterionIndex": 0, "verdict": "have"}])),
+    );
     database.wait_for_blocked_write();
     gate.open();
     database.wait_for_blocked_writes(2);
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap_err()["code"], "conflict");
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", direct())
+            .unwrap_err()["code"],
+        "conflict"
+    );
     tauri::async_runtime::block_on(lock.commit()).unwrap();
     let recalculated = recalculation.join().unwrap().unwrap();
     assert_eq!(generation.join().unwrap().unwrap_err()["code"], "conflict");
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     assert_eq!(loaded["documents"], json!([]));
     assert_eq!(loaded["acceptedReport"], recalculated["acceptedReport"]);
     assert_eq!(loaded["reportRunId"], recalculated["reportRunId"]);
-    assert_eq!(&loaded["runs"].as_array().unwrap()[..2], recalculated["runs"].as_array().unwrap());
+    assert_eq!(
+        &loaded["runs"].as_array().unwrap()[..2],
+        recalculated["runs"].as_array().unwrap()
+    );
     assert_eq!(loaded["runs"].as_array().unwrap().len(), 3);
     assert_eq!(loaded["runs"][2]["lifecycle"], "failed");
     assert_eq!(loaded["runs"][2]["priorRunId"], accepted["reportRunId"]);
-    let documents = fixture.call("generate_documents", generate(&recalculated, false)).unwrap();
-    let recovered = fixture.call("retry_evaluation", retry(&recalculated)).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&recalculated, false))
+        .unwrap();
+    let recovered = fixture
+        .call("retry_evaluation", retry(&recalculated))
+        .unwrap();
     assert_eq!(documents[0]["generationRunId"], recovered["runs"][3]["id"]);
-    assert_eq!(recovered["runs"][3]["priorRunId"], recalculated["reportRunId"]);
+    assert_eq!(
+        recovered["runs"][3]["priorRunId"],
+        recalculated["reportRunId"]
+    );
 }
 
 #[test]
 fn postgres_lost_commit_acknowledgement_does_not_invent_a_failed_generation() {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# Saved before lost acknowledgement"})).unwrap();
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved before lost acknowledgement"}),
+        )
+        .unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     let original = fixture.config.clone();
-    let password = secrets::get(&secrets::database(&original)).unwrap().unwrap();
+    let password = secrets::get(&secrets::database(&original))
+        .unwrap()
+        .unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let drop_ack = armed.clone();
     // A loopback wire proxy forwards the real database, but drops one COMMIT
@@ -1737,88 +3085,200 @@ fn postgres_lost_commit_acknowledgement_does_not_invent_a_failed_generation() {
         (port, task)
     });
     struct Proxy(tokio::task::JoinHandle<()>);
-    impl Drop for Proxy { fn drop(&mut self) { self.0.abort(); } }
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let _proxy = Proxy(proxy);
     fixture.config.db_port = port;
     secrets::set(&secrets::database(&fixture.config), &password).unwrap();
     fixture.save_config();
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
-    let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+    let generation = pending(
+        &fixture.window,
+        "generate_documents",
+        generate(&accepted, true),
+    );
     gate.wait();
     armed.store(true, Ordering::SeqCst);
     gate.open();
-    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "unavailable");
-    assert!(!armed.load(Ordering::SeqCst), "the proxy must actually drop a committed acknowledgement");
+    assert_eq!(
+        generation.join().unwrap().unwrap_err()["code"],
+        "unavailable"
+    );
+    assert!(
+        !armed.load(Ordering::SeqCst),
+        "the proxy must actually drop a committed acknowledgement"
+    );
     fixture.config = original;
     fixture.save_config();
-    let loaded = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
-    assert_eq!(loaded["runs"].as_array().unwrap().len(), before["runs"].as_array().unwrap().len() + 1,
-        "an unknown acknowledgement must not invent a second, failed terminal Run");
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    assert_eq!(
+        loaded["runs"].as_array().unwrap().len(),
+        before["runs"].as_array().unwrap().len() + 1,
+        "an unknown acknowledgement must not invent a second, failed terminal Run"
+    );
     let completed = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(completed["lifecycle"], "completed");
     assert_eq!(loaded["documents"][0]["generationRunId"], completed["id"]);
-    assert_ne!(loaded["documents"][0]["generatedContent"], before["documents"][0]["generatedContent"]);
-    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
+    assert_ne!(
+        loaded["documents"][0]["generatedContent"],
+        before["documents"][0]["generatedContent"]
+    );
+    assert_eq!(
+        fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"],
+        "accepted"
+    );
 }
 
 #[test]
 fn postgres_generation_outage_returns_no_acceptance_or_retained_history_claim() {
     let mut fixture = Fixture::new();
-    let Some(database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let accepted = fixture.call("start_evaluation", submit()).unwrap();
-    let documents = fixture.call("generate_documents", generate(&accepted, false)).unwrap();
-    fixture.call("save_generated_document", json!({"evaluationId": accepted["id"],
-        "documentId": documents[0]["id"], "content": "# Saved before outage"})).unwrap();
-    let before = fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap();
+    let documents = fixture
+        .call("generate_documents", generate(&accepted, false))
+        .unwrap();
+    fixture
+        .call(
+            "save_generated_document",
+            json!({"evaluationId": accepted["id"],
+        "documentId": documents[0]["id"], "content": "# Saved before outage"}),
+        )
+        .unwrap();
+    let before = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
     for mode in ["success", "documents_provider_error"] {
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", mode);
         let gate = Gate::new(&fixture.config, Phase::OutputReady);
-        let generation = pending(&fixture.window, "generate_documents", generate(&accepted, true));
+        let generation = pending(
+            &fixture.window,
+            "generate_documents",
+            generate(&accepted, true),
+        );
         gate.wait();
         // Deny reconnects and terminate ONLY this disposable database's clients.
         tauri::async_runtime::block_on(async {
-            sqlx::query(&format!("ALTER DATABASE \"{}\" ALLOW_CONNECTIONS false", database.name))
-                .execute(&database.admin).await.unwrap();
-            sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
-                .bind(&database.name).execute(&database.admin).await.unwrap();
+            sqlx::query(&format!(
+                "ALTER DATABASE \"{}\" ALLOW_CONNECTIONS false",
+                database.name
+            ))
+            .execute(&database.admin)
+            .await
+            .unwrap();
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            )
+            .bind(&database.name)
+            .execute(&database.admin)
+            .await
+            .unwrap();
         });
         gate.open();
         let error = generation.join().unwrap().unwrap_err();
-        assert_eq!(error, json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."}));
-        tauri::async_runtime::block_on(sqlx::query(&format!("ALTER DATABASE \"{}\" ALLOW_CONNECTIONS true", database.name))
-            .execute(&database.admin)).unwrap();
-        assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap(), before);
+        assert_eq!(
+            error,
+            json!({"code": "unavailable", "message": "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry."})
+        );
+        tauri::async_runtime::block_on(
+            sqlx::query(&format!(
+                "ALTER DATABASE \"{}\" ALLOW_CONNECTIONS true",
+                database.name
+            ))
+            .execute(&database.admin),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture
+                .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+                .unwrap(),
+            before
+        );
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
-        assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
+        assert_eq!(
+            fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+            "cv"
+        );
     }
-    assert_eq!(fixture.call("generate_documents", generate(&accepted, true)).unwrap()[0]["kind"], "cv");
-    assert_eq!(fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"], "accepted");
+    assert_eq!(
+        fixture
+            .call("generate_documents", generate(&accepted, true))
+            .unwrap()[0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        fixture.call("retry_evaluation", retry(&accepted)).unwrap()["lifecycle"],
+        "accepted"
+    );
 }
 
 #[test]
 fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     let mut fixture = Fixture::new();
-    let Some(_database) = TestDatabase::new(&mut fixture) else { return; };
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
     let connected = fixture.config.clone();
     let durable = fixture.call("start_evaluation", submit()).unwrap();
-    fixture.call("remember_qualification", json!({"statement": "Rust systems experience", "verdict": "have"})).unwrap();
-    let remembered = fixture.call("list_remembered_qualifications", json!({})).unwrap();
+    fixture
+        .call(
+            "remember_qualification",
+            json!({"statement": "Rust systems experience", "verdict": "have"}),
+        )
+        .unwrap();
+    let remembered = fixture
+        .call("list_remembered_qualifications", json!({}))
+        .unwrap();
     fixture.config.db_port = 1;
     fixture.save_config();
     let session = fixture.call("start_evaluation", submit()).unwrap();
     assert!(session["id"].as_str().unwrap().starts_with("session-"));
-    assert_eq!(session["acceptedReport"]["score"], 0, "fallback must not reuse durable qualifications");
-    let accepted = fixture.call("recalculate_evaluation", recalculate(&session,
-        json!([{"criterionIndex": 0, "verdict": "partially_have"}]))).unwrap();
+    assert_eq!(
+        session["acceptedReport"]["score"], 0,
+        "fallback must not reuse durable qualifications"
+    );
+    let accepted = fixture
+        .call(
+            "recalculate_evaluation",
+            recalculate(
+                &session,
+                json!([{"criterionIndex": 0, "verdict": "partially_have"}]),
+            ),
+        )
+        .unwrap();
     assert_eq!(accepted["acceptedReport"]["score"], 50);
-    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), json!([]));
-    assert_eq!(fixture.call("list_evaluations", json!({})).unwrap(), json!([]));
-    assert_eq!(fixture.call("start_evaluation", submit()).unwrap()["acceptedReport"]["score"], 0,
-        "Session Confirmations must not become reusable qualifications");
+    assert_eq!(
+        fixture
+            .call("list_remembered_qualifications", json!({}))
+            .unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        fixture.call("list_evaluations", json!({})).unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        fixture.call("start_evaluation", submit()).unwrap()["acceptedReport"]["score"],
+        0,
+        "Session Confirmations must not become reusable qualifications"
+    );
     let disk = session_tests::disk(fixture._root.path());
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    assert_eq!(session_tests::disk(fixture._root.path()), disk, "direct drafts and Session data stay off disk");
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        session_tests::disk(fixture._root.path()),
+        disk,
+        "direct drafts and Session data stay off disk"
+    );
     fixture.take_events();
     let gate = Gate::new(&fixture.config, Phase::OutputReady);
     let operation = pending(&fixture.window, "retry_evaluation", retry(&accepted));
@@ -1827,23 +3287,74 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
     fixture.save_config();
     // The production readiness command discards Session work while retry is in flight.
     let checks = fixture.call("run_diagnostics", json!({})).unwrap();
-    assert!(checks.as_array().unwrap().iter().any(|check| check["id"] == "migrations" && check["status"] == "ready"));
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
+    assert!(checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "migrations" && check["status"] == "ready"));
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap_err()["code"],
+        "not_found"
+    );
     let history = fixture.call("list_evaluations", json!({})).unwrap();
-    assert_eq!(history.as_array().unwrap().len(), 1, "Session work must not migrate on connect");
+    assert_eq!(
+        history.as_array().unwrap().len(),
+        1,
+        "Session work must not migrate on connect"
+    );
     assert_eq!(history[0]["id"], durable["id"]);
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": durable["id"]})).unwrap(), durable);
-    assert_eq!(fixture.call("list_remembered_qualifications", json!({})).unwrap(), remembered);
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": durable["id"]}))
+            .unwrap(),
+        durable
+    );
+    assert_eq!(
+        fixture
+            .call("list_remembered_qualifications", json!({}))
+            .unwrap(),
+        remembered
+    );
     gate.open();
     assert_eq!(operation.join().unwrap().unwrap_err()["code"], "not_found");
-    assert!(fixture.take_events().iter().all(|event| event["type"] != "finished"),
-        "a discarded Session cannot announce a retained terminal result");
-    assert_eq!(fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"], "cv");
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": durable["id"]})).unwrap(), durable);
+    assert!(
+        fixture
+            .take_events()
+            .iter()
+            .all(|event| event["type"] != "finished"),
+        "a discarded Session cannot announce a retained terminal result"
+    );
+    assert_eq!(
+        fixture.call("generate_documents_direct", direct()).unwrap()[0]["kind"],
+        "cv"
+    );
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": durable["id"]}))
+            .unwrap(),
+        durable
+    );
     fixture.config.db_port = 1;
     fixture.save_config();
-    assert_eq!(fixture.call("load_evaluation", json!({"evaluation_id": accepted["id"]})).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("recalculate_evaluation", recalculate(&accepted,
-        json!([{"criterionIndex": 0, "verdict": "have"}]))).unwrap_err()["code"], "not_found");
-    assert_eq!(fixture.call("start_evaluation", submit()).unwrap()["lifecycle"], "accepted");
+    assert_eq!(
+        fixture
+            .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture
+            .call(
+                "recalculate_evaluation",
+                recalculate(&accepted, json!([{"criterionIndex": 0, "verdict": "have"}]))
+            )
+            .unwrap_err()["code"],
+        "not_found"
+    );
+    assert_eq!(
+        fixture.call("start_evaluation", submit()).unwrap()["lifecycle"],
+        "accepted"
+    );
 }

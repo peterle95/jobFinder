@@ -118,9 +118,7 @@ impl<'a> CommandStore<'a> {
 
     pub async fn load(&self, id: &str) -> Result<Evaluation, StorageError> {
         match self {
-            Self::Postgres(pool) if !is_session_id(id) => {
-                storage::load_evaluation(pool, id).await
-            }
+            Self::Postgres(pool) if !is_session_id(id) => storage::load_evaluation(pool, id).await,
             Self::Session(session) => session
                 .0
                 .lock()
@@ -183,7 +181,11 @@ impl<'a> CommandStore<'a> {
         let mut data = session.0.lock().unwrap();
         let evaluation = data.evaluations.get(id).ok_or_else(expired)?;
         let prepared = storage::prepare_recalculation(evaluation, prior_id, confirmations)?;
-        append_session(&mut data, prepared.request, Some(("accepted", Some(prepared.report))))?;
+        append_session(
+            &mut data,
+            prepared.request,
+            Some(("accepted", Some(prepared.report))),
+        )?;
         Ok(data.evaluations[id].clone())
     }
 }
@@ -202,11 +204,12 @@ fn append_session(
         .evaluations
         .get_mut(&request.evaluation_id)
         .ok_or_else(expired)?;
-    if request
-        .prior_run_id
-        .as_ref()
-        .is_some_and(|id| !evaluation.runs.iter().any(|r| &r.id == id && r.purpose == "evaluation"))
-    {
+    if request.prior_run_id.as_ref().is_some_and(|id| {
+        !evaluation
+            .runs
+            .iter()
+            .any(|r| &r.id == id && r.purpose == "evaluation")
+    }) {
         return Err(error(
             "conflict",
             "The prior Run does not belong to this Evaluation.",

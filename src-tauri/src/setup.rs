@@ -1,11 +1,13 @@
+use crate::provider::{default_decision_endpoint, default_decision_provider, Transport};
+#[cfg(test)]
+pub(crate) use crate::provider::{
+    provider_privacy, DECISION_ENDPOINT_CLEF, DECISION_ENDPOINT_GEMINI, DECISION_ENDPOINT_JEV,
+    DECISION_ENDPOINT_LAYA, DECISION_ENDPOINT_LOCAL, DECISION_PROVIDER_CLEF,
+    DECISION_PROVIDER_CLEF_OMNI, DECISION_PROVIDER_GEMINI, DECISION_PROVIDER_JEV,
+    DECISION_PROVIDER_LAYA, DECISION_PROVIDER_LOCAL,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgConnectOptions, Connection, Executor, PgConnection};
-#[cfg(test)]
-pub(crate) use crate::provider::{DECISION_PROVIDER_JEV, DECISION_ENDPOINT_JEV,
-    DECISION_PROVIDER_CLEF, DECISION_ENDPOINT_CLEF, DECISION_PROVIDER_CLEF_OMNI,
-    DECISION_PROVIDER_GEMINI, DECISION_ENDPOINT_GEMINI,
-    DECISION_PROVIDER_LAYA, DECISION_ENDPOINT_LAYA, DECISION_PROVIDER_LOCAL, DECISION_ENDPOINT_LOCAL, provider_privacy};
-use crate::provider::{default_decision_provider, default_decision_endpoint, Transport};
 use std::{
     fs,
     io::{Read, Write},
@@ -41,7 +43,9 @@ pub struct Config {
     pub community_consent_endpoint: Option<String>,
 }
 
-fn legacy_version() -> u8 { 1 }
+fn legacy_version() -> u8 {
+    1
+}
 
 #[derive(Debug, Serialize)]
 pub struct Diagnostic {
@@ -188,22 +192,22 @@ fn normalize(
     }
     for persistence in [storage, webview_storage] {
         let destination = resolved_destination(persistence).map_err(|_| config_error("unavailable", "Cannot resolve an app persistence folder. Check configuration and WebView2 folder permissions and restart jobFinder."))?;
-        if [&repository, &working]
+        if [&repository, &working].iter().any(|source| {
+            let default_working = persistence == storage
+                && same_path(source, &working)
+                && same_path(&working, &destination.join("working"));
+            !default_working
+                && (path_within(&destination, source) || path_within(source, &destination))
+        }) || sources
             .iter()
-            .any(|source| {
-                let default_working = persistence == storage && same_path(source, &working)
-                    && same_path(&working, &destination.join("working"));
-                !default_working && (path_within(&destination, source) || path_within(source, &destination))
-            })
-            || sources
-                .iter()
-                .any(|source| path_within(source, &destination))
+            .any(|source| path_within(source, &destination))
         {
             return Err(config_error("invalid", "Configured directories must not overlap the app configuration or WebView2 data folders. Choose separate source and working directories; settings were not saved."));
         }
     }
     validate_database(config)?;
-    let transport = Transport::from_config(config).validated()
+    let transport = Transport::from_config(config)
+        .validated()
         .map_err(|error| config_error("invalid", error.message))?;
     let mut normalized = config.clone();
     normalized.decision_provider = transport.provider;
@@ -237,7 +241,9 @@ pub(crate) fn display_path(path: &Path) -> String {
 }
 
 fn validate_database(config: &Config) -> Result<(), Diagnostic> {
-    if !matches!(config.schema_version, 1 | 2) || (config.schema_version == 2 && !config.password_env.is_empty()) {
+    if !matches!(config.schema_version, 1 | 2)
+        || (config.schema_version == 2 && !config.password_env.is_empty())
+    {
         return Err(config_error("invalid", "Unsupported configuration version or legacy credential field. Use the OS credential manager setup."));
     }
     if !matches!(config.db_host.as_str(), "127.0.0.1" | "::1" | "localhost") || config.db_port == 0
@@ -274,8 +280,10 @@ impl Store {
             repository: String::new(),
             working_directory: display_path(&self.directory.join("working")),
             career_material_paths: Vec::new(),
-            db_host: "127.0.0.1".into(), db_port: 5432,
-            db_name: "jobfinder".into(), db_user: "jobfinder".into(),
+            db_host: "127.0.0.1".into(),
+            db_port: 5432,
+            db_name: "jobfinder".into(),
+            db_user: "jobfinder".into(),
             password_env: String::new(),
             decision_provider: default_decision_provider(),
             decision_endpoint: default_decision_endpoint(),
@@ -339,8 +347,15 @@ impl Store {
                     Ok(_) => Ok(()),
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         let metadata = fs::symlink_metadata(&backup)?;
-                        if metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == bytes.len() as u64 && fs::read(backup)? == bytes { Ok(()) }
-                        else { Err(std::io::ErrorKind::AlreadyExists.into()) }
+                        if metadata.is_file()
+                            && !metadata.file_type().is_symlink()
+                            && metadata.len() == bytes.len() as u64
+                            && fs::read(backup)? == bytes
+                        {
+                            Ok(())
+                        } else {
+                            Err(std::io::ErrorKind::AlreadyExists.into())
+                        }
                     }
                     Err(error) => Err(error.error),
                 }
@@ -359,22 +374,48 @@ impl Store {
             );
         };
         let mut candidate = config.clone();
-        if candidate.working_directory.is_empty() { candidate.working_directory = self.defaults().working_directory; }
-        let default_working = self.directory.join("working");
-        if same_path(Path::new(&candidate.working_directory), &default_working) && !default_working.exists() {
-            // Validate the source boundary against the destination before creating anything.
-            let destination = match resolved_destination(&default_working) { Ok(path) => path, Err(_) => return config_error("unavailable", "Cannot resolve the default working directory.") };
-            let repository = match directory(&candidate.repository) { Ok(path) => path, Err(error) => return error };
-            if path_within(&destination, &repository) || path_within(&repository, &destination) {
-                return config_error("invalid", "The repository must not overlap the default working directory.");
-            }
-            if fs::create_dir_all(&default_working).is_err() { return config_error("unavailable", "Cannot create the default working directory in app-data."); }
+        if candidate.working_directory.is_empty() {
+            candidate.working_directory = self.defaults().working_directory;
         }
-        let mut config = match normalize(&candidate, &self.directory, &self.webview_directory, true) {
+        let default_working = self.directory.join("working");
+        if same_path(Path::new(&candidate.working_directory), &default_working)
+            && !default_working.exists()
+        {
+            // Validate the source boundary against the destination before creating anything.
+            let destination = match resolved_destination(&default_working) {
+                Ok(path) => path,
+                Err(_) => {
+                    return config_error(
+                        "unavailable",
+                        "Cannot resolve the default working directory.",
+                    )
+                }
+            };
+            let repository = match directory(&candidate.repository) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            if path_within(&destination, &repository) || path_within(&repository, &destination) {
+                return config_error(
+                    "invalid",
+                    "The repository must not overlap the default working directory.",
+                );
+            }
+            if fs::create_dir_all(&default_working).is_err() {
+                return config_error(
+                    "unavailable",
+                    "Cannot create the default working directory in app-data.",
+                );
+            }
+        }
+        let mut config = match normalize(&candidate, &self.directory, &self.webview_directory, true)
+        {
             Ok(config) => config,
             Err(error) => return error,
         };
-        if let Err(error) = migrate_credentials(&mut config) { return error; }
+        if let Err(error) = migrate_credentials(&mut config) {
+            return error;
+        }
         let result = self.write(&config);
         match result {
             Ok(()) => config_error("ready", "Settings saved atomically outside configured directories. Checks use these saved settings."),
@@ -383,33 +424,38 @@ impl Store {
     }
 
     fn write(&self, config: &Config) -> std::io::Result<()> {
-            let bytes = serde_json::to_vec_pretty(&config)?;
-            if bytes.len() > 16_384 {
-                return Err(std::io::ErrorKind::InvalidInput.into());
-            }
-            fs::create_dir_all(&self.directory)?;
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(self.directory.join("config.json"))?;
-            Ok(())
+        let bytes = serde_json::to_vec_pretty(&config)?;
+        if bytes.len() > 16_384 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        fs::create_dir_all(&self.directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(self.directory.join("config.json"))?;
+        Ok(())
     }
 }
 
 fn migrate_credentials(config: &mut Config) -> Result<(), Diagnostic> {
     if config.schema_version == 1 {
         let password = legacy_password(config)?;
-        crate::secrets::set(&crate::secrets::database(config), &password).map_err(|_| secret_error())?;
+        crate::secrets::set(&crate::secrets::database(config), &password)
+            .map_err(|_| secret_error())?;
         config.password_env.clear();
         config.schema_version = 2;
     }
     Ok(())
 }
 
-fn secret_error() -> Diagnostic { diagnostic("postgres", "unavailable", "The OS credential manager is unavailable. Unlock it and retry; secrets are never saved in config.json.") }
+fn secret_error() -> Diagnostic {
+    diagnostic("postgres", "unavailable", "The OS credential manager is unavailable. Unlock it and retry; secrets are never saved in config.json.")
+}
 
 fn legacy_password(config: &Config) -> Result<String, Diagnostic> {
-    if config.password_env.is_empty() { return Ok(String::new()); }
+    if config.password_env.is_empty() {
+        return Ok(String::new());
+    }
     std::env::var(&config.password_env).ok().filter(|value| !value.is_empty()).ok_or_else(|| diagnostic("postgres", "missing", "The legacy password environment variable is missing. Restore it and restart once to migrate it into the OS credential manager."))
 }
 
@@ -445,12 +491,25 @@ pub async fn provision(config: &Config, user: &str, password: &str) -> Diagnosti
     use sqlx::ConnectOptions;
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let Ok(_guard) = LOCK.try_lock() else {
-        return diagnostic("postgres", "unavailable", "Database provisioning is already running. Wait and retry.");
+        return diagnostic(
+            "postgres",
+            "unavailable",
+            "Database provisioning is already running. Wait and retry.",
+        );
     };
-    if validate_database(config).is_err() || config.schema_version != 2
-        || user.is_empty() || user.len() > 63 || password.len() > 4096
-        || config.db_user == user || matches!(config.db_user.as_str(), "postgres" | "pg_signal_backend") {
-        return diagnostic("postgres", "invalid", "Use a separate administrator and a dedicated non-administrator application role.");
+    if validate_database(config).is_err()
+        || config.schema_version != 2
+        || user.is_empty()
+        || user.len() > 63
+        || password.len() > 4096
+        || config.db_user == user
+        || matches!(config.db_user.as_str(), "postgres" | "pg_signal_backend")
+    {
+        return diagnostic(
+            "postgres",
+            "invalid",
+            "Use a separate administrator and a dedicated non-administrator application role.",
+        );
     }
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let account = crate::secrets::database(config);

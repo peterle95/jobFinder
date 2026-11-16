@@ -1,8 +1,8 @@
 //! Frozen document execution for saved Evaluations and ephemeral direct drafts.
 //! Callers own input capture/storage and retain their operation guard through persistence.
-use crate::{active_operation::Operation, opencode, setup::Config, sources, storage};
 #[cfg(test)]
 use crate::operation_tests;
+use crate::{active_operation::Operation, opencode, setup::Config, sources, storage};
 
 pub(crate) enum Origin<'a> {
     Evaluation {
@@ -16,7 +16,14 @@ pub(crate) enum Origin<'a> {
     },
 }
 
-enum Failure { WorkingDirectory, Request, Cancelled, OpenCode, Provider, Output }
+enum Failure {
+    WorkingDirectory,
+    Request,
+    Cancelled,
+    OpenCode,
+    Provider,
+    Output,
+}
 
 impl Origin<'_> {
     fn error(&self, failure: Failure) -> storage::StorageError {
@@ -42,7 +49,10 @@ impl Origin<'_> {
 pub(crate) async fn check_readiness() -> Result<(), storage::StorageError> {
     let diagnostic = opencode::diagnostic().await;
     if diagnostic.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: diagnostic.message });
+        return Err(storage::StorageError {
+            code: "opencode_unavailable",
+            message: diagnostic.message,
+        });
     }
     Ok(())
 }
@@ -57,12 +67,32 @@ pub(crate) async fn execute(
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
     let (posting, report, snapshots, prefix): (_, _, Vec<(&str, &[u8])>, _) = match &origin {
-        Origin::Evaluation { posting, report, snapshots } => (*posting, Some(*report),
-            snapshots.iter().map(|s| (s.source_path.as_str(), s.content.as_slice())).collect(), "jobfinder-frozen-documents-"),
-        Origin::Direct { posting, snapshots } => (*posting, None,
-            snapshots.iter().map(|s| (s.source_path.as_str(), s.content.as_slice())).collect(), "jobfinder-direct-documents-"),
+        Origin::Evaluation {
+            posting,
+            report,
+            snapshots,
+        } => (
+            *posting,
+            Some(*report),
+            snapshots
+                .iter()
+                .map(|s| (s.source_path.as_str(), s.content.as_slice()))
+                .collect(),
+            "jobfinder-frozen-documents-",
+        ),
+        Origin::Direct { posting, snapshots } => (
+            *posting,
+            None,
+            snapshots
+                .iter()
+                .map(|s| (s.source_path.as_str(), s.content.as_slice()))
+                .collect(),
+            "jobfinder-direct-documents-",
+        ),
     };
-    let temporary = tempfile::Builder::new().prefix(prefix).tempdir_in(&config.working_directory)
+    let temporary = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(&config.working_directory)
         .map_err(|_| origin.error(Failure::WorkingDirectory))?;
     let mapping = materialize(temporary.path(), &snapshots)?;
     let directory = temporary.path().to_string_lossy();
@@ -73,32 +103,62 @@ pub(crate) async fn execute(
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
     let prompt_build_ms = started.elapsed().as_millis() as i64;
     let model_started = std::time::Instant::now();
-    let run_result = opencode::run_trusted(config, &prompt, None, identities, Some(operation.cancellation()), |_| {}).await;
+    let run_result = opencode::run_trusted(
+        config,
+        &prompt,
+        None,
+        identities,
+        Some(operation.cancellation()),
+        |_| {},
+    )
+    .await;
     let model_run_ms = model_started.elapsed().as_millis() as i64;
     #[cfg(test)]
     operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
     let completed_without_cancellation = operation.begin_acceptance();
     #[cfg(test)]
     operation_tests::pause(config, operation_tests::Phase::Accepting).await;
-    let cleanup = temporary.close().map_err(|_| origin.error(Failure::WorkingDirectory));
+    let cleanup = temporary
+        .close()
+        .map_err(|_| origin.error(Failure::WorkingDirectory));
     // Adapter request rejection occurs before execution, so it fabricates no Run.
     let output = run_result.map_err(|_| origin.error(Failure::Request))?;
     let normalization_started = std::time::Instant::now();
-    let valid = output.lifecycle == "completed" && output.documents.as_ref().is_some_and(|documents|
-        documents.len() == kinds.len() && documents.iter().all(|document| kinds.contains(&document.kind)));
-    let documents = output.documents.unwrap_or_default().into_iter().map(|document| storage::GeneratedDocumentInput {
-        kind: document.kind, content: document.content,
-    }).collect();
+    let valid = output.lifecycle == "completed"
+        && output.documents.as_ref().is_some_and(|documents| {
+            documents.len() == kinds.len()
+                && documents
+                    .iter()
+                    .all(|document| kinds.contains(&document.kind))
+        });
+    let documents = output
+        .documents
+        .unwrap_or_default()
+        .into_iter()
+        .map(|document| storage::GeneratedDocumentInput {
+            kind: document.kind,
+            content: document.content,
+        })
+        .collect();
     let mut attempt = storage::GenerationAttempt {
-        result: Ok(documents), lifecycle: "completed", prompt,
+        result: Ok(documents),
+        lifecycle: "completed",
+        prompt,
         model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
         effort: output.effort.unwrap_or_else(|| "inherited".into()),
-        diagnostics: output.diagnostics.into_iter().map(|diagnostic| storage::DiagnosticInput {
-            kind: diagnostic.stream.into(), content: diagnostic.content,
-        }).collect(),
+        diagnostics: output
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| storage::DiagnosticInput {
+                kind: diagnostic.stream.into(),
+                content: diagnostic.content,
+            })
+            .collect(),
         duration_ms: 0,
         stage_timings: storage::StageTimings {
-            prompt_build_ms, model_run_ms, normalization_ms: 0,
+            prompt_build_ms,
+            model_run_ms,
+            normalization_ms: 0,
             persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
         },
     };
@@ -109,8 +169,16 @@ pub(crate) async fn execute(
     } else if output.outcome == "provider_error" {
         attempt.reject("failed", output.outcome, origin.error(Failure::Provider));
     } else if !valid {
-        let lifecycle = if output.lifecycle == "incomplete" { "incomplete" } else { "failed" };
-        let outcome = if output.outcome == "completed" { "invalid_documents" } else { output.outcome };
+        let lifecycle = if output.lifecycle == "incomplete" {
+            "incomplete"
+        } else {
+            "failed"
+        };
+        let outcome = if output.outcome == "completed" {
+            "invalid_documents"
+        } else {
+            output.outcome
+        };
         attempt.reject(lifecycle, outcome, origin.error(Failure::Output));
     }
     if let Err(error) = cleanup {

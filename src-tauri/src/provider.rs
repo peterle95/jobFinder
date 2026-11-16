@@ -7,7 +7,8 @@ use std::time::Duration;
 pub const DECISION_PROVIDER_JEV: &str = "jev";
 pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
 pub const DECISION_PROVIDER_GEMINI: &str = "gemini";
-pub const DECISION_ENDPOINT_GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+pub const DECISION_ENDPOINT_GEMINI: &str =
+    "https://generativelanguage.googleapis.com/v1beta/decisions";
 pub const DECISION_MODEL_GEMINI: &str = "gemini-decision-1";
 pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
 pub const DECISION_ENDPOINT_CLEF: &str =
@@ -20,8 +21,12 @@ pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemon
 pub const DECISION_PROVIDER_LOCAL: &str = "local";
 pub const DECISION_ENDPOINT_LOCAL: &str = "http://127.0.0.1:8080/v1/systemone";
 
-pub(crate) fn default_decision_provider() -> String { DECISION_PROVIDER_GEMINI.into() }
-pub(crate) fn default_decision_endpoint() -> String { DECISION_ENDPOINT_GEMINI.into() }
+pub(crate) fn default_decision_provider() -> String {
+    DECISION_PROVIDER_GEMINI.into()
+}
+pub(crate) fn default_decision_endpoint() -> String {
+    DECISION_ENDPOINT_GEMINI.into()
+}
 
 fn default_endpoint(provider: &str) -> &'static str {
     match provider {
@@ -52,9 +57,15 @@ pub(crate) struct PolicyError {
 
 impl PolicyError {
     pub(crate) fn diagnostic(&self, provider: &str) -> Diagnostic {
-        Diagnostic { id: provider_id(provider), status: match self.code {
-            "missing_key" => "missing", "unavailable" => "unavailable", _ => "invalid",
-        }, message: self.message }
+        Diagnostic {
+            id: provider_id(provider),
+            status: match self.code {
+                "missing_key" => "missing",
+                "unavailable" => "unavailable",
+                _ => "invalid",
+            },
+            message: self.message,
+        }
     }
 }
 
@@ -66,27 +77,51 @@ pub(crate) struct Prepared {
 
 impl Transport {
     pub fn jev() -> Self {
-        Self { provider: default_decision_provider(), endpoint: default_decision_endpoint(), community_consent_endpoint: None }
+        Self {
+            provider: default_decision_provider(),
+            endpoint: default_decision_endpoint(),
+            community_consent_endpoint: None,
+        }
     }
 
     pub fn from_config(config: &crate::setup::Config) -> Self {
-        Self { provider: config.decision_provider.clone(), endpoint: config.decision_endpoint.clone(),
-            community_consent_endpoint: config.community_consent_endpoint.clone() }.resolved()
+        Self {
+            provider: config.decision_provider.clone(),
+            endpoint: config.decision_endpoint.clone(),
+            community_consent_endpoint: config.community_consent_endpoint.clone(),
+        }
+        .resolved()
     }
 
     fn resolved(&self) -> Self {
-        let provider = if self.provider.trim().is_empty() { default_decision_provider() } else { self.provider.clone() };
-        let endpoint = if self.endpoint.trim().is_empty() || (provider == DECISION_PROVIDER_LOCAL && self.endpoint == "local") {
+        let provider = if self.provider.trim().is_empty() {
+            default_decision_provider()
+        } else {
+            self.provider.clone()
+        };
+        let endpoint = if self.endpoint.trim().is_empty()
+            || (provider == DECISION_PROVIDER_LOCAL && self.endpoint == "local")
+        {
             default_endpoint(&provider).into()
-        } else { self.endpoint.clone() };
-        Self { provider, endpoint, community_consent_endpoint: self.community_consent_endpoint.clone() }
+        } else {
+            self.endpoint.clone()
+        };
+        Self {
+            provider,
+            endpoint,
+            community_consent_endpoint: self.community_consent_endpoint.clone(),
+        }
     }
 
     /// Recheck even for direct native calls that bypass saved configuration.
     pub(crate) fn validated(&self) -> Result<Self, PolicyError> {
         let selected = self.resolved();
-        if selected.provider.len() > 64 || !selected.provider.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        if selected.provider.len() > 64
+            || !selected
+                .provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return Err(PolicyError { code: "invalid_request", message: "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)." });
         }
         if selected.provider == DECISION_PROVIDER_LOCAL && !is_local_endpoint(&selected.endpoint) {
@@ -95,8 +130,15 @@ impl Transport {
         if !is_safe_decision_endpoint(&selected.endpoint) {
             return Err(PolicyError { code: "invalid_request", message: "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost). Keep credentials in the OS store, not URL user information or credential query/fragment fields." });
         }
-        if !community_consent_valid(&selected.provider, &selected.endpoint, selected.community_consent_endpoint.as_deref()) {
-            return Err(PolicyError { code: "community_consent_required", message: COMMUNITY_CONSENT_MESSAGE });
+        if !community_consent_valid(
+            &selected.provider,
+            &selected.endpoint,
+            selected.community_consent_endpoint.as_deref(),
+        ) {
+            return Err(PolicyError {
+                code: "community_consent_required",
+                message: COMMUNITY_CONSENT_MESSAGE,
+            });
         }
         Ok(selected)
     }
@@ -105,7 +147,9 @@ impl Transport {
     /// The existing fake adapter skips external account/credential setup only.
     pub(crate) fn prepare(&self, fake: bool) -> Result<Prepared, PolicyError> {
         let transport = self.validated()?;
-        let key = if fake { String::new() } else {
+        let key = if fake {
+            String::new()
+        } else {
             if account_setup_required(&transport.endpoint) {
                 return Err(PolicyError { code: "provider_setup_required", message: "Replace ACCOUNT_ID in the Cloudflare endpoint with your account ID and save its API token in Settings before checking or evaluating." });
             }
@@ -116,18 +160,28 @@ impl Transport {
             .redirect(reqwest::redirect::Policy::none());
         if is_local_endpoint(&transport.endpoint) {
             // Never use environment proxies or external DNS for loopback.
-            builder = builder.no_proxy().resolve("localhost", "127.0.0.1:0".parse().unwrap());
+            builder = builder
+                .no_proxy()
+                .resolve("localhost", "127.0.0.1:0".parse().unwrap());
         }
         let client = builder.build().map_err(|_| PolicyError { code: "unavailable",
             message: "The bounded decision-engine transport could not be prepared. Check local resources and retry." })?;
-        Ok(Prepared { transport, key, client })
+        Ok(Prepared {
+            transport,
+            key,
+            client,
+        })
     }
 }
 
 fn account_setup_required(endpoint: &str) -> bool {
     url::Url::parse(endpoint).is_ok_and(|url| {
-        url.host_str().is_some_and(|host| host.trim_end_matches('.') == "api.cloudflare.com")
-            && url.path().split('/').any(|part| part.eq_ignore_ascii_case("ACCOUNT_ID"))
+        url.host_str()
+            .is_some_and(|host| host.trim_end_matches('.') == "api.cloudflare.com")
+            && url
+                .path()
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case("ACCOUNT_ID"))
     })
 }
 
@@ -148,8 +202,10 @@ fn resolve_key(provider: &str) -> Result<String, PolicyError> {
         // Community, local and custom endpoints carry no managed secret.
         _ => return Ok(String::new()),
     };
-    result.map_err(|_| credential_error(provider, "unavailable"))?
-        .filter(|key| !key.trim().is_empty()).ok_or_else(|| credential_error(provider, "missing_key"))
+    result
+        .map_err(|_| credential_error(provider, "unavailable"))?
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| credential_error(provider, "missing_key"))
 }
 
 fn credential_error(provider: &str, code: &'static str) -> PolicyError {
@@ -173,20 +229,39 @@ pub(crate) fn save_key(provider: &str, key: &str) -> Diagnostic {
         return if provider == DECISION_PROVIDER_LAYA {
             Diagnostic { id, status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." }
         } else {
-            Diagnostic { id, status: "invalid", message: "Choose a supported decision-engine Provider before saving its key." }
+            Diagnostic {
+                id,
+                status: "invalid",
+                message: "Choose a supported decision-engine Provider before saving its key.",
+            }
         };
     };
-    if key.trim().is_empty() || key.encode_utf16().count() > 1280 || key.chars().any(char::is_control) {
+    if key.trim().is_empty()
+        || key.encode_utf16().count() > 1280
+        || key.chars().any(char::is_control)
+    {
         return Diagnostic { id, status: "invalid", message: "Enter a nonempty decision-engine key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
     }
     match crate::secrets::set(account, key) {
-        Ok(()) => Diagnostic { id, status: "ready", message: "Decision-engine key saved in the OS credential manager." },
-        Err(()) => Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
+        Ok(()) => Diagnostic {
+            id,
+            status: "ready",
+            message: "Decision-engine key saved in the OS credential manager.",
+        },
+        Err(()) => Diagnostic {
+            id,
+            status: "unavailable",
+            message: "Unlock the OS credential manager and retry. The key was not saved to disk.",
+        },
     }
 }
 
 pub(crate) fn provider_id(provider: &str) -> &'static str {
-    let provider = if provider.trim().is_empty() { DECISION_PROVIDER_JEV } else { provider };
+    let provider = if provider.trim().is_empty() {
+        DECISION_PROVIDER_JEV
+    } else {
+        provider
+    };
     match provider {
         DECISION_PROVIDER_GEMINI => "gemini",
         DECISION_PROVIDER_JEV => "jev",
@@ -208,26 +283,41 @@ pub(crate) fn native_cloudflare_model(provider: &str) -> Option<&'static str> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Wire { SystemOne, Cloudflare(&'static str), Gemini }
+pub(crate) enum Wire {
+    SystemOne,
+    Cloudflare(&'static str),
+    Gemini,
+}
 
 /// Selected wire envelope. Gemini selects its own envelope by Provider because
 /// its endpoint has no account-specific placeholder; the native Workers AI route
 /// selects by path; compatible custom endpoints keep the System One contract.
 pub(crate) fn wire(provider: &str, endpoint: &str) -> Wire {
-    if provider == DECISION_PROVIDER_GEMINI { Wire::Gemini }
-    else if let Some(model) = wire_model(endpoint) { Wire::Cloudflare(model) }
-    else { Wire::SystemOne }
+    if provider == DECISION_PROVIDER_GEMINI {
+        Wire::Gemini
+    } else if let Some(model) = wire_model(endpoint) {
+        Wire::Cloudflare(model)
+    } else {
+        Wire::SystemOne
+    }
 }
 
 pub(crate) fn wire_model(endpoint: &str) -> Option<&'static str> {
-    url::Url::parse(endpoint).ok().and_then(|url|
-        ["clef-flash", "clef-omni"].into_iter().find(|model|
-            url.path().ends_with(&format!("/ai/run/@cf/cloudflare/{model}"))))
+    url::Url::parse(endpoint).ok().and_then(|url| {
+        ["clef-flash", "clef-omni"].into_iter().find(|model| {
+            url.path()
+                .ends_with(&format!("/ai/run/@cf/cloudflare/{model}"))
+        })
+    })
 }
 
 pub(crate) fn contains_credential(bytes: &[u8], key: &str) -> bool {
-    if key.is_empty() { return false; }
-    if bytes.windows(key.len()).any(|part| part == key.as_bytes()) { return true; }
+    if key.is_empty() {
+        return false;
+    }
+    if bytes.windows(key.len()).any(|part| part == key.as_bytes()) {
+        return true;
+    }
     // Inspect string tokens even when the surrounding JSON is malformed. A
     // missing brace must not make an escaped credential safe to retain.
     let mut position = 0;
@@ -245,7 +335,9 @@ pub(crate) fn contains_credential(bytes: &[u8], key: &str) -> bool {
             serde_json::from_slice::<String>(&token)
         };
         // Withhold undecodable quoted content rather than risk a secret echo.
-        if decoded.map_or(true, |value| value.contains(key)) { return true; }
+        if decoded.map_or(true, |value| value.contains(key)) {
+            return true;
+        }
         position = (end + 1).min(bytes.len());
     }
     false
@@ -254,8 +346,11 @@ pub(crate) fn contains_credential(bytes: &[u8], key: &str) -> bool {
 /// Keep normal raw diagnostics byte-identical; never retain an echoed secret,
 /// including JSON-escaped values. Withhold that body rather than rewrite it.
 pub(crate) fn redacted_response(bytes: Vec<u8>, key: &str) -> Vec<u8> {
-    if contains_credential(&bytes, key) { b"Provider response withheld: credential echo.".to_vec() }
-    else { bytes }
+    if contains_credential(&bytes, key) {
+        b"Provider response withheld: credential echo.".to_vec()
+    } else {
+        bytes
+    }
 }
 
 pub(crate) fn readiness_result(provider: &str, result: Result<(), &'static str>) -> Diagnostic {
@@ -296,38 +391,70 @@ pub(crate) fn readiness_result(provider: &str, result: Result<(), &'static str>)
 }
 
 fn community_consent_valid(provider: &str, endpoint: &str, consent: Option<&str>) -> bool {
-    let community_recipient = url::Url::parse(endpoint).is_ok_and(|url|
-        url.host_str().is_some_and(|host| host.trim_end_matches('.') == "api.laya.community"));
+    let community_recipient = url::Url::parse(endpoint).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host.trim_end_matches('.') == "api.laya.community")
+    });
     (provider != DECISION_PROVIDER_LAYA && !community_recipient)
         || (!endpoint.trim().is_empty() && consent == Some(endpoint))
 }
 
 pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            && parsed.username().is_empty() && parsed.password().is_none()
-            && parsed.host_str().is_some_and(|host| {
-                matches!(host.trim_start_matches('[').trim_end_matches(']'), "127.0.0.1" | "::1" | "localhost")
-            })
-    })
+    endpoint.len() <= 2048
+        && url::Url::parse(endpoint).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.host_str().is_some_and(|host| {
+                    matches!(
+                        host.trim_start_matches('[').trim_end_matches(']'),
+                        "127.0.0.1" | "::1" | "localhost"
+                    )
+                })
+        })
 }
 
 fn credential_fields(value: Option<&str>) -> bool {
-    value.is_some_and(|value| url::form_urlencoded::parse(value.as_bytes()).any(|(name, _)| {
-        matches!(name.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
-            "key" | "apikey" | "token" | "apitoken" | "accesstoken" | "refreshtoken" | "authtoken" | "bearertoken"
-            | "auth" | "authorization" | "password" | "passwd" | "pwd" | "secret" | "apisecret" | "clientsecret"
-            | "credential" | "credentials" | "sig" | "signature")
-    }))
+    value.is_some_and(|value| {
+        url::form_urlencoded::parse(value.as_bytes()).any(|(name, _)| {
+            matches!(
+                name.to_ascii_lowercase().replace(['-', '_'], "").as_str(),
+                "key"
+                    | "apikey"
+                    | "token"
+                    | "apitoken"
+                    | "accesstoken"
+                    | "refreshtoken"
+                    | "authtoken"
+                    | "bearertoken"
+                    | "auth"
+                    | "authorization"
+                    | "password"
+                    | "passwd"
+                    | "pwd"
+                    | "secret"
+                    | "apisecret"
+                    | "clientsecret"
+                    | "credential"
+                    | "credentials"
+                    | "sig"
+                    | "signature"
+            )
+        })
+    })
 }
 
 pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        parsed.host_str().is_some()
-            && parsed.username().is_empty() && parsed.password().is_none()
-            && !credential_fields(parsed.query()) && !credential_fields(parsed.fragment())
-            && (parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
-    })
+    endpoint.len() <= 2048
+        && url::Url::parse(endpoint).is_ok_and(|parsed| {
+            parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && !credential_fields(parsed.query())
+                && !credential_fields(parsed.fragment())
+                && (parsed.scheme() == "https"
+                    || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
+        })
 }
 
 /// Privacy line shown before a Provider is picked and alongside its Runs.
