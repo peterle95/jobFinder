@@ -193,6 +193,8 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .generated-documents { border-top: 1px solid #c7d5e7; margin-top: 24px; padding-top: 20px; }
 .generated-document { border-top: 1px solid #d5dfeb; margin-top: 18px; padding-top: 18px; }
 .generated-document textarea { min-height: 220px; font-family: ui-monospace, Consolas, monospace; }
+.document-generator { max-width: 320px; }
+.document-generator select { display: block; width: 100%; margin-top: 6px; border: 1px solid #8294ac; border-radius: 12px; background: #ffffffc9; padding: 10px 12px; font: inherit; font-weight: 400; }
 .document-replace { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
 .document-replace .history-notice { margin: 0; }
 .score-block { display: flex; align-items: center; gap: 20px; margin-bottom: 18px; }

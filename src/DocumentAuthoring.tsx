@@ -47,6 +47,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const [replacements, setReplacements] = useState<Record<string, DocumentKind[]>>({});
   const [directResults, setDirectResults] = useState<Record<string, DirectDocument[]>>({});
   const [printTarget, setPrintTarget] = useState<string | null>(null);
+  // Per-generation override, kept per authoring context like drafts and notices.
+  // Component state only: never saved and never in browser storage.
+  const [generatorChoices, setGeneratorChoices] = useState<Record<string, DocumentGenerator>>({});
   const resetVersions = useRef({ saved: 0, direct: 0 });
   const origin: Origin = evaluation?.posting === posting ? 'saved' : 'direct';
   const contextKey = origin === 'saved' ? `saved:${evaluation!.id}` : `direct:${posting}`;
@@ -55,7 +58,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const replaceKinds = replacements[contextKey] ?? [];
   const busy = pending !== null;
   const workBusy = blocked || busy;
-  const generator = defaultGenerator;
+  const generator = generatorChoices[contextKey] ?? defaultGenerator;
   // Same precedence as before the generator choice: the desktop requirement of
   // direct tailoring, then OpenCode readiness, then the remaining gates.
   const gate = origin === 'direct' && !availability.desktop ? availability.direct
@@ -93,6 +96,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     setDrafts(previous => ({ saved: {}, direct: scope === 'all' ? {} : previous.direct }));
     setNotices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setReplacements({});
+    setGeneratorChoices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     if (scope === 'all') setDirectResults({});
   }
 
@@ -122,7 +126,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       : replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
       if (origin === 'saved') {
-        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting } });
+        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested } });
         if (!isResetVersionCurrent()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
         clearUnchangedDrafts(documents, startingDrafts);
@@ -132,7 +136,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const documents = await invoke<DirectDocument[]>('generate_documents_direct', { request: { posting, paths, kinds } });
+        const documents = await invoke<DirectDocument[]>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested } });
         if (!isResetVersionCurrent()) return;
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(result => result.kind === document.kind)), ...documents] }));
         clearUnchangedDrafts(documents, startingDrafts);
@@ -148,8 +152,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         void refreshReadiness().catch(() => {});
       } else if (typeof code === 'string' && builtInErrors.includes(code)) {
         const message = typeof error === 'object' && error !== null && 'message' in error ? error.message : undefined;
-        failureNotice = typeof message === 'string' && message ? message
-          : 'The built-in generator could not produce the document. Check the Primary CV in Settings, then retry.';
+        failureNotice = (typeof message === 'string' && message ? message
+          : 'The built-in generator could not produce the document. Check the Primary CV in Settings, then retry.')
+          + (availability.opencodeReady ? ' You can switch the generator to OpenCode for this document.' : '');
       } else if (code === 'cancelled') {
         failureNotice = origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. Existing drafts remain unchanged.';
       } else if (origin === 'saved' && code === 'document_exists' && !replaceExisting) {
@@ -234,6 +239,10 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const workspace = <section className={`generated-documents${origin === 'direct' ? ' direct-documents' : ''}`} aria-label={origin === 'saved' ? 'Generated documents' : 'Tailored documents'}>
     <h3>{origin === 'saved' ? 'Generated documents' : 'Tailor a CV / cover letter — no evaluation needed'}</h3>
     {origin === 'saved' && <p className="helper">{generator === 'opencode' ? 'OpenCode is required only for documents.' : 'Documents are composed on this device from your Primary CV.'} Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>}
+    <label className="document-generator">Generator for this document<select aria-label="Generator for this document" value={generator} disabled={workBusy}
+      onChange={event => setGeneratorChoices(previous => ({ ...previous, [contextKey]: event.target.value as DocumentGenerator }))}>
+      {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
+    </select></label>
     {gate && <p className="helper" id={gateId}>{gate}.{origin === 'saved' ? ' The accepted report and Confirmations remain available.' : ''}</p>}
     <div className="actions" title={gate}>
       {([['cv'], ['cover_letter'], ['cv', 'cover_letter']] as DocumentKind[][]).map((kinds, index) => <button type="button" key={index}
@@ -250,7 +259,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       const key = keyFor(document);
       const label = documentName(document.kind);
       return <section className="generated-document document-workspace" key={key}><div>
-        {origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, evaluation?.runs?.find(run => run.id === document.generationRunId)?.provider) :'Generation Run unavailable for this older document.'}</p>}
+        {origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, evaluation?.runs?.find(run => run.id === document.generationRunId)?.provider) : 'Generation Run unavailable for this older document.'}</p>}
         <label>{label}<textarea aria-label={`${origin === 'direct' ? 'Tailored ' : ''}${label}`} value={draft}
           onChange={event => setDrafts(previous => ({ ...previous, [origin]: { ...previous[origin], [key]: event.target.value } }))} /></label>
         <div className="actions">

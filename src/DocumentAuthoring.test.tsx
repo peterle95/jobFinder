@@ -291,7 +291,7 @@ test('saves edits separately from explicit replacement of frozen Evaluation docu
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved edit' } });
   fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
   await screen.findByText(/Existing generated content is protected/);
-  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cv', 'cover_letter'], replaceExisting: false } });
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cv', 'cover_letter'], replaceExisting: false, generator: 'algorithm' } });
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Unsaved edit');
   fireEvent.click(screen.getByRole('button', { name: 'Replace both' }));
   await screen.findByText(/Generated Documents could not be generated/);
@@ -302,7 +302,7 @@ test('saves edits separately from explicit replacement of frozen Evaluation docu
   fireEvent.click(await screen.findByRole('button', { name: 'Replace both' }));
   await screen.findByDisplayValue('# Replacement CV');
   expect(screen.getByDisplayValue('# Replacement letter')).toBeTruthy();
-  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cv', 'cover_letter'], replaceExisting: true } });
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cv', 'cover_letter'], replaceExisting: true, generator: 'algorithm' } });
   expect(screen.queryByRole('button', { name: 'Replace both' })).toBeNull();
   expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(true);
   expect(document.body.textContent).not.toContain('SECRET');
@@ -521,7 +521,7 @@ test('keeps saved and direct edits separate and mounts only the selected documen
   expect(document.querySelector('.document-print-sheet')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Generate tailored both' }));
   await screen.findByDisplayValue('# Tailored CV');
-  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Frontend engineer', paths, kinds: ['cv', 'cover_letter'] } });
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Frontend engineer', paths, kinds: ['cv', 'cover_letter'], generator: 'algorithm' } });
   fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Direct-origin edit' } });
   view.rerender(<AuthoringDesk saved posting="Frontend engineer" visible={false} />);
   expect(document.querySelector('.document-print-sheet')).toBeNull();
@@ -607,4 +607,69 @@ test.each(['provider_error', 'cancelled'])('a late direct %s cannot change anoth
   expect(screen.getByText(code === 'provider_error' ? /The OpenCode provider failed/ : /Document tailoring cancelled/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test.each(['saved', 'direct'] as const)('%s authoring sends the generator chosen for this document without saving it', async origin => {
+  const command = origin === 'saved' ? 'generate_documents' : 'generate_documents_direct';
+  vi.mocked(invoke).mockImplementation(async name => {
+    if (name === command) return origin === 'saved' ? [savedCv] : [{ kind: 'cv', content: '# Original CV' }];
+    throw new Error('Unexpected command');
+  });
+  const storage = vi.spyOn(Storage.prototype, 'setItem');
+  render(<AuthoringDesk saved={origin === 'saved'} generator="algorithm" />);
+  const select = screen.getByRole('combobox', { name: 'Generator for this document' }) as HTMLSelectElement;
+  expect(Array.from(select.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
+  expect(select.value).toBe('algorithm');
+  const generate = screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' });
+  const request = (generator: string) => origin === 'saved'
+    ? { request: { evaluationId: '40', kinds: ['cv'], replaceExisting: false, generator } }
+    : { request: { posting: 'Rust engineer', paths, kinds: ['cv'], generator } };
+  fireEvent.click(generate);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request('algorithm')));
+  await screen.findByDisplayValue('# Original CV');
+  fireEvent.change(select, { target: { value: 'opencode' } });
+  fireEvent.click(generate);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request('opencode')));
+  await waitFor(() => expect((generate as HTMLButtonElement).disabled).toBe(false));
+  expect(select.value).toBe('opencode');
+  expect(storage).not.toHaveBeenCalled();
+});
+
+test.each(['saved', 'direct'] as const)('%s authoring gates an OpenCode choice on its readiness and lifts the gate when switched back', origin => {
+  render(<AuthoringDesk saved={origin === 'saved'} generator="algorithm" opencodeReady={false} />);
+  const select = screen.getByRole('combobox', { name: 'Generator for this document' });
+  const generate = screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' }) as HTMLButtonElement;
+  const gateText = origin === 'saved' ? 'Connect OpenCode to generate documents' : 'Connect OpenCode to tailor documents';
+  expect(generate.disabled).toBe(false);
+  fireEvent.change(select, { target: { value: 'opencode' } });
+  expect(generate.disabled).toBe(true);
+  expect(generate.title).toBe(gateText);
+  expect(screen.getByText(gateText, { exact: false })).toBeTruthy();
+  fireEvent.change(select, { target: { value: 'algorithm' } });
+  expect(generate.disabled).toBe(false);
+  expect(generate.title).toBe('');
+  expect(screen.queryByText(gateText, { exact: false })).toBeNull();
+});
+
+test('the generator choice returns to the default for a new Evaluation and after reset', () => {
+  const view = render(<AuthoringDesk saved generator="algorithm" resettable />);
+  const choice = () => (screen.getByRole('combobox', { name: 'Generator for this document' }) as HTMLSelectElement).value;
+  fireEvent.change(screen.getByRole('combobox', { name: 'Generator for this document' }), { target: { value: 'opencode' } });
+  expect(choice()).toBe('opencode');
+  view.rerender(<AuthoringDesk saved evaluationId="50" generator="algorithm" resettable />);
+  expect(choice()).toBe('algorithm');
+  view.rerender(<AuthoringDesk saved generator="algorithm" resettable />);
+  expect(choice()).toBe('opencode');
+  fireEvent.click(screen.getByRole('button', { name: 'Reset saved authoring' }));
+  expect(choice()).toBe('algorithm');
+  view.rerender(<AuthoringDesk saved generator="opencode" resettable />);
+  expect(choice()).toBe('opencode');
+});
+
+test.each([true, false])('a built-in failure suggests OpenCode only when it is ready: %s', async opencodeReady => {
+  const message = 'The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.';
+  vi.mocked(invoke).mockImplementation(async () => { throw { code: 'primary_cv_not_english', message }; });
+  render(<AuthoringDesk saved documents={[savedCv]} generator="algorithm" opencodeReady={opencodeReady} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByText(opencodeReady ? `${message} You can switch the generator to OpenCode for this document.` : message);
 });
