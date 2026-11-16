@@ -1,3 +1,5 @@
+Superseded by [ADR 0011](0011-built-in-default-document-generator.md): OpenCode was not removed; it remains a supported alternative.
+
 # Deterministic, requirement-driven document generation replaces OpenCode
 
 Document generation used OpenCode, an external interactive agent that resolved its own model, could use tools, and had no execution timeout; observed Runs spent minutes inspecting frozen snapshots and iterating instead of returning a document. The accepted report already supplies filtered, weighted Criteria with statuses, and Career Materials are plain text, so generation does not need a generative model. Documents are now composed in Rust: the Primary CV is parsed into sections, jobs, and bullets; Criteria select and order existing bullets under the job they belong to; a compact skills block keeps only CV-supported labels; the CV's existing summary is reused verbatim, and fixed English templates supply the cover-letter shell. Requirement text is never copied into a document, wording is never paraphrased or translated, and unsupported requirements are omitted and shown only as Requirement coverage in the UI.
