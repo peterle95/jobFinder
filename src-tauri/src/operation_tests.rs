@@ -131,7 +131,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let environment = tests::ENGINE_ENV.lock().unwrap();
+        let environment = tests::engine_env();
         std::env::set_var("JOBFINDER_FAKE_JEV", "success");
         std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
         let root = tempfile::tempdir().unwrap();

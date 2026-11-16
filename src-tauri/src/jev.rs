@@ -2443,7 +2443,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn provider_probability_boundaries_keep_uncertain_evidence_unknown() {
-        let _environment = crate::tests::ENGINE_ENV.lock().unwrap();
+        let _environment = crate::tests::engine_env();
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
         crate::secrets::set(crate::secrets::JEV, "test-jev-key").unwrap();

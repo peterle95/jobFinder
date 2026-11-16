@@ -601,7 +601,44 @@ fn main() {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    pub(super) static ENGINE_ENV: Mutex<()> = Mutex::new(());
+    static ENGINE_ENV: Mutex<()> = Mutex::new(());
+
+    /// Serialises the tests that set the process-wide engine fakes. The lock
+    /// guards no data, only the environment variables each holder sets for
+    /// itself, so a test that panicked while holding it leaves nothing to
+    /// distrust except the variables it may not have removed. Those are reset
+    /// to the unset baseline here instead of failing every later test.
+    pub(super) fn engine_env() -> std::sync::MutexGuard<'static, ()> {
+        ENGINE_ENV.lock().unwrap_or_else(|poisoned| {
+            for key in [
+                "JOBFINDER_FAKE_JEV",
+                "JOBFINDER_FAKE_OPENCODE",
+                "JOBFINDER_TEST_DB_PASSWORD",
+            ] {
+                std::env::remove_var(key);
+            }
+            ENGINE_ENV.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
+    #[test]
+    fn a_panic_holding_the_engine_environment_does_not_fail_later_tests() {
+        let panicked = std::thread::spawn(|| {
+            let _environment = engine_env();
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "left-behind");
+            panic!("deliberate panic while holding the engine environment");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let _environment = engine_env();
+        // Another test may have taken the lock in between; it then recovered
+        // and set its own value, so only the stale value is ruled out.
+        assert_ne!(
+            std::env::var("JOBFINDER_FAKE_OPENCODE").ok().as_deref(),
+            Some("left-behind")
+        );
+    }
 
     #[test]
     fn jev_key_validation_matches_windows_credential_capacity() {
@@ -784,7 +821,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_evaluation_accepts_a_validated_report_and_freezes_snapshots() {
-        let _environment = ENGINE_ENV.lock().unwrap();
+        let _environment = engine_env();
         let Ok(admin_url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
             eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; Evaluation E2E was not run.");
             return;

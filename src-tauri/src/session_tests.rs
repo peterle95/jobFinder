@@ -95,7 +95,7 @@ fn saved_provider_defaults_never_inherit_the_jev_recipient() {
 
 #[test]
 fn pre_refactor_configuration_preserves_selections_without_granting_community_consent() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
     for (provider, endpoint) in [
         (None, None),
@@ -271,7 +271,7 @@ fn credential_bearing_endpoint_urls_are_rejected_at_configuration_and_request_bo
 
 #[test]
 fn invalid_saved_recipient_does_not_fall_back_to_jev_readiness() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     let _credentials = jev::tests::clef_key_lock().lock().unwrap();
     secrets::set(secrets::JEV, "").unwrap();
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
@@ -318,7 +318,7 @@ fn invalid_saved_recipient_does_not_fall_back_to_jev_readiness() {
 
 #[test]
 fn custom_endpoint_routing_parameters_survive_save_readiness_and_evaluation() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     std::env::remove_var("JOBFINDER_FAKE_JEV");
     std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
     let root = tempfile::tempdir().unwrap();
@@ -547,7 +547,7 @@ fn configuration_readiness_and_evaluation_share_recipient_and_credentials() {
 
 #[test]
 fn direct_documents_need_no_evaluation_database_or_decision_engine() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     let root = tempfile::tempdir().unwrap();
     let mut config = setup::tests::fixture(root.path());
     config.db_port = 1;
@@ -605,7 +605,7 @@ fn direct_documents_need_no_evaluation_database_or_decision_engine() {
 
 #[test]
 fn document_command_rejections_do_not_claim_existing_content() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     let root = tempfile::tempdir().unwrap();
     let app = app(root.path());
     let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -655,7 +655,7 @@ fn document_command_rejections_do_not_claim_existing_content() {
 
 #[test]
 fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     let root = tempfile::tempdir().unwrap();
     let mut config = setup::tests::fixture(root.path());
     config.db_port = 1;
@@ -807,7 +807,7 @@ fn quota_failed_evaluation_retries_frozen_inputs_on_same_or_switched_provider() 
 
 #[test]
 fn session_commands_recalculate_without_writes_or_memory_and_disappear_on_restart() {
-    let _environment = tests::ENGINE_ENV.lock().unwrap();
+    let _environment = tests::engine_env();
     let root = tempfile::tempdir().unwrap();
     let sources = root.path().join("sources");
     let working = root.path().join("working");
