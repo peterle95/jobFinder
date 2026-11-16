@@ -81,7 +81,7 @@ const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCO
 const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
   gemini: 'Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.',
-  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
+  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only if you choose it as the document generator.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
   'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
   laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
@@ -101,7 +101,7 @@ const isCommunityEndpoint = (endpoint?: string) => {
   catch { return false; }
 };
 
-const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
+const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.';
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
 
@@ -631,7 +631,9 @@ function RunTechnicalDetails({ run }: { run: Run }) {
         {run.durationMs != null && <div><dt>Execution duration</dt><dd>{run.durationMs} ms</dd></div>}
       </dl>
       {run.stageTimings && <p className="helper">Prompt {run.stageTimings.promptBuildMs} ms · Model {run.stageTimings.modelRunMs} ms · Validation {run.stageTimings.normalizationMs} ms · Storage {run.stageTimings.persistenceMs} ms</p>}
-      <p className="helper">{generation ? "OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder." : privacyFor(run.provider ?? 'jev')}</p>
+      <p className="helper">{!generation ? privacyFor(run.provider ?? 'jev')
+        : run.provider === 'local' ? 'Generated on this device by the built-in algorithm; no career text left the machine.'
+        : 'OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder.'}</p>
       {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
@@ -666,16 +668,16 @@ function EvaluationApp() {
   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const postgresReady = storageReady(diagnostics);
   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
-  const documentGate = !opencodeReady ? 'Connect OpenCode to generate documents'
-    : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
+  // OpenCode readiness gates documents only when OpenCode is the chosen generator; the authoring hook applies it.
+  const documentGate = !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
   const directGate = !desktop ? 'Open the desktop app to tailor documents'
-    : !opencodeReady ? 'Connect OpenCode to tailor documents'
     : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
     : !posting.trim() ? 'Paste the job posting above first' : '';
   const externalWorkBusy = evalBusy || recalculateBusy || historyDeleteBusy;
   const authoring = useDocumentAuthoring({
     evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths: savedConfig?.careerMaterialPaths,
-    availability: { saved: documentGate, direct: directGate, desktop }, blocked: externalWorkBusy,
+    availability: { saved: documentGate, direct: directGate, desktop, opencodeReady },
+    defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy,
     onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
     refreshActivity: async evaluationId => {
       const version = selectionVersion.current;

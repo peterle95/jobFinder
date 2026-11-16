@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
-import { useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
+import { useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const paths = ['C:\\disposable\\cv.md'];
@@ -11,13 +11,15 @@ const savedLetter: GeneratedDocument = { id: '43', kind: 'cover_letter', content
 
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
-function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [] }: {
+function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
+  generator = 'opencode', opencodeReady = true, runs }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
+  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string }[];
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
-    evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments } : null,
-    posting, paths, availability: { saved: '', direct: '', desktop: true }, blocked: false,
+    evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments, runs } : null,
+    posting, paths, availability: { saved: '', direct: '', desktop: true, opencodeReady }, defaultGenerator: generator, blocked: false,
     onDocumentsChange: (id, update) => setDocuments(previous => ({ ...previous, [id]: update(previous[id] ?? initialDocuments) })),
     refreshReadiness: () => invoke('run_diagnostics'),
   });
@@ -160,6 +162,77 @@ test.each([
   expect((screen.getByLabelText(label) as HTMLTextAreaElement).value).toBe('# Keep this edit');
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();
   expect((generate as HTMLButtonElement).disabled).toBe(false);
+  expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test.each([
+  ['primary_cv_missing', 'Add an English Primary CV in Settings. The first career-material file is the Primary CV.'],
+  ['primary_cv_unsupported', 'The Primary CV must be a Markdown (.md) or text (.txt) file. Convert it and select it first in Settings.'],
+  ['primary_cv_encoding', 'The Primary CV is not valid UTF-8 text. Save it as UTF-8 Markdown or text, then retry.'],
+  ['primary_cv_not_english', 'The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.'],
+  ['no_requirements', 'No job requirements were found in the posting. Add a posting with a requirements or qualifications section.'],
+  ['no_supported_requirements', 'No supported job requirements were available. Mark at least one requirement as met or partially met, or add a posting with a requirements section.'],
+  ['invalid_report', "The accepted report's criteria could not be read. Reload the Evaluation and retry."],
+] as const)('built-in %s shows the fixed native message and keeps drafts', async (code, message) => {
+  for (const origin of ['saved', 'direct'] as const) {
+    let generated = false;
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === 'generate_documents' || command === 'generate_documents_direct') {
+        if (generated) throw { code, message };
+        generated = true;
+        return origin === 'saved' ? [savedCv] : [{ kind: 'cv', content: '# Original CV' }];
+      }
+      throw new Error('Unexpected command');
+    });
+    const view = render(<AuthoringDesk saved={origin === 'saved'} generator="algorithm" opencodeReady={false} />);
+    const generate = screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' });
+    fireEvent.click(generate);
+    await screen.findByDisplayValue('# Original CV');
+    const label = origin === 'saved' ? 'CV' : 'Tailored CV';
+    fireEvent.change(screen.getByLabelText(label), { target: { value: '# Keep this edit' } });
+    fireEvent.click(generate);
+    expect((await screen.findByText(message)).getAttribute('role')).toBe('status');
+    expect((screen.getByLabelText(label) as HTMLTextAreaElement).value).toBe('# Keep this edit');
+    expect(invoke).not.toHaveBeenCalledWith('run_diagnostics');
+    view.unmount();
+    vi.mocked(invoke).mockClear();
+  }
+});
+
+test.each(['saved', 'direct'] as const)('%s authoring gates on OpenCode readiness only when OpenCode generates', async origin => {
+  const label = origin === 'saved' ? 'Generate CV' : 'Generate tailored CV';
+  const gateText = origin === 'saved' ? 'Connect OpenCode to generate documents' : 'Connect OpenCode to tailor documents';
+  const view = render(<AuthoringDesk saved={origin === 'saved'} generator="opencode" opencodeReady={false} />);
+  const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  expect(button.title).toBe(gateText);
+  expect(screen.getByText(`${gateText}.`, { exact: false })).toBeTruthy();
+  if (origin === 'saved') expect(screen.getByText(/^OpenCode is required only for documents\./)).toBeTruthy();
+  view.rerender(<AuthoringDesk saved={origin === 'saved'} generator="algorithm" opencodeReady={false} />);
+  expect(button.disabled).toBe(false);
+  expect(button.title).toBe('');
+  expect(screen.queryByText(gateText, { exact: false })).toBeNull();
+  if (origin === 'saved') expect(screen.getByText(/^Documents are composed on this device from your Primary CV\./)).toBeTruthy();
+});
+
+test.each([
+  ['local', 'Generated by the built-in generator (Run 42).'],
+  ['opencode', 'Generated by OpenCode (Run 42).'],
+  [undefined, 'Generated by Run 42.'],
+  ['custom', 'Generated by Run 42.'],
+])('a saved document names the generator of its Run: %s', (provider, text) => {
+  render(<AuthoringDesk saved documents={[{ ...savedCv, generationRunId: '42' }]} runs={[{ id: '42', provider }]} />);
+  expect(screen.getByText(text)).toBeTruthy();
+});
+
+test.each([
+  ['algorithm', 'The built-in generator could not produce the document. Check the Primary CV in Settings, then retry.'],
+  ['opencode', 'Check OpenCode readiness and the source boundary in Settings, then retry.'],
+] as const)('an unclassified %s failure names the generator in its recovery', async (generator, recovery) => {
+  vi.mocked(invoke).mockImplementation(async () => { throw { code: 'unknown', message: 'SECRET' }; });
+  render(<AuthoringDesk saved documents={[savedCv]} generator={generator} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByText(`Generated Documents could not be generated. ${recovery} Existing content and drafts are preserved.`);
   expect(document.body.textContent).not.toContain('SECRET');
 });
 

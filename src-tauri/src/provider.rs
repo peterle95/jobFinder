@@ -357,7 +357,7 @@ pub(crate) fn readiness_result(provider: &str, result: Result<(), &'static str>)
     let id = provider_id(provider);
     match (provider, result) {
         (DECISION_PROVIDER_GEMINI, Ok(())) => Diagnostic { id, status: "ready", message: "Gemini Decision 1 authenticated successfully. Hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping." },
-        (DECISION_PROVIDER_JEV, Ok(())) => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only for documents." },
+        (DECISION_PROVIDER_JEV, Ok(())) => Diagnostic { id, status: "ready", message: "Jev authenticated successfully. Evaluation sends selected career text to TypeSafe; OpenCode is needed only if you choose it as the document generator." },
         (DECISION_PROVIDER_LAYA, Ok(())) => Diagnostic { id, status: "ready", message: "laya community endpoint answered the connection check. Community endpoint: selected career text and retrieved saved statements leave the device; requests may be stored and are rate-limited per IP." },
         (DECISION_PROVIDER_LOCAL, Ok(())) => Diagnostic { id, status: "ready", message: "Local sidecar is ready. Career Materials stay on this device; no career text leaves the machine." },
         (DECISION_PROVIDER_CLEF_OMNI, Ok(())) => Diagnostic { id, status: "ready", message: "clef-omni authenticated successfully. Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets." },
@@ -462,7 +462,7 @@ pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
 pub fn provider_privacy(provider: &str) -> &'static str {
     match provider {
         DECISION_PROVIDER_GEMINI => "Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.",
-        DECISION_PROVIDER_JEV => "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.",
+        DECISION_PROVIDER_JEV => "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only if you choose it as the document generator.",
         DECISION_PROVIDER_CLEF | DECISION_PROVIDER_CLEF_OMNI => "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.",
         DECISION_PROVIDER_LAYA => "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.",
         DECISION_PROVIDER_LOCAL => "Local-only: Career Materials stay on this device; no career text leaves the machine.",
