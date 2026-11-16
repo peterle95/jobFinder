@@ -398,6 +398,7 @@ async fn generate_documents(
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
     }
     let (_, kinds) = storage::validate_generate_documents_request(&request)?;
+    let company = storage::validate_company_context(request.company.as_ref())?;
     let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
@@ -430,7 +431,7 @@ async fn generate_documents(
         }
         let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
-        }, &kinds, &operation).await?;
+        }, &kinds, company.as_ref(), &operation).await?;
         storage::persist_generation(
             &pool,
             &request.evaluation_id,
@@ -457,6 +458,7 @@ async fn generate_documents_direct(
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
     generator.check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
+    let company = storage::validate_company_context(request.company.as_ref())?;
     let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
@@ -478,6 +480,7 @@ async fn generate_documents_direct(
             snapshots: &snapshots,
         },
         &kinds,
+        company.as_ref(),
         &operation,
     )
     .await?

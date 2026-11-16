@@ -127,6 +127,7 @@ pub(crate) async fn execute(
     generator: Generator,
     origin: Origin<'_>,
     kinds: &[String],
+    company: Option<&storage::CompanyContext>,
     operation: &Operation<'_>,
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
@@ -159,6 +160,7 @@ pub(crate) async fn execute(
         report,
         snapshots: &snapshots,
         kinds,
+        company,
         started,
     };
     let produced = match generator {
@@ -197,6 +199,9 @@ struct Inputs<'a> {
     report: Option<&'a serde_json::Value>,
     snapshots: &'a [(&'a str, &'a [u8])],
     kinds: &'a [String],
+    /// Confirmed company details; the OpenCode arm ignores them until plan
+    /// step 15.
+    company: Option<&'a storage::CompanyContext>,
     started: std::time::Instant,
 }
 
@@ -208,8 +213,13 @@ fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
         report: inputs.report,
         snapshots: inputs.snapshots,
         kinds: inputs.kinds,
-        company: None,
-        role: None,
+        company: inputs.company.and_then(|company| company.name.as_deref()),
+        role: inputs.company.and_then(|company| company.role.as_deref()),
+        focus: inputs.company.and_then(|company| company.focus.as_deref()),
+        source: inputs.company.and_then(|company| company.source.as_deref()),
+        source_url: inputs
+            .company
+            .and_then(|company| company.source_url.as_deref()),
     };
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let composition_started = std::time::Instant::now();

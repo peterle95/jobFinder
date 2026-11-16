@@ -3557,9 +3557,11 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["provider"], "local");
     assert_eq!(failed["promptVersion"], "documents.algorithm.v1");
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
+    // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v1", "origin": "evaluation", "kinds": ["cv"]})
+        json!({"version": "documents.algorithm.v1", "origin": "evaluation", "kinds": ["cv"],
+            "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
     assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(failed["diagnostics"][0]["kind"], "generation_outcome");
@@ -3568,6 +3570,131 @@ fn postgres_algorithm_generation_records_local_provenance() {
     let outcome: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(outcome["outcome"], "primary_cv_not_english");
     assert_eq!(outcome["code"], "primary_cv_not_english");
+}
+
+fn with_company(mut request: Value, company: Value) -> Value {
+    request["request"]["company"] = company;
+    request
+}
+
+#[test]
+fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let letter = |request: Value| {
+        fixture.call("generate_documents_direct", request).unwrap()[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let neutral = letter(direct_from(&source, json!(["cover_letter"])));
+    let confirmed = letter(with_company(
+        direct_from(&source, json!(["cover_letter"])),
+        json!({"name": " Contoso ", "role": "Data Engineer",
+            "focus": "builds analytics for retailers.", "source": "user"}),
+    ));
+    assert!(confirmed.contains("\n\nI am applying for the Data Engineer position at Contoso.\n\n"));
+    assert!(!neutral.contains("Contoso"));
+    // Empty company details are the same as none.
+    assert_eq!(
+        letter(with_company(
+            direct_from(&source, json!(["cover_letter"])),
+            json!({"name": "", "role": "  "})
+        )),
+        neutral
+    );
+    // Unknown fields fail argument deserialization before the command runs.
+    assert!(fixture
+        .call(
+            "generate_documents_direct",
+            with_company(
+                direct_from(&source, json!(["cover_letter"])),
+                json!({"name": "Contoso", "industry": "retail"})
+            )
+        )
+        .is_err());
+    for company in [
+        json!({"name": "Contoso\nInc"}),
+        json!({"name": "Contoso", "focus": "We build tools"}),
+        json!({"role": "Data Engineer", "focus": "builds analytics"}),
+        json!({"name": "Contoso", "source": "user", "sourceUrl": "https://contoso.example"}),
+    ] {
+        for (command, request) in [
+            (
+                "generate_documents_direct",
+                direct_from(&source, json!(["cover_letter"])),
+            ),
+            ("generate_documents", generate(&json!({"id": "1"}), false)),
+        ] {
+            let error = fixture
+                .call(
+                    command,
+                    with_company(with_generator(request, "algorithm"), company.clone()),
+                )
+                .unwrap_err();
+            assert_eq!(error["code"], "invalid", "{command} accepted {company}");
+        }
+    }
+}
+
+#[test]
+fn postgres_confirmed_company_details_are_recorded_in_the_generation_run_only() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let accepted = fixture
+        .call(
+            "start_evaluation",
+            json!({"posting": REQUIREMENTS_POSTING, "paths": [source],
+                "timeout_ms": null, "on_event": "__CHANNEL__:1"}),
+        )
+        .unwrap();
+    fixture.take_events();
+    let mut request = generate(&accepted, false);
+    request["request"]["kinds"] = json!(["cover_letter"]);
+    let request = with_company(
+        with_generator(request, "algorithm"),
+        json!({"name": "Contoso", "role": "Data Engineer",
+            "focus": "builds analytics for retailers", "source": "website",
+            "sourceUrl": "https://contoso.example/about"}),
+    );
+    let documents = fixture.call("generate_documents", request).unwrap();
+    assert!(documents[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("I am applying for the Data Engineer position at Contoso."));
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    let run = loaded["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(documents[0]["generationRunId"], run["id"]);
+    let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
+    for (key, expected) in [
+        ("company", "Contoso"),
+        ("role", "Data Engineer"),
+        ("focus", "builds analytics for retailers"),
+        ("source", "website"),
+        ("sourceUrl", "https://contoso.example/about"),
+    ] {
+        assert_eq!(prompt[key], expected, "{key}");
+    }
+    // Nothing else keeps the phrase: not the Evaluation, not the configuration.
+    let evaluation = loaded.as_object().unwrap().clone();
+    let without_runs = evaluation
+        .iter()
+        .filter(|(key, _)| *key != "runs")
+        .map(|(_, value)| value.to_string())
+        .collect::<String>();
+    assert!(!without_runs.contains("builds analytics for retailers"));
+    assert!(!fixture
+        .call("load_config", json!({}))
+        .unwrap()
+        .to_string()
+        .contains("Contoso"));
 }
 
 #[test]

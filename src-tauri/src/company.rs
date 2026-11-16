@@ -128,6 +128,11 @@ pub fn from_posting(posting: &str) -> Suggestion {
 }
 
 /// A single-line value safe to insert into Markdown and an agent prompt.
+///
+/// Besides the plan's list, `_` and `~` (emphasis and GFM strikethrough mid-line
+/// in the document preview), `\` (escapes) and character references such as
+/// `&amp;` are rejected, so the preview shows the value exactly as typed. A
+/// plain `&`, as in "1&1" or "Procter & Gamble", stays allowed.
 pub(crate) fn plain_value(value: &str, max: usize) -> bool {
     value.chars().count() <= max
         && value.starts_with(char::is_alphanumeric)
@@ -135,9 +140,32 @@ pub(crate) fn plain_value(value: &str, max: usize) -> bool {
             character.is_control()
                 || matches!(
                     character,
-                    '\u{2028}' | '\u{2029}' | '<' | '>' | '[' | ']' | '|' | '*' | '`'
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '<'
+                        | '>'
+                        | '['
+                        | ']'
+                        | '|'
+                        | '*'
+                        | '`'
+                        | '_'
+                        | '~'
+                        | '\\'
                 )
         })
+        && !has_character_reference(value)
+}
+
+/// `&name;` or `&#123;`, which Markdown renders as a different character.
+fn has_character_reference(value: &str) -> bool {
+    value.match_indices('&').any(|(index, _)| {
+        let rest = &value[index + 1..];
+        let body = rest
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '#'))
+            .unwrap_or(rest.len());
+        body > 0 && rest[body..].starts_with(';')
+    })
 }
 
 /// A Company Description phrase: a plain value that reads in the third person
@@ -512,6 +540,14 @@ mod tests {
             ("Acme | Jobs", false),
             ("Acme *", false),
             ("Acme `x`", false),
+            ("Acme _new_", false),
+            ("Acme ~old~", false),
+            ("Acme\\Corp", false),
+            ("AT&amp;T", false),
+            ("AT&#38;T", false),
+            ("Procter & Gamble", true),
+            ("A&B; C", false),
+            ("A & B; C", true),
         ] {
             assert_eq!(plain_value(value, NAME_MAX), ok, "{value:?}");
         }

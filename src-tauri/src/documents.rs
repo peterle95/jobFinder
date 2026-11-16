@@ -23,8 +23,14 @@ pub(crate) struct Request<'a> {
     pub report: Option<&'a Value>,
     pub snapshots: &'a [(&'a str, &'a [u8])],
     pub kinds: &'a [String],
+    /// Confirmed company details (`storage::validate_company_context`).
     pub company: Option<&'a str>,
     pub role: Option<&'a str>,
+    /// Completes "{company} ..."; recorded now, used by the letter from plan
+    /// step 9.
+    pub focus: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub source_url: Option<&'a str>,
 }
 
 pub(crate) struct Output {
@@ -1481,17 +1487,26 @@ fn build_prompt(
         "coverage": coverage_counts,
         "company": request.company,
         "role": request.role,
+        "focus": request.focus,
+        "source": request.source,
+        "sourceUrl": request.source_url,
     })
     .to_string()
 }
 
 /// The provenance record of a generation that failed before `compose` could
-/// build its prompt, so the failed Run still records what was requested.
+/// build its prompt, so the failed Run still records what was requested,
+/// including the confirmed company details.
 pub(crate) fn failure_prompt(request: &Request<'_>) -> String {
     json!({
         "version": PROMPT_VERSION,
         "origin": origin(request),
         "kinds": request.kinds,
+        "company": request.company,
+        "role": request.role,
+        "focus": request.focus,
+        "source": request.source,
+        "sourceUrl": request.source_url,
     })
     .to_string()
 }
@@ -1600,6 +1615,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             company: Some("Acme"),
             role: Some("Frontend Developer"),
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .unwrap()
     }
@@ -1699,6 +1717,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cv".into()],
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .unwrap();
         assert!(output.documents[0].content.contains("Rust"));
@@ -1770,6 +1791,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cv".into(), "cover_letter".into()],
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .unwrap();
         let cv = &output.documents[0].content;
@@ -1796,6 +1820,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .unwrap();
         assert!(output.documents[0]
@@ -1816,6 +1843,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .err()
         .unwrap();
@@ -1832,6 +1862,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .err()
         .unwrap();
@@ -1851,6 +1884,9 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             company: None,
             role: None,
+            focus: None,
+            source: None,
+            source_url: None,
         })
         .unwrap();
         let cv = &output.documents[0].content;
@@ -1917,5 +1953,45 @@ Frontend developer with experience building React and TypeScript applications.
             .starts_with("fnv1a64:"));
         assert_eq!(prompt["criteria"].as_array().unwrap().len(), 3);
         assert!(!output.documents[0].content.contains("Kubernetes"));
+    }
+
+    #[test]
+    fn prompts_record_the_confirmed_company_details() {
+        let bytes = CV.as_bytes();
+        let snapshots = [("cv.md", bytes)];
+        let kinds = vec!["cover_letter".to_owned()];
+        let request = Request {
+            posting: "Requirements:\nReact and TypeScript",
+            report: None,
+            snapshots: &snapshots,
+            kinds: &kinds,
+            company: Some("Contoso"),
+            role: Some("Data Engineer"),
+            focus: Some("builds analytics for retailers"),
+            source: Some("website"),
+            source_url: Some("https://contoso.example/about"),
+        };
+        let output = compose(&request).unwrap();
+        assert!(output.documents[0]
+            .content
+            .contains("I am applying for the Data Engineer position at Contoso."));
+        let expected = [
+            ("company", "Contoso"),
+            ("role", "Data Engineer"),
+            ("focus", "builds analytics for retailers"),
+            ("source", "website"),
+            ("sourceUrl", "https://contoso.example/about"),
+        ];
+        for prompt in [output.prompt, failure_prompt(&request)] {
+            let prompt: Value = serde_json::from_str(&prompt).unwrap();
+            for (key, value) in expected {
+                assert_eq!(prompt[key], value, "{key}");
+            }
+        }
+        // Without company details the fields are recorded as absent.
+        let neutral = compose_with(&report(), &["cv"]);
+        let prompt: Value = serde_json::from_str(&neutral.prompt).unwrap();
+        assert_eq!(prompt["focus"], Value::Null);
+        assert_eq!(prompt["sourceUrl"], Value::Null);
     }
 }

@@ -78,6 +78,85 @@ pub struct GenerateDocumentsRequest {
     /// Document Generator for this generation only; absent uses the default.
     #[serde(default)]
     pub generator: Option<String>,
+    /// Company details the user confirmed for this generation only.
+    #[serde(default)]
+    pub company: Option<CompanyContext>,
+}
+
+/// Company details the user confirmed for one generation (ADR 0011). They
+/// live only in that request and its generation Run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompanyContext {
+    pub name: Option<String>,
+    pub role: Option<String>,
+    /// Completes "{name} ..." in the cover letter.
+    pub focus: Option<String>,
+    /// Where the focus came from: `posting`, `website` or `user`.
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+}
+
+const SOURCE_URL_MAX: usize = 2048;
+
+/// Normalises the confirmed company details. Values are trimmed and empty ones
+/// dropped; anything that could change the Markdown or prompt they are inserted
+/// into is rejected with the fixed `invalid` error. Returns `None` when nothing
+/// usable remains.
+pub fn validate_company_context(
+    company: Option<&CompanyContext>,
+) -> Result<Option<CompanyContext>, StorageError> {
+    let Some(company) = company else {
+        return Ok(None);
+    };
+    let clean = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let invalid = || error("invalid", INVALID_MESSAGE);
+    let name = clean(&company.name);
+    let role = clean(&company.role);
+    let focus = clean(&company.focus).map(|focus| {
+        focus
+            .strip_suffix('.')
+            .map(|stripped| stripped.trim_end().to_string())
+            .unwrap_or(focus)
+    });
+    let source = clean(&company.source);
+    let source_url = clean(&company.source_url);
+    if name
+        .as_deref()
+        .is_some_and(|name| !crate::company::plain_value(name, crate::company::NAME_MAX))
+        || role
+            .as_deref()
+            .is_some_and(|role| !crate::company::plain_value(role, crate::company::ROLE_MAX))
+        || focus
+            .as_deref()
+            .is_some_and(|focus| focus.is_empty() || !crate::company::plain_focus(focus))
+        || (focus.is_some() && name.is_none())
+        || source
+            .as_deref()
+            .is_some_and(|source| !matches!(source, "posting" | "website" | "user"))
+        || source_url.as_deref().is_some_and(|url| {
+            source.as_deref() != Some("website")
+                || !crate::company::plain_value(url, SOURCE_URL_MAX)
+        })
+    {
+        return Err(invalid());
+    }
+    if name.is_none() && role.is_none() && focus.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(CompanyContext {
+        name,
+        role,
+        focus,
+        source,
+        source_url,
+    }))
 }
 
 /// Ephemeral direct-tailoring request: posting + source paths, no Evaluation.
@@ -92,6 +171,9 @@ pub struct DirectDocumentsRequest {
     /// Document Generator for this generation only; absent uses the default.
     #[serde(default)]
     pub generator: Option<String>,
+    /// Company details the user confirmed for this generation only.
+    #[serde(default)]
+    pub company: Option<CompanyContext>,
 }
 
 pub fn validate_direct_documents_request(
@@ -1491,6 +1573,7 @@ mod tests {
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
             generator: None,
+            company: None,
         };
         assert_eq!(
             validate_generate_documents_request(&request).unwrap().1,
@@ -1522,6 +1605,7 @@ mod tests {
             paths: vec![r"C:\career\cv.md".into()],
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             generator: None,
+            company: None,
         };
         // Direct requests carry no evaluation id; kinds still dedupe.
         assert_eq!(
@@ -1558,6 +1642,183 @@ mod tests {
                 .code,
             "invalid"
         );
+    }
+
+    fn company(
+        name: Option<&str>,
+        role: Option<&str>,
+        focus: Option<&str>,
+        source: Option<&str>,
+        source_url: Option<&str>,
+    ) -> CompanyContext {
+        CompanyContext {
+            name: name.map(str::to_string),
+            role: role.map(str::to_string),
+            focus: focus.map(str::to_string),
+            source: source.map(str::to_string),
+            source_url: source_url.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn confirmed_company_details_are_normalised_or_rejected_as_invalid() {
+        assert_eq!(validate_company_context(None).unwrap(), None);
+        // Trimmed, empty values dropped, one trailing period removed.
+        assert_eq!(
+            validate_company_context(Some(&company(
+                Some("  Contoso "),
+                Some(" Data Engineer "),
+                Some(" builds analytics for retailers. "),
+                Some("posting"),
+                Some(" "),
+            )))
+            .unwrap(),
+            Some(company(
+                Some("Contoso"),
+                Some("Data Engineer"),
+                Some("builds analytics for retailers"),
+                Some("posting"),
+                None,
+            ))
+        );
+        // Nothing usable left is the same as no company details.
+        assert_eq!(
+            validate_company_context(Some(&company(Some(" "), Some(""), None, None, None)))
+                .unwrap(),
+            None
+        );
+        let accepted = [
+            company(Some("Contoso"), None, None, None, None),
+            company(None, Some("Data Engineer"), None, None, None),
+            company(Some("1&1 Versatel"), Some("SRE"), None, None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("weaves carpets"),
+                Some("user"),
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("is a retailer"),
+                Some("website"),
+                Some("https://contoso.example/about"),
+            ),
+            company(
+                Some(&"a".repeat(120)),
+                Some(&"r".repeat(120)),
+                Some(&"f".repeat(200)),
+                None,
+                None,
+            ),
+        ];
+        for value in accepted {
+            assert!(validate_company_context(Some(&value)).is_ok(), "{value:?}");
+        }
+        let rejected = [
+            company(Some(&"a".repeat(121)), None, None, None, None),
+            company(None, Some(&"r".repeat(121)), None, None, None),
+            company(Some("Contoso"), None, Some(&"f".repeat(201)), None, None),
+            company(Some("Con\ntoso"), None, None, None, None),
+            company(Some("Contoso"), Some("Data\u{7}Engineer"), None, None, None),
+            company(Some("<b>Contoso"), None, None, None, None),
+            company(Some("Contoso [x]"), None, None, None, None),
+            company(Some("Contoso | Jobs"), None, None, None, None),
+            company(Some("Contoso"), Some("*Lead*"), None, None, None),
+            company(Some("Contoso `x`"), None, None, None, None),
+            company(Some("-Contoso"), None, None, None, None),
+            company(Some("Contoso"), None, Some("We build tools"), None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("our tools are good"),
+                None,
+                None,
+            ),
+            company(Some("Contoso"), None, Some("I build tools"), None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("sells at http://x.example"),
+                None,
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("sells at www.x.example"),
+                None,
+                None,
+            ),
+            company(
+                None,
+                Some("Data Engineer"),
+                Some("builds analytics"),
+                None,
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("builds analytics"),
+                Some("search"),
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("builds analytics"),
+                Some("user"),
+                Some("https://contoso.example"),
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("is a retailer"),
+                Some("website"),
+                Some(&format!("https://contoso.example/{}", "a".repeat(2048))),
+            ),
+        ];
+        for value in rejected {
+            let error = validate_company_context(Some(&value)).unwrap_err();
+            assert_eq!(
+                (error.code, error.message),
+                ("invalid", INVALID_MESSAGE),
+                "{value:?}"
+            );
+        }
+        // "we" only counts as a whole first word.
+        assert!(validate_company_context(Some(&company(
+            Some("Contoso"),
+            None,
+            Some("weaves carpets"),
+            None,
+            None
+        )))
+        .is_ok());
+    }
+
+    #[test]
+    fn company_details_are_optional_camel_case_and_closed() {
+        let request: DirectDocumentsRequest = serde_json::from_value(serde_json::json!({
+            "posting": "Posting", "paths": [], "kinds": ["cv"]
+        }))
+        .unwrap();
+        assert_eq!(request.company, None);
+        let request: GenerateDocumentsRequest = serde_json::from_value(serde_json::json!({
+            "evaluationId": "1", "kinds": ["cover_letter"], "replaceExisting": false,
+            "company": { "name": "Contoso", "sourceUrl": "https://contoso.example" }
+        }))
+        .unwrap();
+        assert_eq!(
+            request.company.unwrap().source_url.as_deref(),
+            Some("https://contoso.example")
+        );
+        assert!(serde_json::from_value::<CompanyContext>(
+            serde_json::json!({ "name": "Contoso", "industry": "retail" })
+        )
+        .is_err());
     }
 
     #[tokio::test]

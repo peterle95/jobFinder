@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 mod active_operation;
 mod command_store;
+mod company;
 mod documents;
 mod evaluation;
 mod frozen_documents;
