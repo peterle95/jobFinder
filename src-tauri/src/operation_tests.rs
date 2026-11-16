@@ -3521,13 +3521,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
         ("endpoint", "local"),
         ("model", "jobfinder.algorithm"),
         ("effort", "deterministic"),
-        ("promptVersion", "documents.algorithm.v1"),
+        ("promptVersion", "documents.algorithm.v2"),
         ("contractVersion", "jobfinder.run.v1"),
     ] {
         assert_eq!(run[field], expected, "{field}");
     }
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
-    assert_eq!(prompt["version"], "documents.algorithm.v1");
+    assert_eq!(prompt["version"], "documents.algorithm.v2");
     assert_eq!(prompt["origin"], "evaluation");
     for document in documents.as_array().unwrap() {
         assert_eq!(document["generationRunId"], run["id"]);
@@ -3555,12 +3555,12 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
     assert_eq!(failed["provider"], "local");
-    assert_eq!(failed["promptVersion"], "documents.algorithm.v1");
+    assert_eq!(failed["promptVersion"], "documents.algorithm.v2");
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v1", "origin": "evaluation", "kinds": ["cv"],
+        json!({"version": "documents.algorithm.v2", "origin": "evaluation", "kinds": ["cv"],
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
     assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);
@@ -3663,10 +3663,9 @@ fn postgres_confirmed_company_details_are_recorded_in_the_generation_run_only() 
             "sourceUrl": "https://contoso.example/about"}),
     );
     let documents = fixture.call("generate_documents", request).unwrap();
-    assert!(documents[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("I am applying for the Data Engineer position at Contoso."));
+    let letter = documents[0]["content"].as_str().unwrap();
+    assert!(letter.contains("I am applying for the Data Engineer position at Contoso."));
+    assert!(letter.contains("Contoso builds analytics for retailers"));
     let loaded = fixture
         .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
         .unwrap();
@@ -3682,11 +3681,12 @@ fn postgres_confirmed_company_details_are_recorded_in_the_generation_run_only() 
     ] {
         assert_eq!(prompt[key], expected, "{key}");
     }
-    // Nothing else keeps the phrase: not the Evaluation, not the configuration.
+    // Besides the Run and the letter written from it, nothing keeps the phrase:
+    // not the Evaluation's own fields, not the configuration.
     let evaluation = loaded.as_object().unwrap().clone();
     let without_runs = evaluation
         .iter()
-        .filter(|(key, _)| *key != "runs")
+        .filter(|(key, _)| *key != "runs" && *key != "documents")
         .map(|(_, value)| value.to_string())
         .collect::<String>();
     assert!(!without_runs.contains("builds analytics for retailers"));
@@ -3786,5 +3786,5 @@ fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
     let run = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(documents[0]["generationRunId"], run["id"]);
     assert_eq!(run["provider"], "local");
-    assert_eq!(run["promptVersion"], "documents.algorithm.v1");
+    assert_eq!(run["promptVersion"], "documents.algorithm.v2");
 }

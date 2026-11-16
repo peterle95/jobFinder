@@ -1,15 +1,17 @@
 //! Deterministic document composition.
 //!
-//! The Primary CV is the only wording source. Requirements select and order
-//! existing CV lines; no requirement text, paraphrase, translation, or new fact
-//! enters a document.
+//! The Primary CV is the only source of wording about the applicant.
+//! Requirements select and order existing CV lines; no requirement text,
+//! paraphrase, translation, or new fact enters a document. The cover letter
+//! adds fixed English sentence patterns and the user-confirmed company details
+//! (ADR 0011).
 
 use crate::storage::{GeneratedDocumentInput, StorageError};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v1";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v2";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -17,6 +19,15 @@ pub(crate) const PROVIDER: &str = "local";
 pub(crate) const ENDPOINT: &str = "local";
 
 const COVERAGE_THRESHOLD: f32 = 0.2;
+/// The most CV lines a cover letter quotes.
+const LETTER_CV_LINES: usize = 3;
+/// The longest cover letter, in characters, that still prints on one page.
+/// An assumption for the print stylesheet until the PDF check confirms it
+/// (plan step 16).
+const LETTER_CHARACTER_BUDGET: usize = 2_200;
+/// A CV line matches the company phrase when it shares this many distinct
+/// tokens with it.
+const COMPANY_MATCH_TOKENS: usize = 2;
 
 pub(crate) struct Request<'a> {
     pub posting: &'a str,
@@ -26,8 +37,7 @@ pub(crate) struct Request<'a> {
     /// Confirmed company details (`storage::validate_company_context`).
     pub company: Option<&'a str>,
     pub role: Option<&'a str>,
-    /// Completes "{company} ..."; recorded now, used by the letter from plan
-    /// step 9.
+    /// Completes "{company} ..." in the cover letter.
     pub focus: Option<&'a str>,
     pub source: Option<&'a str>,
     pub source_url: Option<&'a str>,
@@ -43,7 +53,39 @@ pub(crate) struct Output {
         )
     )]
     pub coverage: Coverage,
+    /// What went into the cover letter; `None` when no letter was composed.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only tests read the letter evidence until the generation explanation (plan step 11) records it"
+        )
+    )]
+    pub letter: Option<LetterEvidence>,
     pub prompt: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LetterEvidence {
+    /// `company_match`, `company` (no CV line matched the phrase) or `neutral`.
+    pub form: &'static str,
+    /// The quoted CV lines in letter order.
+    pub lines: Vec<LetterLine>,
+    /// Requirement lines left out to keep the letter within the budget.
+    pub dropped: usize,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LetterLine {
+    pub text: String,
+    /// The CV entry heading, or the section heading without one.
+    pub job: Option<String>,
+    /// `company` or `requirement`.
+    pub matched: &'static str,
+    /// The requirement that contributed most to the line's score.
+    pub requirement: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -97,11 +139,23 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     let matcher = Matcher::new(&cv);
     let (cv_content, coverage) = compose_cv(&cv, &requirements, &matcher);
     let mut documents = Vec::with_capacity(request.kinds.len());
+    let mut letter = None;
     for kind in request.kinds {
         let content = match kind.as_str() {
             "cv" => cv_content.clone(),
             "cover_letter" => {
-                compose_cover_letter(&cv, &requirements, &matcher, request.company, request.role)
+                let (content, evidence) = compose_cover_letter(
+                    &cv,
+                    &requirements,
+                    &matcher,
+                    LetterCompany {
+                        name: request.company,
+                        role: request.role,
+                        focus: request.focus,
+                    },
+                );
+                letter = Some(evidence);
+                content
             }
             _ => return Err(error("invalid", "Unknown Generated Document kind.")),
         };
@@ -114,6 +168,7 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     Ok(Output {
         documents,
         coverage,
+        letter,
         prompt,
     })
 }
@@ -1312,18 +1367,31 @@ fn render_lines(lines: &[Line]) -> Vec<String> {
     rendered
 }
 
+/// The confirmed company details as the cover letter sees them.
+struct LetterCompany<'a> {
+    name: Option<&'a str>,
+    role: Option<&'a str>,
+    focus: Option<&'a str>,
+}
+
+/// Composes the cover letter in one of three forms, chosen by the data present
+/// (plan section 2.3). Without a confirmed phrase (or without a company name)
+/// the letter is the v1 neutral letter, byte for byte, as long as it fits the
+/// budget. CV lines are quoted verbatim as list items and never shortened; to
+/// stay within `LETTER_CHARACTER_BUDGET` the lowest-ranked requirement lines
+/// are dropped while more than one CV line remains.
 fn compose_cover_letter(
     cv: &Cv,
     requirements: &[Requirement],
     matcher: &Matcher,
-    company: Option<&str>,
-    role: Option<&str>,
-) -> String {
-    let mut paragraphs = vec!["Dear Hiring Team,".to_owned()];
-    let opening = match (
-        role.map(str::trim).filter(|value| !value.is_empty()),
-        company.map(str::trim).filter(|value| !value.is_empty()),
-    ) {
+    company: LetterCompany<'_>,
+) -> (String, LetterEvidence) {
+    fn present(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let name = present(company.name);
+    let role = present(company.role);
+    let opening = match (role, name) {
         (Some(role), Some(company)) => {
             format!("I am applying for the {role} position at {company}.")
         }
@@ -1331,38 +1399,136 @@ fn compose_cover_letter(
         (None, Some(company)) => format!("I am applying for a position at {company}."),
         (None, None) => "I am applying for the advertised position.".to_owned(),
     };
-    paragraphs.push(opening);
-    let bullets = top_bullets(cv, requirements, matcher, 3);
-    if bullets.is_empty() {
-        if let Some(summary) = summary_text(cv) {
-            paragraphs.push(summary);
-        }
-    } else {
-        paragraphs.push("My experience includes:".to_owned());
-        paragraphs.push(
-            bullets
-                .iter()
-                .map(|bullet| format!("- {bullet}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
+    let phrase = name.zip(present(company.focus));
+    let company_line = phrase.and_then(|(_, focus)| company_line(cv, matcher, focus));
+    let limit = LETTER_CV_LINES - usize::from(company_line.is_some());
+    let mut lines = top_bullets(
+        cv,
+        requirements,
+        matcher,
+        limit,
+        company_line.as_ref().map(|line| line.text.as_str()),
+    );
+    let signature = cv.name();
+    let summary = summary_text(cv);
+    let mut dropped = 0;
+    loop {
+        let letter = render_letter(
+            &opening,
+            phrase,
+            company_line.as_ref(),
+            &lines,
+            summary.as_deref(),
+            signature.as_deref(),
         );
+        let quoted = lines.len() + usize::from(company_line.is_some());
+        if letter.chars().count() <= LETTER_CHARACTER_BUDGET || quoted <= 1 || lines.is_empty() {
+            let form = match (phrase, &company_line) {
+                (Some(_), Some(_)) => "company_match",
+                (Some(_), None) => "company",
+                (None, _) => "neutral",
+            };
+            return (
+                letter,
+                LetterEvidence {
+                    form,
+                    lines: company_line.into_iter().chain(lines).collect(),
+                    dropped,
+                },
+            );
+        }
+        lines.pop();
+        dropped += 1;
+    }
+}
+
+fn render_letter(
+    opening: &str,
+    phrase: Option<(&str, &str)>,
+    company_line: Option<&LetterLine>,
+    lines: &[LetterLine],
+    summary: Option<&str>,
+    signature: Option<&str>,
+) -> String {
+    let list = |lines: &[&LetterLine]| {
+        lines
+            .iter()
+            .map(|line| format!("- {}", line.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let requirement_lines = lines.iter().collect::<Vec<_>>();
+    let mut paragraphs = vec!["Dear Hiring Team,".to_owned(), opening.to_owned()];
+    match phrase {
+        Some((company, focus)) => {
+            let subject = paragraph_start(company);
+            match company_line {
+                Some(line) => {
+                    paragraphs.push(format!(
+                        "{subject} {focus}. That is close to work I have already done:"
+                    ));
+                    paragraphs.push(list(&[line]));
+                    if !requirement_lines.is_empty() {
+                        paragraphs.push(
+                            "The requirements in the posting also match my experience:".to_owned(),
+                        );
+                        paragraphs.push(list(&requirement_lines));
+                    }
+                }
+                None => {
+                    paragraphs.push(format!(
+                        "{subject} {focus}, and I would like to contribute to that work."
+                    ));
+                    if !requirement_lines.is_empty() {
+                        paragraphs.push(
+                            "The requirements in the posting match my experience:".to_owned(),
+                        );
+                        paragraphs.push(list(&requirement_lines));
+                    } else if let Some(summary) = summary {
+                        paragraphs.push(summary.to_owned());
+                    }
+                }
+            }
+            paragraphs.push(format!(
+                "I would welcome the chance to discuss how I can contribute at {company}."
+            ));
+        }
+        None => {
+            if requirement_lines.is_empty() {
+                if let Some(summary) = summary {
+                    paragraphs.push(summary.to_owned());
+                }
+            } else {
+                paragraphs.push("My experience includes:".to_owned());
+                paragraphs.push(list(&requirement_lines));
+            }
+        }
     }
     paragraphs.push("Thank you for considering my application.".to_owned());
-    match cv.name() {
+    match signature {
         Some(name) => paragraphs.push(format!("Kind regards,\n{name}")),
         None => paragraphs.push("Kind regards,".to_owned()),
     }
     format!("{}\n", paragraphs.join("\n\n"))
 }
 
-fn top_bullets(
-    cv: &Cv,
-    requirements: &[Requirement],
-    matcher: &Matcher,
-    limit: usize,
-) -> Vec<String> {
-    let mut selected: Vec<(f32, usize, String)> = Vec::new();
-    let mut order = 0;
+/// A company name that opens a paragraph would start an ordered list when it
+/// begins like one ("1. FC Example"); the marker is escaped so it stays text.
+fn paragraph_start(company: &str) -> String {
+    let digits = company.chars().take_while(char::is_ascii_digit).count();
+    let mut rest = company[digits..].chars();
+    match (digits, rest.next(), rest.next()) {
+        (1..=9, Some(marker @ ('.' | ')')), None | Some(' ')) => {
+            format!("{}\\{marker}{}", &company[..digits], &company[digits + 1..])
+        }
+        _ => company.to_owned(),
+    }
+}
+
+/// The Experience and Projects bullets in CV order, with the entry they belong
+/// to. These are the only lines a cover letter quotes.
+fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str)> {
+    let mut bullets = Vec::new();
     for section in &cv.sections {
         if !matches!(
             section.kind,
@@ -1372,16 +1538,76 @@ fn top_bullets(
         }
         if let Content::Entries(entries) = &section.content {
             for entry in entries {
+                let job = entry
+                    .heading
+                    .clone()
+                    .or_else(|| Some(section.heading.clone()));
                 for bullet in &entry.bullets {
-                    let tokens = meaningful_tokens(bullet);
-                    let (score, matches) = score_block(requirements, matcher, &tokens);
-                    if !matches.is_empty() {
-                        selected.push((score, order, bullet.clone()));
-                    }
-                    order += 1;
+                    bullets.push((job.clone(), bullet.as_str()));
                 }
             }
         }
+    }
+    bullets
+}
+
+/// The CV line that shares at least `COMPANY_MATCH_TOKENS` distinct tokens with
+/// the company phrase and the highest summed token weight; ties go to the line
+/// that comes first in the CV.
+fn company_line(cv: &Cv, matcher: &Matcher, focus: &str) -> Option<LetterLine> {
+    let phrase = meaningful_tokens(focus);
+    let mut best: Option<(f32, LetterLine)> = None;
+    for (job, text) in letter_bullets(cv) {
+        let shared = meaningful_tokens(text)
+            .intersection(&phrase)
+            .cloned()
+            .collect::<Vec<_>>();
+        if shared.len() < COMPANY_MATCH_TOKENS {
+            continue;
+        }
+        let weight: f32 = shared.iter().map(|token| matcher.weight(token)).sum();
+        if best.as_ref().is_none_or(|(top, _)| weight > *top) {
+            best = Some((
+                weight,
+                LetterLine {
+                    text: text.to_owned(),
+                    job,
+                    matched: "company",
+                    requirement: None,
+                },
+            ));
+        }
+    }
+    best.map(|(_, line)| line)
+}
+
+/// The best requirement-matched CV lines, highest score first and ties in CV
+/// order, without duplicates and without the company-matched line.
+fn top_bullets(
+    cv: &Cv,
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    limit: usize,
+    exclude: Option<&str>,
+) -> Vec<LetterLine> {
+    let mut selected: Vec<(f32, usize, LetterLine)> = Vec::new();
+    for (order, (job, text)) in letter_bullets(cv).into_iter().enumerate() {
+        let tokens = meaningful_tokens(text);
+        let (score, matches) = score_block(requirements, matcher, &tokens);
+        if matches.is_empty() {
+            continue;
+        }
+        let requirement = best_requirement(requirements, matcher, &tokens, &matches);
+        selected.push((
+            score,
+            order,
+            LetterLine {
+                text: text.to_owned(),
+                job,
+                matched: "requirement",
+                requirement: Some(requirements[requirement].title.clone()),
+            },
+        ));
     }
     selected.sort_by(|left, right| {
         right
@@ -1391,12 +1617,35 @@ fn top_bullets(
             .then_with(|| left.1.cmp(&right.1))
     });
     let mut seen = BTreeSet::new();
+    if let Some(exclude) = exclude {
+        seen.insert(exclude.to_owned());
+    }
     selected
         .into_iter()
-        .filter(|(_, _, text)| seen.insert(text.clone()))
-        .map(|(_, _, text)| text)
+        .filter(|(_, _, line)| seen.insert(line.text.clone()))
+        .map(|(_, _, line)| line)
         .take(limit)
         .collect()
+}
+
+/// Of the requirements a line matches, the one contributing most to its
+/// score; the first in requirement order on a tie.
+fn best_requirement(
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    tokens: &BTreeSet<String>,
+    matches: &[usize],
+) -> usize {
+    let mut best = matches[0];
+    let mut top = matcher.score(&requirements[best], tokens);
+    for &index in &matches[1..] {
+        let score = matcher.score(&requirements[index], tokens);
+        if score > top {
+            best = index;
+            top = score;
+        }
+    }
+    best
 }
 
 fn summary_text(cv: &Cv) -> Option<String> {
@@ -1746,6 +1995,328 @@ Frontend developer with experience building React and TypeScript applications.
             evidence.iter().all(|sentence| CV.contains(sentence)),
             "evidence wording is verbatim"
         );
+    }
+
+    #[test]
+    fn neutral_letter_is_byte_identical_to_v1() {
+        // Captured from the v1 generator before the company forms existed.
+        const V1: &str = "Dear Hiring Team,\n\nI am applying for the Frontend Developer position at Acme.\n\nMy experience includes:\n\n- Built reusable React and TypeScript components for a customer portal.\n- Integrated REST APIs into backend microservices.\n- Wrote Playwright end-to-end tests.\n\nThank you for considering my application.\n\nKind regards,\nAlex Example\n";
+        let output = compose_with(&report(), &["cover_letter"]);
+        assert_eq!(output.documents[0].content, V1);
+        let letter = output.letter.unwrap();
+        assert_eq!(letter.form, "neutral");
+        assert_eq!(letter.dropped, 0);
+        assert_eq!(
+            letter
+                .lines
+                .iter()
+                .map(|line| (
+                    line.matched,
+                    line.job.as_deref(),
+                    line.requirement.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "requirement",
+                    Some("Frontend Developer - Acme"),
+                    Some("Experience building React applications with TypeScript")
+                ),
+                (
+                    "requirement",
+                    Some("Frontend Developer - Acme"),
+                    Some("Experience with REST APIs and automated tests")
+                ),
+                (
+                    "requirement",
+                    Some("Frontend Developer - Acme"),
+                    Some("Experience with REST APIs and automated tests")
+                ),
+            ]
+        );
+        // The CV alone carries no letter evidence.
+        assert!(compose_with(&report(), &["cv"]).letter.is_none());
+        // A phrase without a company name changes nothing either.
+        let (content, letter) = letter_for(
+            CV,
+            &report(),
+            None,
+            Some("Frontend Developer"),
+            Some("builds React tools"),
+        );
+        assert_eq!(letter.form, "neutral");
+        assert_eq!(
+            content,
+            V1.replace(" position at Acme.", " position."),
+            "no company name, no company paragraph"
+        );
+    }
+
+    fn letter_for(
+        cv: &str,
+        report: &Value,
+        company: Option<&str>,
+        role: Option<&str>,
+        focus: Option<&str>,
+    ) -> (String, LetterEvidence) {
+        let snapshots = [("cv.md", cv.as_bytes())];
+        let kinds = vec!["cover_letter".to_owned()];
+        let output = compose(&Request {
+            posting: "",
+            report: Some(report),
+            snapshots: &snapshots,
+            kinds: &kinds,
+            company,
+            role,
+            focus,
+            source: None,
+            source_url: None,
+        })
+        .unwrap();
+        let content = output.documents[0].content.clone();
+        (content, output.letter.unwrap())
+    }
+
+    #[test]
+    fn company_phrase_with_a_matching_cv_line_quotes_it_once() {
+        let (content, letter) = letter_for(
+            CV,
+            &report(),
+            Some("Acme"),
+            Some("Frontend Developer"),
+            Some("builds React and TypeScript tools for customer portals"),
+        );
+        assert_eq!(
+            content,
+            "Dear Hiring Team,\n\n\
+             I am applying for the Frontend Developer position at Acme.\n\n\
+             Acme builds React and TypeScript tools for customer portals. That is close to work I have already done:\n\n\
+             - Built reusable React and TypeScript components for a customer portal.\n\n\
+             The requirements in the posting also match my experience:\n\n\
+             - Integrated REST APIs into backend microservices.\n\
+             - Wrote Playwright end-to-end tests.\n\n\
+             I would welcome the chance to discuss how I can contribute at Acme.\n\n\
+             Thank you for considering my application.\n\n\
+             Kind regards,\nAlex Example\n"
+        );
+        assert_eq!(letter.form, "company_match");
+        assert_eq!(letter.dropped, 0);
+        assert_eq!(
+            letter
+                .lines
+                .iter()
+                .map(|line| (
+                    line.matched,
+                    line.text.as_str(),
+                    line.requirement.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "company",
+                    "Built reusable React and TypeScript components for a customer portal.",
+                    None
+                ),
+                (
+                    "requirement",
+                    "Integrated REST APIs into backend microservices.",
+                    Some("Experience with REST APIs and automated tests")
+                ),
+                (
+                    "requirement",
+                    "Wrote Playwright end-to-end tests.",
+                    Some("Experience with REST APIs and automated tests")
+                ),
+            ],
+            "the company-matched line, the strongest requirement line, is not repeated"
+        );
+        assert_eq!(
+            letter.lines[0].job.as_deref(),
+            Some("Frontend Developer - Acme")
+        );
+        // A company line need not match any requirement.
+        let (content, letter) = letter_for(
+            CV,
+            &report(),
+            Some("Acme"),
+            None,
+            Some("turns sales data into decisions"),
+        );
+        assert!(content.contains(
+            "Acme turns sales data into decisions. That is close to work I have already done:\n\n- Analysed sales data with SQL.\n\n"
+        ));
+        assert_eq!(letter.lines.len(), 3);
+        assert_eq!(
+            letter.lines[0].job.as_deref(),
+            Some("Business Analyst - Beta")
+        );
+    }
+
+    #[test]
+    fn company_phrase_without_a_matching_cv_line_keeps_three_requirement_lines() {
+        let (content, letter) = letter_for(
+            CV,
+            &report(),
+            Some("Acme"),
+            Some("Frontend Developer"),
+            Some("makes accounting software for small firms"),
+        );
+        assert_eq!(
+            content,
+            "Dear Hiring Team,\n\n\
+             I am applying for the Frontend Developer position at Acme.\n\n\
+             Acme makes accounting software for small firms, and I would like to contribute to that work.\n\n\
+             The requirements in the posting match my experience:\n\n\
+             - Built reusable React and TypeScript components for a customer portal.\n\
+             - Integrated REST APIs into backend microservices.\n\
+             - Wrote Playwright end-to-end tests.\n\n\
+             I would welcome the chance to discuss how I can contribute at Acme.\n\n\
+             Thank you for considering my application.\n\n\
+             Kind regards,\nAlex Example\n"
+        );
+        assert_eq!(letter.form, "company");
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == "requirement"));
+        // One shared token is not enough.
+        let (_, letter) = letter_for(
+            CV,
+            &report(),
+            Some("Acme"),
+            None,
+            Some("serves customer teams"),
+        );
+        assert_eq!(letter.form, "company");
+    }
+
+    #[test]
+    fn stop_words_never_count_as_shared_vocabulary() {
+        let cv = "# Alex Example\n\n## Experience\n\n### Engineer - Initech\n\n- Maintained the company platform services and systems.\n- Built React dashboards.\n";
+        let report =
+            json!({"criteria": [{"title": "React dashboards", "weight": 10, "status": "meets"}]});
+        let (content, letter) = letter_for(
+            cv,
+            &report,
+            Some("Initech"),
+            None,
+            Some("offers company platform services and systems"),
+        );
+        assert_eq!(letter.form, "company");
+        assert!(!content.contains("Maintained the company platform"));
+    }
+
+    #[test]
+    fn equally_strong_company_matches_resolve_by_cv_order() {
+        let first = "- Maintained data pipelines for finance.";
+        let second = "- Migrated data pipelines to the cloud.";
+        let report =
+            json!({"criteria": [{"title": "Data pipelines", "weight": 10, "status": "meets"}]});
+        for (order, expected) in [([first, second], first), ([second, first], second)] {
+            let cv = format!(
+                "# Alex Example\n\n## Experience\n\n### Engineer - Initech\n\n{}\n\n## Projects\n\n### Side project\n\n{}\n",
+                order[0], order[1]
+            );
+            let (_, letter) = letter_for(
+                &cv,
+                &report,
+                Some("Contoso"),
+                None,
+                Some("runs data pipelines for retailers"),
+            );
+            assert_eq!(letter.form, "company_match");
+            assert_eq!(letter.lines[0].text, expected.trim_start_matches("- "));
+            assert_eq!(letter.lines[0].job.as_deref(), Some("Engineer - Initech"));
+            assert_eq!(letter.lines[1].job.as_deref(), Some("Side project"));
+        }
+    }
+
+    #[test]
+    fn company_letters_are_deterministic() {
+        let compose_twice = || {
+            letter_for(
+                CV,
+                &report(),
+                Some("Acme"),
+                Some("Frontend Developer"),
+                Some("builds React and TypeScript tools for customer portals"),
+            )
+        };
+        assert_eq!(compose_twice(), compose_twice());
+    }
+
+    #[test]
+    fn long_letters_drop_the_lowest_ranked_requirement_lines() {
+        let padding = "with careful reviews and clear notes ".repeat(20);
+        let bullets = (1..=3)
+            .map(|index| format!("- Built React dashboards for team {index} {padding}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cv =
+            format!("# Alex Example\n\n## Experience\n\n### Engineer - Initech\n\n{bullets}\n");
+        let report =
+            json!({"criteria": [{"title": "React dashboards", "weight": 10, "status": "meets"}]});
+        for (company, focus, form) in [
+            (None, None, "neutral"),
+            (Some("Initech"), Some("sells garden furniture"), "company"),
+            (
+                Some("Initech"),
+                Some("builds React dashboards"),
+                "company_match",
+            ),
+        ] {
+            let (content, letter) = letter_for(&cv, &report, company, None, focus);
+            assert_eq!(letter.form, form);
+            assert!(content.chars().count() <= LETTER_CHARACTER_BUDGET, "{form}");
+            assert_eq!(
+                letter.lines.len() + letter.dropped,
+                LETTER_CV_LINES,
+                "{form}"
+            );
+            assert!(letter.dropped > 0, "{form}");
+            for line in &letter.lines {
+                assert!(
+                    content.contains(&format!("- {}\n", line.text)),
+                    "{form}: CV lines are never shortened"
+                );
+            }
+            assert_eq!(
+                letter.lines.last().unwrap().text.trim_end(),
+                format!(
+                    "Built React dashboards for team {} {padding}",
+                    letter.lines.len()
+                )
+                .trim_end(),
+                "{form}: the lowest-ranked lines go first"
+            );
+        }
+        // A single line over the budget is kept whole rather than shortened.
+        let cv = format!(
+            "# Alex Example\n\n## Experience\n\n### Engineer - Initech\n\n- Built React dashboards {}\n",
+            padding.repeat(3)
+        );
+        let (content, letter) = letter_for(&cv, &report, None, None, None);
+        assert!(content.chars().count() > LETTER_CHARACTER_BUDGET);
+        assert_eq!((letter.lines.len(), letter.dropped), (1, 0));
+    }
+
+    #[test]
+    fn a_company_name_that_looks_like_a_list_marker_stays_text() {
+        assert_eq!(paragraph_start("1. FC Example"), "1\\. FC Example");
+        assert_eq!(paragraph_start("2) Studio"), "2\\) Studio");
+        assert_eq!(paragraph_start("7."), "7\\.");
+        for unchanged in ["Acme", "3M", "1.FC", "1&1", "2023 Labs", "1234567890. Big"] {
+            assert_eq!(paragraph_start(unchanged), unchanged);
+        }
+        let (content, _) = letter_for(
+            CV,
+            &report(),
+            Some("1. FC Example"),
+            None,
+            Some("makes accounting software"),
+        );
+        assert!(content.contains("\n\n1\\. FC Example makes accounting software, and"));
+        assert!(content.contains("I am applying for a position at 1. FC Example."));
     }
 
     #[test]
