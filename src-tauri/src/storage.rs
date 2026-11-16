@@ -30,6 +30,11 @@ fn error(code: &'static str, message: &'static str) -> StorageError {
     StorageError { code, message }
 }
 
+/// The fixed rejection for a request field outside its allowed values.
+pub(crate) fn invalid_request() -> StorageError {
+    error("invalid", INVALID_MESSAGE)
+}
+
 fn default_run_provider() -> String {
     "jev".into()
 }
@@ -70,6 +75,9 @@ pub struct GenerateDocumentsRequest {
     pub evaluation_id: String,
     pub kinds: Vec<String>,
     pub replace_existing: bool,
+    /// Document Generator for this generation only; absent uses the default.
+    #[serde(default)]
+    pub generator: Option<String>,
 }
 
 /// Ephemeral direct-tailoring request: posting + source paths, no Evaluation.
@@ -81,6 +89,9 @@ pub struct DirectDocumentsRequest {
     pub posting: String,
     pub paths: Vec<String>,
     pub kinds: Vec<String>,
+    /// Document Generator for this generation only; absent uses the default.
+    #[serde(default)]
+    pub generator: Option<String>,
 }
 
 pub fn validate_direct_documents_request(
@@ -1479,6 +1490,7 @@ mod tests {
             evaluation_id: "1".into(),
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
+            generator: None,
         };
         assert_eq!(
             validate_generate_documents_request(&request).unwrap().1,
@@ -1509,6 +1521,7 @@ mod tests {
             posting: "Junior frontend posting".into(),
             paths: vec![r"C:\career\cv.md".into()],
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
+            generator: None,
         };
         // Direct requests carry no evaluation id; kinds still dedupe.
         assert_eq!(

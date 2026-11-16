@@ -2,7 +2,7 @@
 //! Callers own input capture/storage and retain their operation guard through persistence.
 #[cfg(test)]
 use crate::operation_tests;
-use crate::{active_operation::Operation, opencode, setup::Config, sources, storage};
+use crate::{active_operation::Operation, documents, opencode, setup::Config, sources, storage};
 
 pub(crate) enum Origin<'a> {
     Evaluation {
@@ -46,21 +46,77 @@ impl Origin<'_> {
     }
 }
 
-pub(crate) async fn check_readiness() -> Result<(), storage::StorageError> {
-    let diagnostic = opencode::diagnostic().await;
-    if diagnostic.status != "ready" {
-        return Err(storage::StorageError {
-            code: "opencode_unavailable",
-            message: diagnostic.message,
-        });
-    }
-    Ok(())
+/// A Document Generator: the component that writes a CV or cover letter.
+/// Commands, storage and the UI never branch on it; `execute` holds the only
+/// choice between the two implementations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Generator {
+    /// The built-in algorithm in `documents.rs`; it runs on this device.
+    Algorithm,
+    /// The external OpenCode agent with its own provider configuration.
+    OpenCode,
 }
 
-/// Materialize only captured bytes, execute the existing trusted process adapter,
-/// settle cancellation and cleanup, then return exactly the requested documents.
+impl Generator {
+    const ALL: [Self; 2] = [Self::Algorithm, Self::OpenCode];
+
+    /// The id carried by generation requests.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Algorithm => "algorithm",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|generator| generator.id() == id)
+    }
+
+    /// The requested generator, or the default when the request names none.
+    /// An unknown id is the fixed `invalid` request error.
+    pub(crate) fn resolve(requested: Option<&str>) -> Result<Self, storage::StorageError> {
+        match requested {
+            None => Ok(Self::OpenCode),
+            Some(id) => Self::from_id(id).ok_or_else(storage::invalid_request),
+        }
+    }
+
+    /// Whether this generator can run now. The built-in generator needs nothing
+    /// beyond the saved configuration, which the commands check afterwards.
+    pub(crate) async fn check_readiness(self) -> Result<(), storage::StorageError> {
+        match self {
+            Self::Algorithm => Ok(()),
+            Self::OpenCode => {
+                let diagnostic = opencode::diagnostic().await;
+                if diagnostic.status != "ready" {
+                    return Err(storage::StorageError {
+                        code: "opencode_unavailable",
+                        message: diagnostic.message,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What a generator produced before the shared acceptance handoff.
+struct Produced {
+    /// `Err` is an adapter request rejection before execution; it fabricates no Run.
+    attempt: Result<storage::GenerationAttempt, storage::StorageError>,
+    /// A terminal failure the generator observed, applied unless cancellation wins.
+    failure: Option<(&'static str, &'static str, storage::StorageError)>,
+    /// The generator itself observed the cancellation.
+    cancelled: bool,
+    /// Materialized snapshots, removed after acceptance.
+    workspace: Option<tempfile::TempDir>,
+}
+
+/// Run the chosen generator on captured inputs, settle cancellation and cleanup,
+/// then return exactly the requested documents.
 pub(crate) async fn execute(
     config: &Config,
+    generator: Generator,
     origin: Origin<'_>,
     kinds: &[String],
     operation: &Operation<'_>,
@@ -90,18 +146,122 @@ pub(crate) async fn execute(
             "jobfinder-direct-documents-",
         ),
     };
-    let temporary = tempfile::Builder::new()
+    let inputs = Inputs {
+        posting,
+        report,
+        snapshots: &snapshots,
+        kinds,
+        started,
+    };
+    let produced = match generator {
+        Generator::Algorithm => algorithm_attempt(&inputs),
+        Generator::OpenCode => {
+            opencode_attempt(config, &origin, &inputs, prefix, operation).await?
+        }
+    };
+    #[cfg(test)]
+    operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
+    let completed_without_cancellation = operation.begin_acceptance();
+    #[cfg(test)]
+    operation_tests::pause(config, operation_tests::Phase::Accepting).await;
+    let cleanup = match produced.workspace {
+        Some(workspace) => workspace
+            .close()
+            .map_err(|_| origin.error(Failure::WorkingDirectory)),
+        None => Ok(()),
+    };
+    let mut attempt = produced.attempt?;
+    if !completed_without_cancellation || produced.cancelled {
+        attempt.reject("cancelled", "cancelled", origin.error(Failure::Cancelled));
+    } else if let Some((lifecycle, outcome, error)) = produced.failure {
+        attempt.reject(lifecycle, outcome, error);
+    }
+    if let Err(error) = cleanup {
+        attempt.reject("failed", "cleanup_failed", error);
+    }
+    attempt.duration_ms = started.elapsed().as_millis() as i64;
+    Ok(attempt)
+}
+
+/// The captured inputs both generators work from.
+struct Inputs<'a> {
+    posting: &'a str,
+    report: Option<&'a serde_json::Value>,
+    snapshots: &'a [(&'a str, &'a [u8])],
+    kinds: &'a [String],
+    started: std::time::Instant,
+}
+
+/// Compose on this device from the Primary CV. A composition error is a failed
+/// generation, recorded like any other rejected attempt.
+fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
+    let request = documents::Request {
+        posting: inputs.posting,
+        report: inputs.report,
+        snapshots: inputs.snapshots,
+        kinds: inputs.kinds,
+        company: None,
+        role: None,
+    };
+    let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
+    let composition_started = std::time::Instant::now();
+    let (documents, prompt, failure) = match documents::compose(&request) {
+        Ok(output) => (output.documents, output.prompt, None),
+        Err(error) => (
+            Vec::new(),
+            documents::failure_prompt(&request),
+            Some(("failed", error.code, error)),
+        ),
+    };
+    Produced {
+        attempt: Ok(storage::GenerationAttempt {
+            result: Ok(documents),
+            lifecycle: "completed",
+            provider: documents::PROVIDER,
+            endpoint: documents::ENDPOINT,
+            prompt_version: documents::PROMPT_VERSION,
+            contract_version: documents::CONTRACT_VERSION,
+            prompt,
+            model: documents::MODEL.into(),
+            effort: documents::EFFORT.into(),
+            diagnostics: Vec::new(),
+            duration_ms: 0,
+            stage_timings: storage::StageTimings {
+                prompt_build_ms,
+                model_run_ms: composition_started.elapsed().as_millis() as i64,
+                normalization_ms: 0,
+                persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
+            },
+        }),
+        failure,
+        cancelled: false,
+        workspace: None,
+    }
+}
+
+/// Materialize only captured bytes and execute the existing trusted process adapter.
+async fn opencode_attempt(
+    config: &Config,
+    origin: &Origin<'_>,
+    inputs: &Inputs<'_>,
+    prefix: &str,
+    operation: &Operation<'_>,
+) -> Result<Produced, storage::StorageError> {
+    let kinds = inputs.kinds;
+    let workspace = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in(&config.working_directory)
         .map_err(|_| origin.error(Failure::WorkingDirectory))?;
-    let mapping = materialize(temporary.path(), &snapshots)?;
-    let directory = temporary.path().to_string_lossy();
-    let prompt = match report {
-        Some(report) => opencode::documents_prompt(posting, report, &directory, &mapping, kinds),
-        None => opencode::documents_prompt_direct(posting, &directory, &mapping, kinds),
+    let mapping = materialize(workspace.path(), inputs.snapshots)?;
+    let directory = workspace.path().to_string_lossy();
+    let prompt = match inputs.report {
+        Some(report) => {
+            opencode::documents_prompt(inputs.posting, report, &directory, &mapping, kinds)
+        }
+        None => opencode::documents_prompt_direct(inputs.posting, &directory, &mapping, kinds),
     };
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-    let prompt_build_ms = started.elapsed().as_millis() as i64;
+    let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let model_started = std::time::Instant::now();
     let run_result = opencode::run_trusted(
         config,
@@ -113,16 +273,14 @@ pub(crate) async fn execute(
     )
     .await;
     let model_run_ms = model_started.elapsed().as_millis() as i64;
-    #[cfg(test)]
-    operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
-    let completed_without_cancellation = operation.begin_acceptance();
-    #[cfg(test)]
-    operation_tests::pause(config, operation_tests::Phase::Accepting).await;
-    let cleanup = temporary
-        .close()
-        .map_err(|_| origin.error(Failure::WorkingDirectory));
-    // Adapter request rejection occurs before execution, so it fabricates no Run.
-    let output = run_result.map_err(|_| origin.error(Failure::Request))?;
+    let Ok(output) = run_result else {
+        return Ok(Produced {
+            attempt: Err(origin.error(Failure::Request)),
+            failure: None,
+            cancelled: false,
+            workspace: Some(workspace),
+        });
+    };
     let normalization_started = std::time::Instant::now();
     let valid = output.lifecycle == "completed"
         && output.documents.as_ref().is_some_and(|documents| {
@@ -131,47 +289,10 @@ pub(crate) async fn execute(
                     .iter()
                     .all(|document| kinds.contains(&document.kind))
         });
-    let documents = output
-        .documents
-        .unwrap_or_default()
-        .into_iter()
-        .map(|document| storage::GeneratedDocumentInput {
-            kind: document.kind,
-            content: document.content,
-        })
-        .collect();
-    let mut attempt = storage::GenerationAttempt {
-        result: Ok(documents),
-        lifecycle: "completed",
-        provider: "opencode",
-        endpoint: "unknown",
-        prompt_version: opencode::DOCUMENTS_PROMPT_VERSION,
-        contract_version: opencode::CONTRACT_VERSION,
-        prompt,
-        model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
-        effort: output.effort.unwrap_or_else(|| "inherited".into()),
-        diagnostics: output
-            .diagnostics
-            .into_iter()
-            .map(|diagnostic| storage::DiagnosticInput {
-                kind: diagnostic.stream.into(),
-                content: diagnostic.content,
-            })
-            .collect(),
-        duration_ms: 0,
-        stage_timings: storage::StageTimings {
-            prompt_build_ms,
-            model_run_ms,
-            normalization_ms: 0,
-            persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
-        },
-    };
-    if !completed_without_cancellation || output.lifecycle == "cancelled" {
-        attempt.reject("cancelled", "cancelled", origin.error(Failure::Cancelled));
-    } else if matches!(output.outcome, "unavailable" | "incompatible_version") {
-        attempt.reject("failed", output.outcome, origin.error(Failure::OpenCode));
+    let failure = if matches!(output.outcome, "unavailable" | "incompatible_version") {
+        Some(("failed", output.outcome, origin.error(Failure::OpenCode)))
     } else if output.outcome == "provider_error" {
-        attempt.reject("failed", output.outcome, origin.error(Failure::Provider));
+        Some(("failed", output.outcome, origin.error(Failure::Provider)))
     } else if !valid {
         let lifecycle = if output.lifecycle == "incomplete" {
             "incomplete"
@@ -183,14 +304,50 @@ pub(crate) async fn execute(
         } else {
             output.outcome
         };
-        attempt.reject(lifecycle, outcome, origin.error(Failure::Output));
-    }
-    if let Err(error) = cleanup {
-        attempt.reject("failed", "cleanup_failed", error);
-    }
-    attempt.duration_ms = started.elapsed().as_millis() as i64;
-    attempt.stage_timings.normalization_ms = normalization_started.elapsed().as_millis() as i64;
-    Ok(attempt)
+        Some((lifecycle, outcome, origin.error(Failure::Output)))
+    } else {
+        None
+    };
+    let documents = output
+        .documents
+        .unwrap_or_default()
+        .into_iter()
+        .map(|document| storage::GeneratedDocumentInput {
+            kind: document.kind,
+            content: document.content,
+        })
+        .collect();
+    Ok(Produced {
+        attempt: Ok(storage::GenerationAttempt {
+            result: Ok(documents),
+            lifecycle: "completed",
+            provider: "opencode",
+            endpoint: "unknown",
+            prompt_version: opencode::DOCUMENTS_PROMPT_VERSION,
+            contract_version: opencode::CONTRACT_VERSION,
+            prompt,
+            model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
+            effort: output.effort.unwrap_or_else(|| "inherited".into()),
+            diagnostics: output
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| storage::DiagnosticInput {
+                    kind: diagnostic.stream.into(),
+                    content: diagnostic.content,
+                })
+                .collect(),
+            duration_ms: 0,
+            stage_timings: storage::StageTimings {
+                prompt_build_ms,
+                model_run_ms,
+                normalization_ms: normalization_started.elapsed().as_millis() as i64,
+                persistence_ms: 0, // Filled by the saved adapter; direct drafts never persist.
+            },
+        }),
+        failure,
+        cancelled: output.lifecycle == "cancelled",
+        workspace: Some(workspace),
+    })
 }
 
 fn materialize(

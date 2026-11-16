@@ -29,6 +29,13 @@ pub(crate) struct Request<'a> {
 
 pub(crate) struct Output {
     pub documents: Vec<GeneratedDocumentInput>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests read coverage until the generation explanation (plan step 11) records it"
+        )
+    )]
     pub coverage: Coverage,
     pub prompt: String,
 }
@@ -1465,7 +1472,7 @@ fn build_prompt(
         .collect::<Vec<_>>();
     json!({
         "version": PROMPT_VERSION,
-        "origin": if request.report.is_some() { "evaluation" } else { "direct" },
+        "origin": origin(request),
         "kinds": request.kinds,
         "primaryCv": path,
         "bytes": bytes.len(),
@@ -1476,6 +1483,25 @@ fn build_prompt(
         "role": request.role,
     })
     .to_string()
+}
+
+/// The provenance record of a generation that failed before `compose` could
+/// build its prompt, so the failed Run still records what was requested.
+pub(crate) fn failure_prompt(request: &Request<'_>) -> String {
+    json!({
+        "version": PROMPT_VERSION,
+        "origin": origin(request),
+        "kinds": request.kinds,
+    })
+    .to_string()
+}
+
+fn origin(request: &Request<'_>) -> &'static str {
+    if request.report.is_some() {
+        "evaluation"
+    } else {
+        "direct"
+    }
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {

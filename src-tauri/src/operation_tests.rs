@@ -3358,3 +3358,224 @@ fn discarded_session_retry_cannot_recreate_work_and_releases_its_ownership() {
         "accepted"
     );
 }
+
+const ENGLISH_CV: &str = "# Alex Example\n\n## Summary\n\nSystems developer.\n\n## Experience\n\n### Rust Developer - Acme\n\n- Built Rust systems experience into production services.\n- Maintained PostgreSQL schemas.\n";
+const GERMAN_CV: &str = "# Alex Beispiel\n\n## Berufserfahrung\n\n### Entwickler - Acme\n\n- Entwicklung von Rust Diensten.\n";
+const REQUIREMENTS_POSTING: &str = "Requirements:\nRust systems experience";
+
+/// Save `content` as the only career material, so it is the Primary CV.
+fn primary_cv(fixture: &mut Fixture, content: &str) -> std::path::PathBuf {
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, content).unwrap();
+    fixture.config.career_material_paths = vec![source.to_string_lossy().into_owned()];
+    fixture.save_config();
+    source
+}
+
+fn with_generator(mut request: Value, generator: &str) -> Value {
+    request["request"]["generator"] = json!(generator);
+    request
+}
+
+fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
+    json!({"request": {"posting": REQUIREMENTS_POSTING, "paths": [source], "kinds": kinds}})
+}
+
+#[test]
+fn algorithm_generates_direct_documents_without_opencode() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let request = with_generator(
+        direct_from(&source, json!(["cv", "cover_letter"])),
+        "algorithm",
+    );
+    let documents = fixture.call("generate_documents_direct", request).unwrap();
+    let documents = documents.as_array().unwrap();
+    assert_eq!(documents.len(), 2);
+    let content = |kind: &str| {
+        documents
+            .iter()
+            .find(|document| document["kind"] == kind)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(content("cv").contains("- Built Rust systems experience into production services."));
+    assert!(content("cover_letter").starts_with("Dear Hiring Team,"));
+    assert!(
+        std::fs::read_dir(&fixture.config.working_directory)
+            .unwrap()
+            .next()
+            .is_none(),
+        "the built-in generator materializes nothing"
+    );
+    assert!(
+        fixture.app.state::<ActiveOperations>().begin().is_ok(),
+        "generation must release the active slot"
+    );
+    // Absent still means OpenCode, whose readiness gates first.
+    assert_eq!(
+        fixture
+            .call(
+                "generate_documents_direct",
+                direct_from(&source, json!(["cv"]))
+            )
+            .unwrap_err()["code"],
+        "opencode_unavailable"
+    );
+    assert_eq!(
+        fixture
+            .call(
+                "generate_documents_direct",
+                with_generator(direct_from(&source, json!(["cv"])), "opencode")
+            )
+            .unwrap_err()["code"],
+        "opencode_unavailable"
+    );
+}
+
+#[test]
+fn algorithm_failures_and_unknown_generators_use_fixed_errors() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, GERMAN_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let error = fixture
+        .call(
+            "generate_documents_direct",
+            with_generator(direct_from(&source, json!(["cover_letter"])), "algorithm"),
+        )
+        .unwrap_err();
+    assert_eq!(error["code"], "primary_cv_not_english");
+    assert_eq!(error["message"], "The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.");
+    for generator in ["gpt", "Algorithm", ""] {
+        for (command, request) in [
+            (
+                "generate_documents_direct",
+                direct_from(&source, json!(["cv"])),
+            ),
+            ("generate_documents", generate(&json!({"id": "1"}), false)),
+        ] {
+            assert_eq!(
+                fixture
+                    .call(command, with_generator(request, generator))
+                    .unwrap_err()["code"],
+                "invalid",
+                "{command} accepted generator {generator:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn algorithm_cancellation_before_acceptance_wins() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    let gate = Gate::new(&fixture.config, Phase::OutputReady);
+    let generation = pending(
+        &fixture.window,
+        "generate_documents_direct",
+        with_generator(direct_from(&source, json!(["cv"])), "algorithm"),
+    );
+    gate.wait();
+    fixture.call("cancel_active_evaluation", json!({})).unwrap();
+    gate.open();
+    assert_eq!(generation.join().unwrap().unwrap_err()["code"], "cancelled");
+    assert_eq!(
+        fixture
+            .call(
+                "generate_documents_direct",
+                with_generator(direct_from(&source, json!(["cv"])), "algorithm")
+            )
+            .unwrap()[0]["kind"],
+        "cv",
+        "cancellation releases the active slot"
+    );
+}
+
+#[test]
+fn postgres_algorithm_generation_records_local_provenance() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "missing");
+    let evaluate = |fixture: &Fixture| {
+        let accepted = fixture
+            .call(
+                "start_evaluation",
+                json!({"posting": REQUIREMENTS_POSTING, "paths": [source],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:1"}),
+            )
+            .unwrap();
+        fixture.take_events();
+        assert_eq!(accepted["lifecycle"], "accepted");
+        accepted
+    };
+    let accepted = evaluate(&fixture);
+    let mut request = with_generator(generate(&accepted, false), "algorithm");
+    request["request"]["kinds"] = json!(["cv", "cover_letter"]);
+    let documents = fixture.call("generate_documents", request).unwrap();
+    assert_eq!(documents.as_array().unwrap().len(), 2);
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    let run = loaded["runs"].as_array().unwrap().last().unwrap();
+    assert_eq!(run["purpose"], "document_generation");
+    assert_eq!(run["lifecycle"], "completed");
+    assert_eq!(run["priorRunId"], accepted["reportRunId"]);
+    for (field, expected) in [
+        ("provider", "local"),
+        ("endpoint", "local"),
+        ("model", "jobfinder.algorithm"),
+        ("effort", "deterministic"),
+        ("promptVersion", "documents.algorithm.v1"),
+        ("contractVersion", "jobfinder.run.v1"),
+    ] {
+        assert_eq!(run[field], expected, "{field}");
+    }
+    let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(prompt["version"], "documents.algorithm.v1");
+    assert_eq!(prompt["origin"], "evaluation");
+    for document in documents.as_array().unwrap() {
+        assert_eq!(document["generationRunId"], run["id"]);
+        assert!(loaded["documents"].as_array().unwrap().contains(document));
+    }
+    assert_eq!(loaded["documents"].as_array().unwrap().len(), 2);
+
+    // A non-English Primary CV is a failed Run with only the fixed outcome.
+    primary_cv(&mut fixture, GERMAN_CV);
+    let german = evaluate(&fixture);
+    let error = fixture
+        .call(
+            "generate_documents",
+            with_generator(generate(&german, false), "algorithm"),
+        )
+        .unwrap_err();
+    assert_eq!(error["code"], "primary_cv_not_english");
+    let reloaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": german["id"]}))
+        .unwrap();
+    assert!(reloaded["documents"].as_array().unwrap().is_empty());
+    let runs = reloaded["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), german["runs"].as_array().unwrap().len() + 1);
+    let failed = runs.last().unwrap();
+    assert_eq!(failed["purpose"], "document_generation");
+    assert_eq!(failed["lifecycle"], "failed");
+    assert_eq!(failed["provider"], "local");
+    assert_eq!(failed["promptVersion"], "documents.algorithm.v1");
+    let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        prompt,
+        json!({"version": "documents.algorithm.v1", "origin": "evaluation", "kinds": ["cv"]})
+    );
+    assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["diagnostics"][0]["kind"], "generation_outcome");
+    let bytes =
+        serde_json::from_value::<Vec<u8>>(failed["diagnostics"][0]["content"].clone()).unwrap();
+    let outcome: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(outcome["outcome"], "primary_cv_not_english");
+    assert_eq!(outcome["code"], "primary_cv_not_english");
+}

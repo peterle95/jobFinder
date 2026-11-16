@@ -2,23 +2,21 @@
 
 mod active_operation;
 mod command_store;
+mod documents;
 mod evaluation;
 mod evaluation_run;
 mod frozen_documents;
 mod jev;
 mod opencode;
+#[cfg(test)]
+mod operation_tests;
 mod provider;
 mod secrets;
+#[cfg(test)]
+mod session_tests;
 mod setup;
 mod sources;
 mod storage;
-// Not wired to a command yet; the generator seam (plan step 2) removes this allow.
-#[allow(dead_code)]
-mod documents;
-#[cfg(test)]
-mod operation_tests;
-#[cfg(test)]
-mod session_tests;
 
 use active_operation::ActiveOperations;
 use command_store::{CommandStore, Session};
@@ -391,7 +389,8 @@ async fn generate_documents(
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    frozen_documents::check_readiness().await?;
+    let generator = frozen_documents::Generator::resolve(request.generator.as_deref())?;
+    generator.check_readiness().await?;
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
     }
@@ -426,7 +425,7 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
-        let generation = frozen_documents::execute(&config, frozen_documents::Origin::Evaluation {
+        let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
         }, &kinds, &operation).await?;
         storage::persist_generation(
@@ -450,7 +449,8 @@ async fn generate_documents_direct(
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
-    frozen_documents::check_readiness().await?;
+    let generator = frozen_documents::Generator::resolve(request.generator.as_deref())?;
+    generator.check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
@@ -467,6 +467,7 @@ async fn generate_documents_direct(
     let operation = active_runs.begin()?;
     frozen_documents::execute(
         &config,
+        generator,
         frozen_documents::Origin::Direct {
             posting: &request.posting,
             snapshots: &snapshots,
