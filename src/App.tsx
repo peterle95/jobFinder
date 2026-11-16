@@ -961,7 +961,7 @@ function EvaluationApp() {
           {billingNotice}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
            {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here" disabled={workBusy}
-            autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
+            autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} onBlur={authoring.suggestCompany} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
             {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
@@ -1004,7 +1004,7 @@ function EvaluationApp() {
       </>}>
       <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
       {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}{tools}
-    </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
+    </ReportView> : <StartView posting={posting} onPosting={setPosting} onPostingBlur={authoring.suggestCompany} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
       onCancel={() => void cancelEvaluation()} canCancel={desktop}
       runInfo={evalBusy ? <>
         <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>

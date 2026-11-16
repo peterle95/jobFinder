@@ -3004,3 +3004,62 @@ test.each([
   expect(screen.getByText(/Tailored drafts ready\. They are not saved/)).toBeTruthy();
   expect(screen.queryByText(/Drafts are tailored precisely/)).toBeNull();
 });
+
+const companySuggestion = { name: 'Contoso', role: 'Frontend Developer', focus: 'builds shop software', sourceText: '', germanSection: false, websiteCandidates: [] };
+
+test('start screen suggests company details when the posting field is left and sends them with a tailored letter', async () => {
+  const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check.id === 'jev' ? { ...check, status: 'missing' } : check);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
+    if (command === 'run_diagnostics') return ready;
+    if (command === 'suggest_company_context') return companySuggestion;
+    if (command === 'generate_documents_direct') return [{ kind: 'cover_letter', content: '# Tailored letter' }];
+    throw new Error('Unexpected command');
+  });
+  const storage = vi.spyOn(Storage.prototype, 'setItem');
+  render(<App />);
+  const tailor = await screen.findByRole('button', { name: 'Generate tailored cover letter' });
+  const posting = screen.getByLabelText('Job posting');
+  fireEvent.change(posting, { target: { value: 'Junior frontend posting' } });
+  expect(invoke).not.toHaveBeenCalledWith('suggest_company_context', expect.anything());
+  fireEvent.blur(posting);
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Contoso'));
+  expect(invoke).toHaveBeenCalledWith('suggest_company_context', { posting: 'Junior frontend posting' });
+  expect(screen.getByText('The letter will say: Contoso builds shop software.')).toBeTruthy();
+  fireEvent.click(tailor);
+  await screen.findByDisplayValue('# Tailored letter');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds: ['cover_letter'],
+    generator: 'algorithm', company: { name: 'Contoso', role: 'Frontend Developer', focus: 'builds shop software', source: 'posting' } } });
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(storage).not.toHaveBeenCalled();
+});
+
+test('an accepted Evaluation prefills company details once and a changed posting is suggested on leaving the field', async () => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'suggest_company_context') return (args as { posting: string }).posting === 'Rust engineer' ? companySuggestion : { ...companySuggestion, name: 'Fabrikam' };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Contoso'));
+  const suggestions = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'suggest_company_context');
+  // Leaving the unchanged posting does not ask again for the same Evaluation.
+  fireEvent.blur(screen.getByLabelText('Job posting'));
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
+  expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('');
+  fireEvent.blur(screen.getByLabelText('Job posting'));
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Fabrikam'));
+  expect(suggestions()).toEqual([
+    ['suggest_company_context', { posting: 'Rust engineer' }],
+    ['suggest_company_context', { posting: 'Junior frontend posting' }],
+  ]);
+});

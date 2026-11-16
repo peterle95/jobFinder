@@ -12,18 +12,18 @@ const savedLetter: GeneratedDocument = { id: '43', kind: 'cover_letter', content
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
-  generator = 'algorithm', opencodeReady = true, runs }: {
+  generator = 'algorithm', opencodeReady = true, runs, desktop = true }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
-  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string }[];
+  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string }[]; desktop?: boolean;
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
     evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments, runs } : null,
-    posting, paths, availability: { saved: '', direct: '', desktop: true, opencodeReady }, defaultGenerator: generator, blocked: false,
+    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false,
     onDocumentsChange: (id, update) => setDocuments(previous => ({ ...previous, [id]: update(previous[id] ?? initialDocuments) })),
     refreshReadiness: () => invoke('run_diagnostics'),
   });
-  return <>{visible && authoring.workspace}{resettable && <>
+  return <>{visible && authoring.workspace}<button onClick={authoring.suggestCompany}>Leave posting field</button>{resettable && <>
     <button onClick={() => authoring.reset('saved')}>Reset saved authoring</button>
     <button onClick={() => authoring.reset()}>Reset all authoring</button>
   </>}</>;
@@ -672,4 +672,145 @@ test.each([true, false])('a built-in failure suggests OpenCode only when it is r
   render(<AuthoringDesk saved documents={[savedCv]} generator="algorithm" opencodeReady={opencodeReady} />);
   fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
   await screen.findByText(opencodeReady ? `${message} You can switch the generator to OpenCode for this document.` : message);
+});
+
+// Company details for the cover letter (plan step 10).
+const contoso = { name: 'Contoso', role: 'Data Engineer', focus: 'builds analytics for retailers', sourceText: 'Contoso builds analytics for retailers.', germanSection: false, websiteCandidates: [] };
+function mockCompany(suggestions: Record<string, unknown>[], documents: (origin: 'saved' | 'direct') => unknown = origin => origin === 'saved' ? [savedLetter] : [{ kind: 'cover_letter', content: savedLetter.content }]) {
+  let call = 0;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'suggest_company_context') return suggestions[Math.min(call++, suggestions.length - 1)];
+    if (command === 'generate_documents') return documents('saved');
+    if (command === 'generate_documents_direct') return documents('direct');
+    throw new Error('Unexpected command');
+  });
+}
+const field = (name: string) => screen.getByRole('textbox', { name }) as HTMLInputElement;
+const suggestionCalls = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'suggest_company_context');
+
+test.each(['saved', 'direct'] as const)('%s authoring prefills editable company details and sends the confirmed values', async origin => {
+  mockCompany([contoso, { ...contoso, name: 'Fabrikam', role: 'Analyst', focus: 'sells tea' }]);
+  const storage = vi.spyOn(Storage.prototype, 'setItem');
+  render(<AuthoringDesk saved={origin === 'saved'} />);
+  expect(screen.getByRole('group', { name: 'Company details for the cover letter' })).toBeTruthy();
+  // A saved Evaluation is filled when its panel opens; the direct path when the posting field is left.
+  if (origin === 'direct') {
+    expect(suggestionCalls()).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Leave posting field' }));
+  }
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  expect(suggestionCalls()).toEqual([['suggest_company_context', { posting: 'Rust engineer' }]]);
+  expect(field('Role').value).toBe('Data Engineer');
+  expect(field('What the company does').value).toBe('builds analytics for retailers');
+  expect(screen.getByText('Contoso …')).toBeTruthy();
+  expect(screen.getByText('The letter will say: Contoso builds analytics for retailers.')).toBeTruthy();
+  const command = origin === 'saved' ? 'generate_documents' : 'generate_documents_direct';
+  const request = (kinds: string[], company?: object) => origin === 'saved'
+    ? { request: { evaluationId: '40', kinds, replaceExisting: false, generator: 'algorithm', ...(company ? { company } : {}) } }
+    : { request: { posting: 'Rust engineer', paths, kinds, generator: 'algorithm', ...(company ? { company } : {}) } };
+  const letter = screen.getByRole('button', { name: origin === 'saved' ? 'Generate cover letter' : 'Generate tailored cover letter' });
+  fireEvent.click(letter);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(['cover_letter'], { name: 'Contoso', role: 'Data Engineer', focus: 'builds analytics for retailers', source: 'posting' })));
+  await waitFor(() => expect((letter as HTMLButtonElement).disabled).toBe(false));
+
+  // Edited fields survive a later suggestion; untouched ones take it.
+  fireEvent.change(field('Company'), { target: { value: '  Contoso Ltd ' } });
+  fireEvent.change(field('What the company does'), { target: { value: 'runs data platforms for shops.' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Fill from posting' }));
+  await waitFor(() => expect(field('Role').value).toBe('Analyst'));
+  expect(field('Company').value).toBe('  Contoso Ltd ');
+  expect(field('What the company does').value).toBe('runs data platforms for shops.');
+  expect(screen.getByText('The letter will say: Contoso Ltd runs data platforms for shops.')).toBeTruthy();
+  fireEvent.click(letter);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(['cover_letter'], { name: 'Contoso Ltd', role: 'Analyst', focus: 'runs data platforms for shops', source: 'user' })));
+  await waitFor(() => expect((letter as HTMLButtonElement).disabled).toBe(false));
+  // A CV does not use the company details, so they are not sent with it.
+  fireEvent.click(screen.getByRole('button', { name: origin === 'saved' ? 'Generate CV' : 'Generate tailored CV' }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(['cv'])));
+  expect(storage).not.toHaveBeenCalled();
+});
+
+test('an empty suggestion explains what is missing and still allows a neutral letter', async () => {
+  mockCompany([{ name: '', role: '', focus: '', sourceText: '', germanSection: false, websiteCandidates: [] }]);
+  render(<AuthoringDesk saved />);
+  await screen.findByText('No company description was found in the posting. Type one, look up the company website, or generate a neutral letter without it.');
+  expect(field('What the company does').disabled).toBe(true);
+  expect(screen.getByText(/Enter the company name first/)).toBeTruthy();
+  expect(screen.queryByText(/The letter will say/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('generate_documents',
+    { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm' } }));
+  // Whatever is filled in is sent; empty values are left out.
+  fireEvent.change(field('Role'), { target: { value: 'Data Engineer' } });
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('generate_documents',
+    { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm', company: { role: 'Data Engineer' } } }));
+});
+
+test('posting text without a phrase is shown read-only, and a German section notes the English letter', async () => {
+  mockCompany([{ ...contoso, focus: '', sourceText: 'Über uns: Contoso ist ein Handelsunternehmen.', germanSection: true }]);
+  render(<AuthoringDesk saved />);
+  await screen.findByText('From the posting:');
+  expect(screen.getByText('Über uns: Contoso ist ein Handelsunternehmen.').tagName).toBe('BLOCKQUOTE');
+  expect(screen.getByText('The built-in letter is English only.')).toBeTruthy();
+  expect(screen.queryByText(/No company description was found/)).toBeNull();
+  expect(field('What the company does').value).toBe('');
+  expect(field('What the company does').disabled).toBe(false);
+});
+
+test('invalid company details show fixed messages and block only cover letters', async () => {
+  mockCompany([contoso]);
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  const letter = screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement;
+  const both = screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement;
+  const cv = screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement;
+  for (const [name, value, message] of [
+    ['Company', '<b>Contoso</b>', /^Company: use at most 120 characters/],
+    ['Company', 'Contoso &amp; Co', /^Company: use at most 120 characters/],
+    ['Role', 'x'.repeat(121), /^Role: use at most 120 characters/],
+    ['What the company does', 'we build analytics', /third person/],
+    ['What the company does', 'builds https://contoso.example', /leave out links/],
+    ['What the company does', 'builds [analytics](x)', /^What the company does: use at most 200 characters/],
+  ] as const) {
+    const before = field(name).value;
+    fireEvent.change(field(name), { target: { value } });
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(field(name).getAttribute('aria-invalid')).toBe('true');
+    expect(letter.disabled).toBe(true);
+    expect(both.disabled).toBe(true);
+    expect(cv.disabled).toBe(false);
+    expect(screen.queryByText(/The letter will say/)).toBeNull();
+    fireEvent.click(letter);
+    fireEvent.change(field(name), { target: { value: before } });
+    expect(letter.disabled).toBe(false);
+  }
+  expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
+});
+
+test('company details belong to one Evaluation and are cleared by reset', async () => {
+  mockCompany([contoso, { ...contoso, name: 'Fabrikam' }, contoso]);
+  const view = render(<AuthoringDesk saved resettable />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  fireEvent.change(field('Role'), { target: { value: 'Platform Lead' } });
+  view.rerender(<AuthoringDesk saved evaluationId="50" resettable />);
+  await waitFor(() => expect(field('Company').value).toBe('Fabrikam'));
+  expect(field('Role').value).toBe('Data Engineer');
+  fireEvent.click(screen.getByRole('button', { name: 'Reset saved authoring' }));
+  await waitFor(() => expect(suggestionCalls()).toHaveLength(3));
+  view.rerender(<AuthoringDesk saved resettable />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  expect(field('Role').value).toBe('Data Engineer');
+});
+
+test('without native calls the fields stay usable and no suggestion is requested', () => {
+  vi.mocked(invoke).mockImplementation(async () => { throw new Error('Unexpected command'); });
+  render(<AuthoringDesk saved desktop={false} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Leave posting field' }));
+  expect((screen.getByRole('button', { name: 'Fill from posting' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(field('Company'), { target: { value: 'Contoso' } });
+  fireEvent.change(field('What the company does'), { target: { value: 'builds analytics' } });
+  expect(screen.getByText('The letter will say: Contoso builds analytics.')).toBeTruthy();
+  expect(suggestionCalls()).toEqual([]);
 });
