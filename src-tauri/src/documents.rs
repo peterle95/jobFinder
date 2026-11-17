@@ -22,8 +22,9 @@ const COVERAGE_THRESHOLD: f32 = 0.2;
 /// The most CV lines a cover letter quotes.
 const LETTER_CV_LINES: usize = 3;
 /// The longest cover letter, in characters, that still prints on one page.
-/// An assumption for the print stylesheet until the PDF check confirms it
-/// (plan step 16).
+/// `scripts/check-cv-pdf.py` prints a letter of exactly this length in its
+/// longest form and asserts one A4 page; with the current print stylesheet
+/// about 3,000 characters still fit.
 const LETTER_CHARACTER_BUDGET: usize = 2_200;
 /// A CV line matches the company phrase when it shares this many distinct
 /// tokens with it.

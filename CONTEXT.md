@@ -16,6 +16,14 @@ _Avoid_: Evaluation attempt, execution
 An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
 
+**Document Generator**:
+The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
+_Avoid_: Engine, writer, model
+
+**Company Description**:
+A short third-person phrase, seen and confirmed by the user, that completes "{Company} …" in a cover letter. It is taken from the posting's company section or the company website, or typed by the user; it is used for one generation only and never saved as a setting.
+_Avoid_: Company profile, about text, summary
+
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.
 _Avoid_: Signal, factor
