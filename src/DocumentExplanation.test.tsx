@@ -76,7 +76,7 @@ test.each(['cv', 'cover_letter'] as const)('an OpenCode %s says which CV lines w
   render(<DocumentExplanation kind={kind} explanation={explanation({ generator: 'opencode', company })} />);
   const text = panel().textContent;
   expect(text).toContain('Written by OpenCode. jobFinder cannot observe which CV lines OpenCode used.');
-  // Company facts belong to the letter; OpenCode receives them from plan step 15 on.
+  // Company facts belong to the letter, which is the only document OpenCode receives them for.
   expect(text.includes('Company: Acme')).toBe(kind === 'cover_letter');
   expect(text).not.toContain('Lines from your CV');
 });

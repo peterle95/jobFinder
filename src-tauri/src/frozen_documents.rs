@@ -199,8 +199,8 @@ struct Inputs<'a> {
     report: Option<&'a serde_json::Value>,
     snapshots: &'a [(&'a str, &'a [u8])],
     kinds: &'a [String],
-    /// Confirmed company details; the OpenCode arm ignores them until plan
-    /// step 15.
+    /// Confirmed company details; both generators use them only in the cover
+    /// letter.
     company: Option<&'a storage::CompanyContext>,
     started: std::time::Instant,
 }
@@ -365,11 +365,18 @@ async fn opencode_attempt(
         .map_err(|_| origin.error(Failure::WorkingDirectory))?;
     let mapping = materialize(workspace.path(), inputs.snapshots)?;
     let directory = workspace.path().to_string_lossy();
+    // Only the cover letter uses the company details, so a CV-only request
+    // neither sends nor lists them.
+    let company = inputs
+        .company
+        .filter(|_| kinds.iter().any(|kind| kind == "cover_letter"));
     let prompt = match inputs.report {
         Some(report) => {
-            opencode::documents_prompt(inputs.posting, report, &directory, &mapping, kinds)
+            opencode::documents_prompt(inputs.posting, report, &directory, &mapping, kinds, company)
         }
-        None => opencode::documents_prompt_direct(inputs.posting, &directory, &mapping, kinds),
+        None => {
+            opencode::documents_prompt_direct(inputs.posting, &directory, &mapping, kinds, company)
+        }
     };
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
@@ -436,12 +443,12 @@ async fn opencode_attempt(
             content: diagnostic.content,
         })
         .collect();
-    // jobFinder cannot observe which CV lines OpenCode used. OpenCode is not
-    // given the company details before plan step 15, so none are listed.
+    // jobFinder cannot observe which CV lines OpenCode used; it lists the
+    // company details the prompt carried.
     let explanation = Explanation {
         version: 1,
         generator: Generator::OpenCode.id(),
-        company: None,
+        company,
         cover_letter: None,
         cv: None,
         truncated: false,

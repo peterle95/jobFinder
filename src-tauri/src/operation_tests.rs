@@ -1051,7 +1051,7 @@ fn postgres_changed_content_replacement_requires_a_new_generation_identity() {
         "OpenCode's downstream recipient was not observed"
     );
     assert_eq!(generation["effort"], "low");
-    assert_eq!(generation["promptVersion"], "documents.v2");
+    assert_eq!(generation["promptVersion"], "documents.v3");
     assert_eq!(generation["contractVersion"], "jobfinder.run.v1");
     assert!(generation["prompt"]
         .as_str()
@@ -1358,8 +1358,8 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         let before = session_tests::disk(fixture._root.path());
         let request = json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds, "generator": "opencode"}});
         let generated = fixture.call("generate_documents_direct", request).unwrap();
-        // jobFinder cannot observe which CV lines OpenCode used, and OpenCode
-        // is not given company details yet (plan step 15).
+        // jobFinder cannot observe which CV lines OpenCode used, and this
+        // request carries no company details.
         assert_eq!(
             generated["explanation"],
             json!({"version": 1, "generator": "opencode", "company": null,
@@ -1405,6 +1405,58 @@ fn direct_documents_capture_fresh_sources_without_history_or_evaluation_readines
         fixture.call("generate_documents_direct", direct()).unwrap()["documents"][0]["kind"],
         "cv"
     );
+}
+
+#[test]
+fn opencode_receives_confirmed_company_details_only_for_a_cover_letter() {
+    let fixture = Fixture::new();
+    let source = std::path::Path::new(&fixture.config.repository).join("cv.md");
+    std::fs::write(&source, "Rust systems experience").unwrap();
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    let company = json!({"name": " Contoso ", "role": "Data Engineer",
+        "focus": "builds analytics for retailers.", "source": "website",
+        "sourceUrl": "https://contoso.example/about"});
+    let request = |kinds: Value| {
+        with_company(
+            json!({"request": {"posting": "Rust systems experience", "paths": [source], "kinds": kinds, "generator": "opencode"}}),
+            company.clone(),
+        )
+    };
+    let prompt = |generated: &Value| -> String {
+        let echoed: Value =
+            serde_json::from_str(generated["documents"][0]["content"].as_str().unwrap()).unwrap();
+        echoed["prompt"].as_str().unwrap().to_string()
+    };
+
+    let generated = fixture
+        .call(
+            "generate_documents_direct",
+            request(json!(["cover_letter"])),
+        )
+        .unwrap();
+    let letter_prompt = prompt(&generated);
+    assert!(letter_prompt.contains(
+        "<company_details>\n- Company: Contoso\n- Role: Data Engineer\n- What the company does: Contoso builds analytics for retailers\n</company_details>\nFrozen directory:\n"
+    ));
+    assert!(letter_prompt.ends_with("Requested document kinds:\n- cover_letter\n"));
+    // The explanation lists the normalised details the prompt carried.
+    assert_eq!(
+        generated["explanation"],
+        json!({"version": 1, "generator": "opencode",
+            "company": {"name": "Contoso", "role": "Data Engineer",
+                "focus": "builds analytics for retailers", "source": "website",
+                "sourceUrl": "https://contoso.example/about"},
+            "coverLetter": null, "cv": null, "truncated": false})
+    );
+
+    // A CV-only request neither sends nor lists them.
+    let generated = fixture
+        .call("generate_documents_direct", request(json!(["cv"])))
+        .unwrap();
+    let cv_prompt = prompt(&generated);
+    assert!(!cv_prompt.contains("company_details"));
+    assert!(!cv_prompt.contains("Contoso"));
+    assert_eq!(generated["explanation"]["company"], Value::Null);
 }
 
 #[test]

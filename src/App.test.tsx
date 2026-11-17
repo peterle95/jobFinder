@@ -1420,7 +1420,7 @@ test('saved generation and explicit replacement refresh activity while ordinary 
       if (documents.length && !request.replaceExisting) throw { code: 'document_exists' };
       const id = String(41 + runs.length);
       runs = [...runs, { ...producer, id, priorRunId: '41', purpose: 'document_generation', model: 'document-model', effort: 'inherited',
-        promptVersion: 'documents.v2', contractVersion: 'jobfinder.run.v1' }];
+        promptVersion: 'documents.v3', contractVersion: 'jobfinder.run.v1' }];
       documents = ['cv', 'cover_letter'].map((kind, index) => ({ id: String(50 + index), kind,
         content: `# ${kind} from Run ${id}`, generatedContent: `# ${kind} from Run ${id}`, generationRunId: id, updatedAt: 'now' }));
       return documents;
