@@ -25,6 +25,8 @@ jobs:
         with:
           components: rustfmt
       - run: npm ci
+      # The icons directory is gitignored; tauri-build needs icons/icon.ico on Windows.
+      - run: npm run desktop:icons
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
