@@ -3481,7 +3481,7 @@ fn algorithm_generates_direct_documents_without_opencode() {
         "requirement": "Rust systems experience"});
     assert_eq!(
         explanation["coverLetter"],
-        json!({"form": "neutral", "lines": [line], "dropped": 0})
+        json!({"form": "neutral", "lines": [line], "dropped": 0, "technologies": ["Rust"]})
     );
     let requirement = &explanation["cv"]["requirements"][0];
     assert_eq!(requirement["title"], "Rust systems experience");
@@ -3618,13 +3618,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
         ("endpoint", "local"),
         ("model", "jobfinder.algorithm"),
         ("effort", "deterministic"),
-        ("promptVersion", "documents.algorithm.v2"),
+        ("promptVersion", "documents.algorithm.v3"),
         ("contractVersion", "jobfinder.run.v1"),
     ] {
         assert_eq!(run[field], expected, "{field}");
     }
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
-    assert_eq!(prompt["version"], "documents.algorithm.v2");
+    assert_eq!(prompt["version"], "documents.algorithm.v3");
     assert_eq!(prompt["origin"], "evaluation");
     for document in documents.as_array().unwrap() {
         assert_eq!(document["generationRunId"], run["id"]);
@@ -3665,12 +3665,12 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
     assert_eq!(failed["provider"], "local");
-    assert_eq!(failed["promptVersion"], "documents.algorithm.v2");
+    assert_eq!(failed["promptVersion"], "documents.algorithm.v3");
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v2", "origin": "evaluation", "kinds": ["cv"],
+        json!({"version": "documents.algorithm.v3", "origin": "evaluation", "kinds": ["cv"],
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
     assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);
@@ -3704,7 +3704,11 @@ fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
         json!({"name": " Contoso ", "role": "Data Engineer",
             "focus": "builds analytics for retailers.", "source": "user"}),
     ));
-    assert!(confirmed.contains("\n\nI am applying for the Data Engineer position at Contoso.\n\n"));
+    // The posting and the CV both name Rust.
+    assert!(confirmed.contains(
+        "\n\nI am applying for the Data Engineer position at Contoso. \
+         Your focus on Rust matches my experience.\n\n"
+    ));
     assert!(!neutral.contains("Contoso"));
     // The explanation lists the normalised company details the letter used.
     let explained = fixture
@@ -3932,5 +3936,5 @@ fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
     let run = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(documents[0]["generationRunId"], run["id"]);
     assert_eq!(run["provider"], "local");
-    assert_eq!(run["promptVersion"], "documents.algorithm.v2");
+    assert_eq!(run["promptVersion"], "documents.algorithm.v3");
 }

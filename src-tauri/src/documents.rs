@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod technologies;
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v2";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -28,6 +28,12 @@ const LETTER_CV_LINES: usize = 3;
 /// longest form and asserts one A4 page; with the current print stylesheet
 /// about 3,000 characters still fit.
 const LETTER_CHARACTER_BUDGET: usize = 2_200;
+/// The most Matched Technologies the cover letter's opening names.
+const LETTER_TECHNOLOGIES: usize = 3;
+/// The claim the opening makes about the Matched Technologies. The Primary CV
+/// names each of them, so it supports "matches my experience" and nothing
+/// stronger (ADR 0011).
+const TECHNOLOGY_CLAIM: &str = "matches my experience";
 /// A CV line matches the company phrase when it shares this many distinct
 /// tokens with it.
 const COMPANY_MATCH_TOKENS: usize = 2;
@@ -64,6 +70,8 @@ pub(crate) struct LetterEvidence {
     pub lines: Vec<LetterLine>,
     /// Requirement lines left out to keep the letter within the budget.
     pub dropped: usize,
+    /// The Matched Technologies the opening names, in posting order.
+    pub technologies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -128,6 +136,13 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     }
     let matcher = Matcher::new(&cv);
     let (cv_content, coverage) = compose_cv(&cv, &requirements, &matcher);
+    // Read from the posting's requirement sentences on both paths; the saved
+    // report's criteria never name technologies.
+    let technologies = if request.kinds.iter().any(|kind| kind == "cover_letter") {
+        technologies::matched(&selected_text(request.posting), &text, LETTER_TECHNOLOGIES)
+    } else {
+        Vec::new()
+    };
     let mut documents = Vec::with_capacity(request.kinds.len());
     let mut letter = None;
     for kind in request.kinds {
@@ -143,6 +158,7 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
                         role: request.role,
                         focus: request.focus,
                     },
+                    &technologies,
                 );
                 letter = Some(evidence);
                 content
@@ -154,7 +170,14 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
             content,
         });
     }
-    let prompt = build_prompt(request, path, bytes, &requirements, &coverage);
+    let prompt = build_prompt(
+        request,
+        path,
+        bytes,
+        &requirements,
+        &coverage,
+        &technologies,
+    );
     Ok(Output {
         documents,
         coverage,
@@ -702,6 +725,17 @@ fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageE
         ));
     }
     Ok(requirements)
+}
+
+/// The requirement sentences the evaluation filter selects from the posting,
+/// one per line.
+fn selected_text(posting: &str) -> String {
+    crate::evaluation::filter::prepare(posting)
+        .0
+        .into_iter()
+        .map(|requirement| requirement.text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
@@ -1366,8 +1400,9 @@ struct LetterCompany<'a> {
 
 /// Composes the cover letter in one of three forms, chosen by the data present
 /// (plan section 2.3). Without a confirmed phrase (or without a company name)
-/// the letter is the v1 neutral letter, byte for byte, as long as it fits the
-/// budget. CV lines are quoted verbatim as list items and never shortened; to
+/// and without Matched Technologies the letter is the v1 neutral letter, byte
+/// for byte, as long as it fits the budget. Matched Technologies add one
+/// sentence to the opening paragraph in every form. CV lines are quoted verbatim as list items and never shortened; to
 /// stay within `LETTER_CHARACTER_BUDGET` the lowest-ranked requirement lines
 /// are dropped while more than one CV line remains.
 fn compose_cover_letter(
@@ -1375,6 +1410,7 @@ fn compose_cover_letter(
     requirements: &[Requirement],
     matcher: &Matcher,
     company: LetterCompany<'_>,
+    technologies: &[&str],
 ) -> (String, LetterEvidence) {
     fn present(value: Option<&str>) -> Option<&str> {
         value.map(str::trim).filter(|value| !value.is_empty())
@@ -1388,6 +1424,10 @@ fn compose_cover_letter(
         (Some(role), None) => format!("I am applying for the {role} position."),
         (None, Some(company)) => format!("I am applying for a position at {company}."),
         (None, None) => "I am applying for the advertised position.".to_owned(),
+    };
+    let opening = match technology_sentence(technologies) {
+        Some(sentence) => format!("{opening} {sentence}"),
+        None => opening,
     };
     let phrase = name.zip(present(company.focus));
     let company_line = phrase.and_then(|(_, focus)| company_line(cv, matcher, focus));
@@ -1424,12 +1464,25 @@ fn compose_cover_letter(
                     form,
                     lines: company_line.into_iter().chain(lines).collect(),
                     dropped,
+                    technologies: technologies.iter().map(|name| (*name).to_owned()).collect(),
                 },
             );
         }
         lines.pop();
         dropped += 1;
     }
+}
+
+/// "Your focus on a, b and c matches my experience." for the first
+/// `LETTER_TECHNOLOGIES` names; `None` without any.
+fn technology_sentence(names: &[&str]) -> Option<String> {
+    let names = &names[..names.len().min(LETTER_TECHNOLOGIES)];
+    let list = match names {
+        [] => return None,
+        [only] => (*only).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!("Your focus on {list} {TECHNOLOGY_CLAIM}."))
 }
 
 fn render_letter(
@@ -1693,6 +1746,7 @@ fn build_prompt(
     bytes: &[u8],
     requirements: &[Requirement],
     coverage: &Coverage,
+    technologies: &[&str],
 ) -> String {
     let criteria = requirements
         .iter()
@@ -1729,6 +1783,7 @@ fn build_prompt(
         "focus": request.focus,
         "source": request.source,
         "sourceUrl": request.source_url,
+        "technologies": technologies,
     })
     .to_string()
 }
@@ -1841,6 +1896,14 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     fn compose_with(report: &Value, kinds: &[&str]) -> Output {
+        compose_with_posting(
+            report,
+            kinds,
+            "Requirements:\nReact and TypeScript\nREST APIs and automated tests",
+        )
+    }
+
+    fn compose_with_posting(report: &Value, kinds: &[&str], posting: &str) -> Output {
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
         let kinds = kinds
@@ -1848,7 +1911,7 @@ Frontend developer with experience building React and TypeScript applications.
             .map(|kind| (*kind).to_owned())
             .collect::<Vec<_>>();
         compose(&Request {
-            posting: "Requirements:\nReact and TypeScript\nREST APIs and automated tests",
+            posting,
             report: Some(report),
             snapshots: &snapshots,
             kinds: &kinds,
@@ -1991,11 +2054,15 @@ Frontend developer with experience building React and TypeScript applications.
     fn neutral_letter_is_byte_identical_to_v1() {
         // Captured from the v1 generator before the company forms existed.
         const V1: &str = "Dear Hiring Team,\n\nI am applying for the Frontend Developer position at Acme.\n\nMy experience includes:\n\n- Built reusable React and TypeScript components for a customer portal.\n- Integrated REST APIs into backend microservices.\n- Wrote Playwright end-to-end tests.\n\nThank you for considering my application.\n\nKind regards,\nAlex Example\n";
-        let output = compose_with(&report(), &["cover_letter"]);
+        // The usual posting names React and TypeScript, which the CV names
+        // too; a posting without listed technologies gives no technology
+        // sentence, and the letter is the v1 letter.
+        let output = compose_with_posting(&report(), &["cover_letter"], "");
         assert_eq!(output.documents[0].content, V1);
         let letter = output.letter.unwrap();
         assert_eq!(letter.form, "neutral");
         assert_eq!(letter.dropped, 0);
+        assert!(letter.technologies.is_empty());
         assert_eq!(
             letter
                 .lines
@@ -2049,10 +2116,21 @@ Frontend developer with experience building React and TypeScript applications.
         role: Option<&str>,
         focus: Option<&str>,
     ) -> (String, LetterEvidence) {
+        letter_from(cv, report, "", company, role, focus)
+    }
+
+    fn letter_from(
+        cv: &str,
+        report: &Value,
+        posting: &str,
+        company: Option<&str>,
+        role: Option<&str>,
+        focus: Option<&str>,
+    ) -> (String, LetterEvidence) {
         let snapshots = [("cv.md", cv.as_bytes())];
         let kinds = vec!["cover_letter".to_owned()];
         let output = compose(&Request {
-            posting: "",
+            posting,
             report: Some(report),
             snapshots: &snapshots,
             kinds: &kinds,
@@ -2554,5 +2632,161 @@ Frontend developer with experience building React and TypeScript applications.
         let prompt: Value = serde_json::from_str(&neutral.prompt).unwrap();
         assert_eq!(prompt["focus"], Value::Null);
         assert_eq!(prompt["sourceUrl"], Value::Null);
+    }
+
+    #[test]
+    fn the_technology_sentence_names_up_to_three() {
+        assert_eq!(technology_sentence(&[]), None);
+        for (names, sentence) in [
+            (
+                &["Python"][..],
+                "Your focus on Python matches my experience.",
+            ),
+            (
+                &["Python", "TypeScript"][..],
+                "Your focus on Python and TypeScript matches my experience.",
+            ),
+            (
+                &["Python", "TypeScript", "Claude Code"][..],
+                "Your focus on Python, TypeScript and Claude Code matches my experience.",
+            ),
+            (
+                &["Python", "TypeScript", "Claude Code", "MCP"][..],
+                "Your focus on Python, TypeScript and Claude Code matches my experience.",
+            ),
+        ] {
+            assert_eq!(
+                technology_sentence(names).as_deref(),
+                Some(sentence),
+                "{names:?}"
+            );
+        }
+    }
+
+    const INNOSOLV: &str = include_str!("fixtures/innosolv-linkedin-posting.txt");
+
+    const TECHNOLOGY_CV: &str = "# Alex Example
+
+## Skills
+
+- **Languages**: Python, TypeScript
+- **AI tools**: Claude Code, MCP
+
+## Experience
+
+### Software Developer - Initech
+
+- Built internal automation tools in Python and TypeScript.
+- Automated code reviews with Claude Code and MCP servers.
+- Maintained the team's documentation and onboarding guides.
+";
+
+    fn innosolv(report: Option<&Value>, kinds: &[&str]) -> Output {
+        let snapshots = [("cv.md", TECHNOLOGY_CV.as_bytes())];
+        let kinds = kinds
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect::<Vec<_>>();
+        compose(&Request {
+            posting: INNOSOLV,
+            report,
+            snapshots: &snapshots,
+            kinds: &kinds,
+            company: Some("InnoSolv GmbH"),
+            role: Some("Software Developer"),
+            focus: None,
+            source: None,
+            source_url: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn the_opening_names_the_matched_technologies() {
+        let output = innosolv(None, &["cover_letter"]);
+        let content = &output.documents[0].content;
+        assert_eq!(
+            content.split("\n\n").nth(1),
+            Some(
+                "I am applying for the Software Developer position at InnoSolv GmbH. \
+                 Your focus on Python, TypeScript and Claude Code matches my experience."
+            )
+        );
+        let letter = output.letter.unwrap();
+        assert_eq!(letter.technologies, ["Python", "TypeScript", "Claude Code"]);
+        let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
+        assert_eq!(prompt["version"], "documents.algorithm.v3");
+        assert_eq!(
+            prompt["technologies"],
+            json!(["Python", "TypeScript", "Claude Code"])
+        );
+    }
+
+    #[test]
+    fn the_saved_path_reads_technologies_from_the_posting_not_the_criteria() {
+        let report = json!({"criteria": [
+            {"title": "Docker and Kubernetes", "weight": 10, "status": "meets"},
+            {"title": "Internal automation tools", "weight": 10, "status": "meets"}
+        ]});
+        let output = innosolv(Some(&report), &["cv", "cover_letter"]);
+        assert_eq!(
+            output.letter.unwrap().technologies,
+            ["Python", "TypeScript", "Claude Code"]
+        );
+    }
+
+    #[test]
+    fn a_cv_only_generation_records_no_technologies() {
+        let output = innosolv(None, &["cv"]);
+        assert!(output.letter.is_none());
+        let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
+        assert_eq!(prompt["technologies"], json!([]));
+        assert!(!output.documents[0].content.contains("Your focus on"));
+    }
+
+    #[test]
+    fn the_technology_sentence_counts_against_the_budget() {
+        let report =
+            json!({"criteria": [{"title": "React dashboards", "weight": 10, "status": "meets"}]});
+        let posting = "Requirements:\n- Spring Boot, GitHub Actions and Elasticsearch";
+        let cv_with = |extra: usize| {
+            let padding = "with careful reviews and clear notes ".repeat(12);
+            let padding = padding.trim_end();
+            let bullets = (1..=3)
+                .map(|index| {
+                    let tail = if index == 3 {
+                        "s".repeat(extra)
+                    } else {
+                        String::new()
+                    };
+                    format!("- Built React dashboards for team {index} {padding}{tail}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "# Alex Example\n\n## Skills\n\n- Spring Boot, GitHub Actions, Elasticsearch\n\n\
+                 ## Experience\n\n### Engineer - Initech\n\n{bullets}\n"
+            )
+        };
+        let (short, letter) = letter_from(&cv_with(0), &report, "", None, None, None);
+        assert_eq!(letter.dropped, 0);
+        let length = short.chars().count();
+        assert!(length < LETTER_CHARACTER_BUDGET);
+        // Pad the last quoted line so the letter without technologies is
+        // exactly at the budget.
+        let cv = cv_with(LETTER_CHARACTER_BUDGET - length);
+        let (without, letter) = letter_from(&cv, &report, "", None, None, None);
+        assert_eq!(without.chars().count(), LETTER_CHARACTER_BUDGET);
+        assert_eq!((letter.dropped, letter.technologies.len()), (0, 0));
+        let (with, letter) = letter_from(&cv, &report, posting, None, None, None);
+        assert_eq!(
+            letter.technologies,
+            ["Spring Boot", "GitHub Actions", "Elasticsearch"]
+        );
+        assert!(with.contains(
+            "Your focus on Spring Boot, GitHub Actions and Elasticsearch matches my experience."
+        ));
+        assert!(with.chars().count() <= LETTER_CHARACTER_BUDGET);
+        assert_eq!(letter.dropped, 1);
     }
 }

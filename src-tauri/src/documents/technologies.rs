@@ -148,7 +148,6 @@ pub(crate) fn mentioned(text: &str) -> Vec<&'static str> {
 
 /// Up to `limit` technologies the posting names that the CV also names, in
 /// posting order.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn matched(posting_text: &str, cv_text: &str, limit: usize) -> Vec<&'static str> {
     let cv = mentioned(cv_text);
     mentioned(posting_text)
