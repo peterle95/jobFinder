@@ -22,7 +22,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       - run: npm ci
       - run: npm test
+      # Avoid the runner's 8.3 short %TEMP% path; see ci.yml.
       - run: cargo test --manifest-path src-tauri/Cargo.toml -j 2
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
       - name: Verify release tag
         shell: pwsh
         run: |
