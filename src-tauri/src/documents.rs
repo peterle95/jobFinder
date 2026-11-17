@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod technologies;
+
 pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v2";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
