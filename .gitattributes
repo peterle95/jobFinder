@@ -2,3 +2,5 @@
 # line endings in every working tree, otherwise the embedded checksum
 # will not match `_sqlx_migrations.checksum` and the migration check fails.
 src-tauri/migrations/*.sql text eol=lf
+# Test fixtures are read with include_str!; keep them byte-stable.
+src-tauri/src/fixtures/*.txt text eol=lf

@@ -77,24 +77,42 @@ pub fn from_posting(posting: &str) -> Suggestion {
         .map(|item| (item.heading, item.text))
         .collect();
     let first_sentence = section.first().map(|(_, text)| text.as_str());
-    let title = posting
+    let lines: Vec<&str> = posting
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(title_line)
-        .unwrap_or_default();
-    let name = section
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect();
+    let title = lines.first().copied().map(title_line).unwrap_or_default();
+    // The name the company section itself gives, in today's precedence.
+    let about = section
         .iter()
         .find_map(|(heading, _)| about_name(heading))
         .filter(|name| plain_value(name, NAME_MAX))
-        .map(str::to_owned)
-        .or(title.name.filter(|name| plain_value(name, NAME_MAX)))
-        .or_else(|| {
-            first_sentence
-                .and_then(leading_name)
-                .filter(|name| plain_value(name, NAME_MAX))
-                .map(str::to_owned)
-        });
+        .map(str::to_owned);
+    let leading = || {
+        first_sentence
+            .and_then(leading_name)
+            .filter(|name| plain_value(name, NAME_MAX))
+            .map(str::to_owned)
+    };
+    // "Role at Company" on line 1 keeps today's rule; otherwise line 1 is the
+    // company and line 2 the role when their shapes allow it.
+    let layout = title
+        .name
+        .is_none()
+        .then(|| two_line_layout(&lines))
+        .flatten();
+    let (name, role) = match &layout {
+        Some(layout) => (layout.name.clone(), layout.role.clone()),
+        None => (
+            about
+                .clone()
+                .or(title.name.filter(|name| plain_value(name, NAME_MAX)))
+                .or_else(leading),
+            title.role.filter(|role| plain_value(role, ROLE_MAX)),
+        ),
+    };
     let german_section = !section.is_empty()
         && language(
             &section
@@ -103,9 +121,19 @@ pub fn from_posting(posting: &str) -> Suggestion {
                 .collect::<Vec<_>>()
                 .join(" "),
         ) == Language::German;
+    // In the two-line layout the company field holds line 1 ("Contoso GmbH"),
+    // while the section may call the company something shorter ("Contoso"),
+    // so the phrase may also strip the section's own name.
     let focus = first_sentence
         .filter(|_| !german_section)
-        .and_then(|sentence| phrase(sentence, name.as_deref()));
+        .and_then(|sentence| {
+            phrase(sentence, name.as_deref()).or_else(|| {
+                layout
+                    .as_ref()
+                    .and_then(|_| about.or_else(leading))
+                    .and_then(|own| phrase(sentence, Some(&own)))
+            })
+        });
     let source_text = (!section.is_empty()).then(|| {
         cap(
             &section
@@ -119,7 +147,7 @@ pub fn from_posting(posting: &str) -> Suggestion {
     });
     Suggestion {
         name,
-        role: title.role.filter(|role| plain_value(role, ROLE_MAX)),
+        role,
         focus,
         source_text,
         german_section,
@@ -188,12 +216,41 @@ struct Title {
     name: Option<String>,
 }
 
+/// A line without Markdown heading or emphasis marks around it.
+fn bare(line: &str) -> &str {
+    line.trim_start_matches(['#', '*'])
+        .trim_end_matches('*')
+        .trim()
+}
+
+/// Company from line 1 and role from line 2, as a LinkedIn copy starts
+/// ("InnoSolv GmbH", then the job title). Only the lines' shapes are checked:
+/// line 1 is short and not a sentence or heading, line 2 is a title-sized
+/// line that is not a sentence, a heading or a "Place · 2 days ago" line.
+/// A value that is not plain is left empty; nothing else fills it.
+fn two_line_layout(lines: &[&str]) -> Option<Title> {
+    let [first, second, ..] = lines else {
+        return None;
+    };
+    let (first, second) = (bare(first), bare(second));
+    let company_shape = !first.is_empty()
+        && first.split_whitespace().count() <= 8
+        && !first.ends_with(['.', ':', '!', '?'])
+        && !known_heading(first);
+    let role_shape = !second.is_empty()
+        && second.chars().count() <= ROLE_MAX
+        && !second.ends_with([':', '.'])
+        && !known_heading(second)
+        && !second.contains(" · ");
+    (company_shape && role_shape).then(|| Title {
+        name: plain_value(first, NAME_MAX).then(|| first.to_owned()),
+        role: plain_value(second, ROLE_MAX).then(|| second.to_owned()),
+    })
+}
+
 /// Role and name from the posting's first line, e.g. "Engineer at Acme".
 fn title_line(line: &str) -> Title {
-    let line = line
-        .trim_start_matches(['#', '*'])
-        .trim_end_matches('*')
-        .trim();
+    let line = bare(line);
     if line.chars().count() > ROLE_MAX || line.ends_with(':') || known_heading(line) {
         return Title::default();
     }
@@ -307,6 +364,120 @@ mod tests {
 
     fn suggest(posting: &str) -> Suggestion {
         from_posting(posting)
+    }
+
+    const INNOSOLV: &str = include_str!("fixtures/innosolv-linkedin-posting.txt");
+
+    #[test]
+    fn a_linkedin_copy_gives_the_company_from_line_one_and_the_role_from_line_two() {
+        let suggestion = suggest(INNOSOLV);
+        assert_eq!(suggestion.name.as_deref(), Some("InnoSolv GmbH"));
+        assert_eq!(
+            suggestion.role.as_deref(),
+            Some("Softwareentwickler (m/w/d) – KI / Automationen / interne Tools")
+        );
+        // "About the job" names no company, so there is no company section.
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(suggestion.source_text, None);
+        assert!(!suggestion.german_section);
+    }
+
+    #[test]
+    fn the_first_two_lines_are_company_and_role_unless_their_shape_says_otherwise() {
+        for (posting, name, role) in [
+            (
+                "Contoso AG\n\nData Engineer\n\nBerlin · 2 days ago",
+                Some("Contoso AG"),
+                Some("Data Engineer"),
+            ),
+            (
+                "Contoso\nData Engineer\nBerlin, Germany · 3 weeks ago · 12 applicants",
+                Some("Contoso"),
+                Some("Data Engineer"),
+            ),
+            (
+                "Contoso\nData Engineer\n\nAbout the job\nYou will build pipelines.",
+                Some("Contoso"),
+                Some("Data Engineer"),
+            ),
+            // No signal is needed (owner's decision A2), so a title followed
+            // by a short line reads as company and role.
+            (
+                "Senior Engineer\nRemote\n\nWe build tools for farms.",
+                Some("Senior Engineer"),
+                Some("Remote"),
+            ),
+            (
+                "**Contoso Ltd**\n## Data Engineer",
+                Some("Contoso Ltd"),
+                Some("Data Engineer"),
+            ),
+            // Fallback: the "Role at Company" rule wins.
+            (
+                "Data Engineer at Contoso\nBerlin · 2 days ago",
+                Some("Contoso"),
+                Some("Data Engineer"),
+            ),
+            // Fallback: line 2 is a sentence, a heading or a " · " line.
+            ("Contoso GmbH\nWe are hiring.\n", None, Some("Contoso GmbH")),
+            (
+                "Contoso GmbH\nResponsibilities:",
+                None,
+                Some("Contoso GmbH"),
+            ),
+            ("Contoso GmbH\nRequirements", None, Some("Contoso GmbH")),
+            (
+                "Contoso GmbH\nBerlin · Remote · 2 days ago",
+                None,
+                Some("Contoso GmbH"),
+            ),
+            // Fallback: line 1 is a sentence or longer than eight words.
+            (
+                "We are hiring!\nData Engineer",
+                None,
+                Some("We are hiring!"),
+            ),
+            // A legal form written with a full stop ends line 1 with '.', so
+            // the line reads as a sentence and gives no role.
+            ("Contoso Inc.\nData Engineer", None, None),
+            (
+                "One two three four five six seven eight nine\nData Engineer",
+                None,
+                Some("One two three four five six seven eight nine"),
+            ),
+            // Fallback: only one line.
+            ("Contoso GmbH", None, Some("Contoso GmbH")),
+            // Layout: a value that is not plain stays empty, with no fallback.
+            ("Contoso | Jobs\nData Engineer", None, Some("Data Engineer")),
+            (
+                "Contoso GmbH\nData Engineer [Remote]",
+                Some("Contoso GmbH"),
+                None,
+            ),
+        ] {
+            let suggestion = suggest(posting);
+            assert_eq!(suggestion.name.as_deref(), name, "{posting}");
+            assert_eq!(suggestion.role.as_deref(), role, "{posting}");
+        }
+    }
+
+    #[test]
+    fn in_the_two_line_layout_line_one_wins_over_an_about_heading() {
+        let posting =
+            "Contoso GmbH\nData Engineer\n\nAbout Contoso:\nContoso builds tools for retailers.";
+        let suggestion = suggest(posting);
+        assert_eq!(suggestion.name.as_deref(), Some("Contoso GmbH"));
+        assert_eq!(suggestion.role.as_deref(), Some("Data Engineer"));
+        assert_eq!(
+            suggestion.focus.as_deref(),
+            Some("builds tools for retailers")
+        );
+        // The section's leading name does not fill the company field, but
+        // the phrase may still strip it.
+        let posting = "Northwind | Jobs\nData Engineer\n\nAbout us:\nNorthwind is a bakery.";
+        let suggestion = suggest(posting);
+        assert_eq!(suggestion.name, None);
+        assert_eq!(suggestion.focus.as_deref(), Some("is a bakery"));
     }
 
     #[test]
