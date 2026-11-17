@@ -9,12 +9,24 @@ The immutable record of one submitted job posting, its selected input-file snaps
 _Avoid_: Job, request, session
 
 **Run**:
-One attempt to process an Evaluation, retaining its request description, decision-engine identity, lifecycle, and diagnostics. A retry is a new Run linked to the prior Run.
+One attempt to evaluate, recalculate, or generate documents for an Evaluation, retaining its purpose, request description, model identity, lifecycle, and diagnostics. An Evaluation retry links to an Evaluation Run; document generation links to the report-producing Run it used. A generation Run can record an unsuccessful terminal outcome without producing or replacing a Generated Document.
 _Avoid_: Evaluation attempt, execution
 
 **Generated Document**:
 An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
+
+**Document Generator**:
+The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
+_Avoid_: Engine, writer, model
+
+**Company Description**:
+A short third-person phrase, seen and confirmed by the user, that completes "{Company} …" in a cover letter. It is taken from the posting's company section or the company website, or typed by the user; it is used for one generation only and never saved as a setting.
+_Avoid_: Company profile, about text, summary
+
+**Matched Technology**:
+A technology from jobFinder's built-in list that both the posting's requirements and the Primary CV name. The built-in cover letter names up to three in its opening.
+_Avoid_: Skill, keyword, tag
 
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.

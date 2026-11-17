@@ -1527,6 +1527,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "html5gum"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "469fd7ad11d167b79385adccbba0fae87a50a9adb0c081e8ce7b130faa51f3bb"
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1938,6 +1944,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
+ "html5gum",
  "keyring",
  "reqwest 0.12.28",
  "rusqlite",

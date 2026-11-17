@@ -1,0 +1,41 @@
+.document-workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.document-workspace > * { min-width: 0; }
+.generated-document.document-workspace textarea { height: 460px; min-height: 460px; font-size: 13px; line-height: 1.6; font-weight: 400; }
+.document-workspace .actions { gap: 10px; }
+.document-preview { min-width: 0; }
+.document-preview h4 { margin: 0 0 6px; font-size: 14px; }
+.document-preview .document-paper { height: 460px; overflow: auto; margin: 0; max-width: none; }
+.document-paper { max-width: 210mm; margin: 0 auto; padding: clamp(20px, 3vw, 40px); background: white; border: 1px solid #c7d5e7; box-shadow: 0 8px 28px #10203314; color: black; font: 14px/1.5 Arial, 'Segoe UI', sans-serif; overflow-wrap: anywhere; }
+.document-paper h1, .document-paper h2, .document-paper h3, .document-paper h4, .document-paper h5, .document-paper h6 { font-family: inherit; font-weight: 700; line-height: 1.3; letter-spacing: normal; break-inside: avoid; break-after: avoid; }
+.document-paper h1 { font-size: 26px; margin: 0 0 10px; }
+.document-paper h2 { font-size: 18px; margin: 24px 0 10px; padding-bottom: 4px; border-bottom: 1px solid #aaa; }
+.document-paper h3, .document-paper h4, .document-paper h5, .document-paper h6 { font-size: 15px; margin: 16px 0 6px; }
+.document-paper p { color: inherit; margin: 0 0 10px; orphans: 3; widows: 3; }
+.document-paper ul, .document-paper ol { margin: 6px 0 12px; padding-left: 22px; }
+.document-paper li { margin-bottom: 5px; }
+.document-paper a { color: inherit; text-decoration: underline; }
+.document-paper blockquote { margin: 12px 0; padding-left: 14px; border-left: 2px solid #aaa; }
+.document-paper pre { white-space: pre-wrap; }
+.document-paper table { width: 100%; border-collapse: collapse; margin: 12px 0; table-layout: fixed; }
+.document-paper th, .document-paper td { border: 1px solid #aaa; padding: 6px; text-align: left; }
+.document-paper tr { break-inside: avoid; }
+.document-paper input[type="checkbox"] { display: inline; width: auto; min-height: 0; margin: 0 6px 0 0; }
+.document-print-sheet { display: none; }
+@media (max-width: 900px) { .document-workspace { grid-template-columns: 1fr; } }
+@page {
+  size: A4;
+  margin: 18mm;
+  /* Empty margin boxes suppress Chromium/WebView2's automatic print headers and footers. */
+  @top-left { content: ""; }
+  @top-center { content: ""; }
+  @top-right { content: ""; }
+  @bottom-left { content: ""; }
+  @bottom-center { content: ""; }
+  @bottom-right { content: ""; }
+}
+@media print {
+  html:has(.document-print-sheet), body:has(.document-print-sheet) { background: white !important; margin: 0; padding: 0; }
+  body:has(.document-print-sheet) > :not(.document-print-sheet) { display: none !important; }
+  .document-print-sheet { display: block !important; }
+  .document-print-sheet .document-paper { max-width: none; width: auto; margin: 0; padding: 0; border: 0; box-shadow: none; font-size: 11pt; }
+}

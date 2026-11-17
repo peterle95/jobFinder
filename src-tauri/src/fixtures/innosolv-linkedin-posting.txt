@@ -1,0 +1,76 @@
+InnoSolv GmbH
+
+
+Softwareentwickler (m/w/d) – KI / Automationen / interne Tools
+
+Munich, Bavaria, Germany · 18 hours ago · 47 applicants
+
+No response insights available yet
+
+4,000 EUR/month - 6,000 EUR/month
+On-site
+Full-time
+Take the next step in your job search
+Get AI-powered advice on this job and more exclusive features with Premium. Restart Premium for €0
+
+Practice an interview
+
+Application status
+Application submitted
+
+3 minutes ago
+
+Go to company site 
+
+About the job
+Das erwartet dichDu baust lieber Systeme, als nur User zu sein?InnoSolv ist ein schnell wachsendes Unternehmen mit einer jungen Geschäftsführung. Wir helfen Gebäudedienstleistern im DACH-Raum, neue Mitarbeiter und Aufträge zu gewinnen. Mehr als 110 Betriebe arbeiten schon mit uns.Vieles bei uns läuft auf selbstgebauten Systemen: ein Kundenportal, ein Finanztool, Chrome-Extensions und viele Automationen. Dazu kommen Projekte für unsere Kunden. 97 % davon haben wir mit Claude gebaut. Jetzt suchen wir jemanden, der das professionell übernimmt, weiterentwickelt und Neues baut.Deine Aufgaben
+Du entwickelst unser Kundenportal und unsere internen Tools weiter.
+
+Du baust Dashboards, Automationen und Schnittstellen (CRM, Buchhaltung, Kalender, Werbekonten).
+
+Du bringst eigene Ideen ein und behältst neue KI-Tools und Funktionen im Blick.
+
+Du setzt unsere Ziele und Prioritäten sauber um und dokumentierst, was du baust.
+
+Du hältst unsere Systeme stabil, sicher und datenschutzkonform.
+
+
+Dein Profil
+Ausbildung als Fachinformatiker (m/w/d) für Anwendungsentwicklung oder Studium in Informatik, Wirtschaftsinformatik oder Ähnlichem.
+
+Du programmierst sicher, idealerweise in Python oder TypeScript, und kennst dich mit APIs und Datenbanken aus.
+
+Du baust sicher mit KI, idealerweise mit Claude, Claude Code oder MCP.
+
+Du arbeitest selbstständig, bist neugierig und erklärst Technik verständlich.
+
+Sehr gute Deutschkenntnisse (C1 oder höher).
+
+
+Unsere Werte
+110 % statt Halbgas
+
+Ehrliche Kommunikation
+
+Integrität
+
+Neugier
+
+Teamgeist
+
+Unternehmergeist
+
+
+Was wir bieten
+Vergütung: 4.000 bis 6.000 € brutto, je nach Erfahrung, plus Projektboni
+
+Homeoffice: nach der Probezeit
+
+Kurze Wege: direkter Draht zur Geschäftsführung
+
+Ausstattung & Extras: Apple-Equipment, Wellpass-Zuschuss, Teamevents und Workations
+
+Sicherheit: 30 Tage Urlaub, unbefristeter Vertrag
+
+
+Klingt nach dir?Schick uns deinen Lebenslauf und einen Link zu etwas, das du gebaut hast (GitHub, Demo oder Screenshots). Ein Anschreiben brauchst du nicht. ;)

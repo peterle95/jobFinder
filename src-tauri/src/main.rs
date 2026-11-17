@@ -1,91 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod active_operation;
+mod command_store;
+mod company;
+mod company_site;
+mod documents;
 mod evaluation;
+mod evaluation_run;
+mod frozen_documents;
 mod jev;
 mod opencode;
-mod setup;
+#[cfg(test)]
+mod operation_tests;
+mod provider;
 mod secrets;
-mod sources;
-mod storage;
-mod command_store;
 #[cfg(test)]
 mod session_tests;
+mod setup;
+mod sources;
+mod storage;
 
+use active_operation::ActiveOperations;
 use command_store::{CommandStore, Session};
 use setup::{Config, Diagnostic, Loaded, Store};
+#[cfg(test)]
 use std::sync::Mutex;
 use tauri::ipc::Channel;
 use tauri::Manager;
-use tokio::sync::watch;
-
-#[derive(Default)]
-struct ActiveRuns(Mutex<Option<ActiveRun>>);
-
-struct ActiveRun {
-    sender: watch::Sender<bool>,
-    cancelled: bool,
-}
-
-fn finalize_output(
-    output: opencode::RunOutput,
-    completed_without_cancellation: bool,
-) -> opencode::RunOutput {
-    if completed_without_cancellation {
-        output
-    } else {
-        let mut cancelled = jev::output("cancelled");
-        cancelled.diagnostics = output.diagnostics;
-        cancelled
-    }
-}
-
-impl ActiveRuns {
-    fn begin(&self) -> Result<watch::Receiver<bool>, storage::StorageError> {
-        let mut active = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.is_some() {
-            return Err(storage::StorageError {
-                code: "conflict",
-                message: "Another operation is already active. Cancel it or wait for its terminal outcome before starting another.",
-            });
-        }
-        let (sender, receiver) = watch::channel(false);
-        *active = Some(ActiveRun {
-            sender,
-            cancelled: false,
-        });
-        Ok(receiver)
-    }
-
-    fn cancel(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-            .is_some_and(|active| {
-                active.cancelled = true;
-                active.sender.send_replace(true);
-                true
-            })
-    }
-
-    fn complete(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-            .is_some_and(|active| !active.cancelled)
-    }
-
-    fn finish(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-    }
-}
 
 #[tauri::command]
 fn load_config(store: tauri::State<'_, Store>) -> Loaded {
@@ -104,55 +45,65 @@ fn save_jev_key(key: String) -> Diagnostic {
 
 #[tauri::command]
 fn save_decision_key(provider: String, key: String) -> Diagnostic {
-    let (id, account) = if provider == setup::DECISION_PROVIDER_JEV {
-        ("jev", secrets::JEV)
-    } else if provider == setup::DECISION_PROVIDER_CLEF {
-        ("clef-flash", secrets::CLEF)
-    } else if provider == setup::DECISION_PROVIDER_CLEF_OMNI {
-        ("clef-omni", secrets::CLEF)
-    } else if provider == setup::DECISION_PROVIDER_LAYA {
-        return Diagnostic { id: "laya", status: "invalid", message: "The community endpoint needs no key; leave the key blank. Requests may be stored and are rate-limited per IP." };
-    } else {
-        return Diagnostic { id: "decision-engine", status: "invalid", message: "Choose a supported decision-engine Provider before saving its key." };
-    };
-    if key.trim().is_empty() || key.encode_utf16().count() > 1280 || key.chars().any(char::is_control) {
-        return Diagnostic { id, status: "invalid", message: "Enter a nonempty decision-engine key without control characters (at most 1280 UTF-16 units, the Windows credential limit)." };
-    }
-    match secrets::set(account, &key) {
-        Ok(()) => Diagnostic { id, status: "ready", message: "Decision-engine key saved in the OS credential manager." },
-        Err(()) => Diagnostic { id, status: "unavailable", message: "Unlock the OS credential manager and retry. The key was not saved to disk." },
-    }
+    provider::save_key(&provider, &key)
 }
 
 #[tauri::command]
-async fn provision_database(user: String, password: String, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Diagnostic, ()> {
+async fn provision_database(
+    user: String,
+    password: String,
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<Diagnostic, ()> {
     let Some(config) = store.load().config else {
-        return Ok(Diagnostic { id: "postgres", status: "missing", message: "Save the repository and career-material paths before provisioning PostgreSQL." });
+        return Ok(Diagnostic {
+            id: "postgres",
+            status: "missing",
+            message:
+                "Save the repository and career-material paths before provisioning PostgreSQL.",
+        });
     };
     let result = setup::provision(&config, &user, &password).await;
-    if result.status == "ready" { session.discard(); }
+    if result.status == "ready" {
+        session.discard();
+    }
     Ok(result)
 }
 
 #[tauri::command]
-async fn run_diagnostics(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<Diagnostic>, ()> {
+async fn run_diagnostics(
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<Vec<Diagnostic>, ()> {
     let loaded = store.load();
-    // Readiness reflects the selected Provider; new users start with Jev
-    // until they explicitly configure another Provider.
-    let transport = loaded.config.as_ref().map(jev::Transport::from_config)
-        .unwrap_or_else(|| jev::Transport::from_config(&store.defaults()));
+    // Invalid or unavailable saved settings must not check a fallback recipient.
+    let transport = loaded.config.as_ref().map(jev::Transport::from_config);
     let (opencode, postgres, migrations, engine) = tokio::join!(
         opencode::diagnostic(),
         setup::postgres(loaded.config.as_ref()),
         async {
             let migrations = setup::migrations(loaded.config.as_ref()).await;
             // Discard at the connection check, not after a potentially slow engine check.
-            if migrations.status == "ready" { session.discard(); }
+            if migrations.status == "ready" {
+                session.discard();
+            }
             migrations
         },
-        jev::diagnostic_for(&transport)
+        async {
+            match transport {
+                Some(transport) => jev::diagnostic_for(&transport).await,
+                None => Diagnostic { id: "decision-engine", status: loaded.diagnostic.status,
+                    message: "Save valid selected-Provider settings before checking the decision engine. No fallback Provider was contacted." },
+            }
+        }
     );
-    Ok(vec![loaded.diagnostic, opencode, postgres, migrations, engine])
+    Ok(vec![
+        loaded.diagnostic,
+        opencode,
+        postgres,
+        migrations,
+        engine,
+    ])
 }
 
 #[tauri::command]
@@ -189,7 +140,10 @@ fn snapshot_sources(
     )
 }
 
-async fn configured_pool(store: &Store, session: &Session) -> Result<sqlx::PgPool, storage::StorageError> {
+async fn configured_pool(
+    store: &Store,
+    session: &Session,
+) -> Result<sqlx::PgPool, storage::StorageError> {
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before using Evaluation storage.",
@@ -213,8 +167,13 @@ async fn remember_qualification(
 }
 
 #[tauri::command]
-async fn list_remembered_qualifications(store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<Vec<storage::RememberedQualification>, storage::StorageError> {
-    if store.load().config.is_none() { return Ok(vec![]); }
+async fn list_remembered_qualifications(
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<Vec<storage::RememberedQualification>, storage::StorageError> {
+    if store.load().config.is_none() {
+        return Ok(vec![]);
+    }
     let backend = CommandStore::resolve(&store, &session).await?;
     let result = backend.remembered().await;
     backend.close().await;
@@ -222,7 +181,11 @@ async fn list_remembered_qualifications(store: tauri::State<'_, Store>, session:
 }
 
 #[tauri::command]
-async fn delete_remembered_qualification(statement: String, store: tauri::State<'_, Store>, session: tauri::State<'_, Session>) -> Result<(), storage::StorageError> {
+async fn delete_remembered_qualification(
+    statement: String,
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<(), storage::StorageError> {
     let pool = configured_pool(&store, &session).await?;
     let result = storage::delete_remembered_qualification(&pool, &statement).await;
     pool.close().await;
@@ -253,13 +216,12 @@ async fn create_evaluation(
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
     })?;
     let backend = CommandStore::resolve(&store, &session).await?;
-    let result = backend.create(
-        storage::CreateEvaluationRequest {
+    let result = backend
+        .create(storage::CreateEvaluationRequest {
             posting,
             snapshots: snapshots.into_iter().map(Into::into).collect(),
-        },
-    )
-    .await;
+        })
+        .await;
     backend.close().await;
     result
 }
@@ -276,24 +238,6 @@ async fn persist_run(
     result
 }
 
-fn frozen_snapshot_mapping(
-    frozen: &std::path::Path,
-    snapshots: &[storage::Snapshot],
-) -> Result<Vec<(String, String)>, storage::StorageError> {
-    let mut mapping = Vec::with_capacity(snapshots.len());
-    for (position, snapshot) in snapshots.iter().enumerate() {
-        let relative = format!("snapshot-{position}.bin");
-        std::fs::write(frozen.join(&relative), &snapshot.content).map_err(|_| {
-            storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            }
-        })?;
-        mapping.push((snapshot.source_path.clone(), relative));
-    }
-    Ok(mapping)
-}
-
 fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError> {
     if timeout_ms == Some(0) {
         return Err(storage::StorageError {
@@ -304,105 +248,6 @@ fn validate_timeout(timeout_ms: Option<u64>) -> Result<(), storage::StorageError
     Ok(())
 }
 
-async fn execute_evaluation(
-    backend: &CommandStore<'_>,
-    config: &Config,
-    evaluation: storage::Evaluation,
-    prior_run_id: Option<String>,
-    timeout_ms: Option<u64>,
-    on_event: Channel<opencode::RunEvent>,
-    cancellation: watch::Receiver<bool>,
-    active_runs: &ActiveRuns,
-) -> Result<storage::Evaluation, storage::StorageError> {
-    let prompt = format!("{}: cv-relevance.v2 local filter, then classify up to 64 segments; score only required/preferred qualifications with weights 3/1; compare top-6 frozen career chunks; discover all saved corrections in groups of 18 (at most 20 options), independently verify applicability (full >= 0.70, positive components >= 0.50), compose verified components only at >= 0.70; confirmations/exact corrections take precedence; equivalent contradictory verdicts stay unknown. Selected snapshots: {}.", evaluation::PROMPT_VERSION, evaluation.snapshots.len());
-    let identities = evaluation
-        .snapshots
-        .iter()
-        .map(|snapshot| snapshot.source_path.clone())
-        .collect::<Vec<_>>();
-    let result = async {
-        let remembered = match backend.remembered().await {
-            Ok(qualifications) => qualifications.into_iter().map(|q| (q.normalized_statement, q.verdict)).collect(),
-            Err(error) => {
-                active_runs.finish();
-                return Err(error);
-            }
-        };
-        let transport = jev::Transport::from_config(config);
-        let output = jev::evaluate_with_transport(
-            &transport,
-            &evaluation.posting,
-            &evaluation.snapshots,
-            &remembered,
-            timeout_ms,
-            cancellation,
-            |event| {
-                if !matches!(&event.detail, opencode::RunEventDetail::Finished { .. }) {
-                    let _ = on_event.send(event);
-                }
-            },
-            std::env::var("JOBFINDER_FAKE_JEV").ok(),
-        )
-        .await;
-        // This atomic handoff makes cancellation and acceptance mutually
-        // exclusive: once acceptance begins, the Run is no longer cancellable.
-        let completed_without_cancellation = active_runs.complete();
-        let mut output = finalize_output(output, completed_without_cancellation);
-        let mut run_lifecycle = output.lifecycle.to_string();
-        let mut evaluation_lifecycle = match run_lifecycle.as_str() {
-            "completed" => "accepted",
-            "failed" => "failed",
-            "cancelled" => "cancelled",
-            _ => "incomplete",
-        };
-        let report = if run_lifecycle == "completed" {
-            output
-                .report
-                .as_ref()
-                .and_then(|value| evaluation::normalize_accepted_report(value, &identities))
-        } else {
-            None
-        };
-        if evaluation_lifecycle == "accepted" && report.is_none() {
-            run_lifecycle = "failed".into();
-            evaluation_lifecycle = "failed";
-            output.lifecycle = "failed";
-            output.outcome = "rejected_output";
-            output.report = None;
-        } else {
-            output.report = report.clone();
-        }
-        let _ = on_event.send(opencode::finished_event(&output));
-        backend.append(
-            storage::PersistRunRequest {
-                evaluation_id: evaluation.id.clone(),
-                prior_run_id,
-                prompt,
-                prompt_version: evaluation::PROMPT_VERSION.into(),
-                contract_version: evaluation::CONTRACT_VERSION.into(),
-                model: output.resolved_model.unwrap_or("unresolved".into()),
-                provider: transport.provider.clone(),
-                endpoint: transport.endpoint.clone(),
-                effort: output.effort.unwrap_or("unresolved".into()),
-                lifecycle: run_lifecycle,
-                diagnostics: output
-                    .diagnostics
-                    .into_iter()
-                    .map(|diagnostic| storage::DiagnosticInput {
-                        kind: diagnostic.stream.to_string(),
-                        content: diagnostic.content,
-                    })
-                    .collect(),
-            },
-            Some((evaluation_lifecycle, report)),
-        )
-        .await?;
-        backend.load(&evaluation.id).await
-    }
-    .await;
-    result
-}
-
 // Preserve the Evaluation desk's snake_case IPC arguments explicitly.
 #[tauri::command(rename_all = "snake_case")]
 async fn start_evaluation(
@@ -411,7 +256,7 @@ async fn start_evaluation(
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
     session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     storage::validate_submission(&posting, paths.len())?;
@@ -420,54 +265,33 @@ async fn start_evaluation(
         code: "configuration",
         message: "Save a valid source boundary before starting an Evaluation.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let snapshots = match sources::snapshot(
+    let operation = active_runs.begin()?;
+    let snapshots = sources::snapshot(
         &config,
         &paths
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>(),
-    ) {
-        Ok(snapshots) => snapshots,
-        Err(error) => {
-            active_runs.finish();
-            return Err(storage::StorageError {
-                code: error.code,
-                message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
-            });
-        }
-    };
-    let backend = match CommandStore::resolve(&store, &session).await {
-        Ok(backend) => backend,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
-    let created = backend.create(
-        storage::CreateEvaluationRequest {
+    ).map_err(|error| storage::StorageError {
+        code: error.code,
+        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
+    })?;
+    let backend = CommandStore::resolve(&store, &session).await?;
+    let created = backend
+        .create(storage::CreateEvaluationRequest {
             posting: posting.clone(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
-        },
-    )
-    .await;
+        })
+        .await;
     let evaluation = match created {
         Ok(evaluation) => evaluation,
         Err(error) => {
             backend.close().await;
-            active_runs.finish();
             return Err(error);
         }
     };
-    let loaded = execute_evaluation(
-        &backend,
-        &config,
-        evaluation,
-        None,
-        timeout_ms,
-        on_event,
-        cancellation,
-        &active_runs,
+    let loaded = evaluation_run::execute(
+        &backend, &config, evaluation, None, timeout_ms, on_event, &operation,
     )
     .await;
     backend.close().await;
@@ -476,7 +300,7 @@ async fn start_evaluation(
 
 #[tauri::command]
 fn cancel_active_evaluation(
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<(), storage::StorageError> {
     if active_runs.cancel() {
         Ok(())
@@ -495,7 +319,7 @@ async fn retry_evaluation(
     timeout_ms: Option<u64>,
     on_event: Channel<opencode::RunEvent>,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
     session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     validate_timeout(timeout_ms)?;
@@ -503,39 +327,41 @@ async fn retry_evaluation(
         code: "configuration",
         message: "Save a valid local configuration before retrying an Evaluation.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let backend = match CommandStore::resolve(&store, &session).await {
-        Ok(backend) => backend,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
+    let operation = active_runs.begin()?;
+    let backend = CommandStore::resolve(&store, &session).await?;
     let evaluation = match backend.load(&evaluation_id).await {
         Ok(evaluation) => evaluation,
         Err(error) => {
             backend.close().await;
-            active_runs.finish();
             return Err(error);
         }
     };
     if !evaluation.runs.iter().any(|run| run.id == prior_run_id) {
         backend.close().await;
-        active_runs.finish();
         return Err(storage::StorageError {
             code: "conflict",
             message: "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs.",
         });
     }
-    let result = execute_evaluation(
+    if evaluation
+        .runs
+        .iter()
+        .any(|run| run.id == prior_run_id && run.purpose != "evaluation")
+    {
+        backend.close().await;
+        return Err(storage::StorageError {
+            code: "conflict",
+            message: "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again.",
+        });
+    }
+    let result = evaluation_run::execute(
         &backend,
         &config,
         evaluation,
         Some(prior_run_id),
         timeout_ms,
         on_event,
-        cancellation,
-        &active_runs,
+        &operation,
     )
     .await;
     backend.close().await;
@@ -551,7 +377,9 @@ async fn recalculate_evaluation(
     session: tauri::State<'_, Session>,
 ) -> Result<storage::Evaluation, storage::StorageError> {
     let backend = CommandStore::resolve(&store, &session).await?;
-    let result = backend.recalculate(&evaluation_id, &prior_run_id, &confirmations).await;
+    let result = backend
+        .recalculate(&evaluation_id, &prior_run_id, &confirmations)
+        .await;
     backend.close().await;
     result
 }
@@ -561,28 +389,23 @@ async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
-    active_runs: tauri::State<'_, ActiveRuns>,
+    active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
-    let opencode = opencode::diagnostic().await;
-    if opencode.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
-    }
+    let loaded = store.load();
+    let generator =
+        frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
+    generator.check_readiness().await?;
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
     }
     let (_, kinds) = storage::validate_generate_documents_request(&request)?;
-    let config = store.load().config.ok_or(storage::StorageError {
+    let company = storage::validate_company_context(request.company.as_ref())?;
+    let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let pool = match configured_pool(&store, &session).await {
-        Ok(pool) => pool,
-        Err(error) => {
-            active_runs.finish();
-            return Err(error);
-        }
-    };
+    let operation = active_runs.begin()?;
+    let pool = configured_pool(&store, &session).await?;
     let result = async {
         let evaluation = storage::load_evaluation(&pool, &request.evaluation_id).await?;
         let accepted_report = evaluation.accepted_report.as_ref().ok_or(storage::StorageError {
@@ -595,100 +418,32 @@ async fn generate_documents(
                 message: "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
             });
         }
+        let report_run_id = evaluation.report_run_id.as_deref().ok_or(storage::StorageError {
+            code: "conflict",
+            message: "The accepted report's producing Run is unavailable. Reload local history and choose an accepted Evaluation with its producing Run.",
+        })?;
         if !request.replace_existing
             && storage::generated_documents_exist(&pool, &request.evaluation_id, &kinds).await?
         {
             return Err(storage::StorageError {
-                code: "conflict",
+                code: "document_exists",
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
-        let temporary = tempfile::Builder::new()
-            .prefix("jobfinder-frozen-documents-")
-            .tempdir_in(&config.working_directory)
-            .map_err(|_| storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            })?;
-        let mapping = frozen_snapshot_mapping(temporary.path(), &evaluation.snapshots)?;
-        let prompt = opencode::documents_prompt(
-            &evaluation.posting,
-            accepted_report,
-            &temporary.path().to_string_lossy(),
-            &mapping,
-            &kinds,
-        );
-        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result = opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
-        let completed_without_cancellation = active_runs.complete();
-        let cleanup = temporary.close();
-        if cleanup.is_err() {
-            return Err(storage::StorageError {
-                code: "unavailable",
-                message: "The Evaluation storage operation could not complete. Verify PostgreSQL is running and has available disk space, then retry.",
-            });
-        }
-        if !completed_without_cancellation {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. Existing content remains unchanged.",
-            });
-        }
-        let output = run_result.map_err(|_| storage::StorageError {
-            code: "invalid",
-            message: "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.",
-        })?;
-        if output.lifecycle == "cancelled" {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. Existing content remains unchanged.",
-            });
-        }
-        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
-            return Err(storage::StorageError {
-                code: "opencode_unavailable",
-                message: "OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.",
-            });
-        }
-        if output.outcome == "provider_error" {
-            return Err(storage::StorageError {
-                code: "provider_error",
-                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.",
-            });
-        }
-        let documents = output.documents.ok_or(storage::StorageError {
-            code: "invalid",
-            message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
-        })?;
-        if output.lifecycle != "completed"
-            || documents.len() != kinds.len()
-            || documents.iter().any(|document| !kinds.contains(&document.kind))
-        {
-            return Err(storage::StorageError {
-                code: "invalid",
-                message: "Generated Documents could not be validated. Keep existing content and retry generation from the accepted Evaluation.",
-            });
-        }
-        storage::persist_generated_documents(
+        let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
+            posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
+        }, &kinds, company.as_ref(), &operation).await?;
+        storage::persist_generation(
             &pool,
             &request.evaluation_id,
-            documents
-                .into_iter()
-                .map(|document| storage::GeneratedDocumentInput {
-                    kind: document.kind,
-                    content: document.content,
-                })
-                .collect(),
+            report_run_id,
+            accepted_report,
+            generation,
             request.replace_existing,
         )
         .await
     }
     .await;
-    // Early validation failures return before complete(); release the slot.
-    // After a Run, complete() already cleared it so this is a no-op.
-    if result.is_err() {
-        active_runs.finish();
-    }
     pool.close().await;
     result
 }
@@ -697,14 +452,15 @@ async fn generate_documents(
 async fn generate_documents_direct(
     request: storage::DirectDocumentsRequest,
     store: tauri::State<'_, Store>,
-    active_runs: tauri::State<'_, ActiveRuns>,
-) -> Result<Vec<storage::GeneratedDocumentInput>, storage::StorageError> {
-    let opencode = opencode::diagnostic().await;
-    if opencode.status != "ready" {
-        return Err(storage::StorageError { code: "opencode_unavailable", message: opencode.message });
-    }
+    active_runs: tauri::State<'_, ActiveOperations>,
+) -> Result<storage::DirectDocuments, storage::StorageError> {
+    let loaded = store.load();
+    let generator =
+        frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
+    generator.check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
-    let config = store.load().config.ok_or(storage::StorageError {
+    let company = storage::validate_company_context(request.company.as_ref())?;
+    let config = loaded.config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
@@ -716,98 +472,24 @@ async fn generate_documents_direct(
         code: error.code,
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
     })?;
-    let cancellation = active_runs.begin()?;
-    let result = async {
-        let temporary = tempfile::Builder::new()
-            .prefix("jobfinder-direct-documents-")
-            .tempdir_in(&config.working_directory)
-            .map_err(|_| storage::StorageError {
-                code: "unavailable",
-                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
-            })?;
-        let frozen: Vec<storage::Snapshot> = snapshots
-            .into_iter()
-            .enumerate()
-            .map(|(position, snapshot)| storage::Snapshot {
-                position: position as i32,
-                source_path: snapshot.source_path,
-                content: snapshot.content,
-                byte_length: snapshot.byte_length as i64,
-                modified_unix_ms: snapshot.modified_unix_ms.map(|value| value as i64),
-            })
-            .collect();
-        let mapping = frozen_snapshot_mapping(temporary.path(), &frozen)?;
-        let prompt = opencode::documents_prompt_direct(
-            &request.posting,
-            &temporary.path().to_string_lossy(),
-            &mapping,
-            &kinds,
-        );
-        let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
-        let run_result =
-            opencode::run_trusted(&config, &prompt, None, identities, Some(cancellation), |_| {}).await;
-        let completed_without_cancellation = active_runs.complete();
-        let cleanup = temporary.close();
-        if cleanup.is_err() {
-            return Err(storage::StorageError {
-                code: "unavailable",
-                message: "The document operation could not complete. Verify the working directory is writable and has available disk space, then retry.",
-            });
-        }
-        if !completed_without_cancellation {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. No documents were generated.",
-            });
-        }
-        let output = run_result.map_err(|_| storage::StorageError {
-            code: "invalid",
-            message: "The document request is invalid. Review the posting text, source paths, and kinds before retrying.",
-        })?;
-        if output.lifecycle == "cancelled" {
-            return Err(storage::StorageError {
-                code: "cancelled",
-                message: "Document generation was cancelled. No documents were generated.",
-            });
-        }
-        if output.outcome == "unavailable" || output.outcome == "incompatible_version" {
-            return Err(storage::StorageError {
-                code: "opencode_unavailable",
-                message: "OpenCode could not be reached. Check its readiness in Settings, then retry.",
-            });
-        }
-        if output.outcome == "provider_error" {
-            return Err(storage::StorageError {
-                code: "provider_error",
-                message: "The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.",
-            });
-        }
-        let documents = output.documents.ok_or(storage::StorageError {
-            code: "invalid",
-            message: "Generated documents could not be validated. Retry generation from the posting and sources.",
-        })?;
-        if output.lifecycle != "completed"
-            || documents.len() != kinds.len()
-            || documents.iter().any(|document| !kinds.contains(&document.kind))
-        {
-            return Err(storage::StorageError {
-                code: "invalid",
-                message: "Generated documents could not be validated. Retry generation from the posting and sources.",
-            });
-        }
-        Ok(documents
-            .into_iter()
-            .map(|document| storage::GeneratedDocumentInput {
-                kind: document.kind,
-                content: document.content,
-            })
-            .collect())
-    }
-    .await;
-    if result.is_err() {
-        active_runs.finish();
-    }
-    result
+    let operation = active_runs.begin()?;
+    let attempt = frozen_documents::execute(
+        &config,
+        generator,
+        frozen_documents::Origin::Direct {
+            posting: &request.posting,
+            snapshots: &snapshots,
+        },
+        &kinds,
+        company.as_ref(),
+        &operation,
+    )
+    .await?;
+    let explanation = frozen_documents::explanation(&attempt);
+    Ok(storage::DirectDocuments {
+        documents: attempt.result?,
+        explanation,
+    })
 }
 
 #[tauri::command]
@@ -843,7 +525,9 @@ async fn list_evaluations(
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
 ) -> Result<Vec<storage::EvaluationHistory>, storage::StorageError> {
-    if store.load().config.is_none() { return Ok(vec![]); }
+    if store.load().config.is_none() {
+        return Ok(vec![]);
+    }
     let backend = CommandStore::resolve(&store, &session).await?;
     let result = backend.list(search.as_deref().unwrap_or("")).await;
     backend.close().await;
@@ -873,6 +557,32 @@ async fn delete_evaluation(
     result
 }
 
+/// Suggests company details from the posting text. Pure: no storage, no
+/// network, and it does not take the operation slot.
+#[tauri::command]
+fn suggest_company_context(posting: String) -> Result<company::Suggestion, storage::StorageError> {
+    storage::validate_submission(&posting, 0)?;
+    Ok(company::from_posting(&posting))
+}
+
+/// Reads a short company description from the public website the user named
+/// and confirmed with a button. It takes the operation slot, so Cancel ends
+/// it like any other run; nothing is stored or cached.
+#[tauri::command]
+async fn fetch_company_description(
+    url: String,
+    active_runs: tauri::State<'_, ActiveOperations>,
+) -> Result<company_site::Found, storage::StorageError> {
+    let operation = active_runs.begin()?;
+    company_site::fetch_until_cancelled(
+        &company_site::Policy::production(),
+        &url,
+        operation.cancellation(),
+    )
+    .await
+    .map_err(Into::into)
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -888,7 +598,7 @@ fn main() {
                 app.path().app_config_dir()?,
                 app.path().app_local_data_dir()?,
             ));
-            app.manage(ActiveRuns::default());
+            app.manage(ActiveOperations::default());
             app.manage(Session::default());
             Ok(())
         })
@@ -916,7 +626,9 @@ fn main() {
             clear_evaluations,
             remember_qualification,
             list_remembered_qualifications,
-            delete_remembered_qualification
+            delete_remembered_qualification,
+            suggest_company_context,
+            fetch_company_description
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -926,7 +638,44 @@ fn main() {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    pub(super) static ENGINE_ENV: Mutex<()> = Mutex::new(());
+    static ENGINE_ENV: Mutex<()> = Mutex::new(());
+
+    /// Serialises the tests that set the process-wide engine fakes. The lock
+    /// guards no data, only the environment variables each holder sets for
+    /// itself, so a test that panicked while holding it leaves nothing to
+    /// distrust except the variables it may not have removed. Those are reset
+    /// to the unset baseline here instead of failing every later test.
+    pub(super) fn engine_env() -> std::sync::MutexGuard<'static, ()> {
+        ENGINE_ENV.lock().unwrap_or_else(|poisoned| {
+            for key in [
+                "JOBFINDER_FAKE_JEV",
+                "JOBFINDER_FAKE_OPENCODE",
+                "JOBFINDER_TEST_DB_PASSWORD",
+            ] {
+                std::env::remove_var(key);
+            }
+            ENGINE_ENV.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
+    #[test]
+    fn a_panic_holding_the_engine_environment_does_not_fail_later_tests() {
+        let panicked = std::thread::spawn(|| {
+            let _environment = engine_env();
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "left-behind");
+            panic!("deliberate panic while holding the engine environment");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let _environment = engine_env();
+        // Another test may have taken the lock in between; it then recovered
+        // and set its own value, so only the stale value is ruled out.
+        assert_ne!(
+            std::env::var("JOBFINDER_FAKE_OPENCODE").ok().as_deref(),
+            Some("left-behind")
+        );
+    }
 
     #[test]
     fn jev_key_validation_matches_windows_credential_capacity() {
@@ -938,28 +687,99 @@ mod tests {
 
     #[test]
     fn cancellation_handoff_discards_a_late_accepted_output() {
-        let active = ActiveRuns::default();
-        let _cancellation = active.begin().unwrap();
+        let active = ActiveOperations::default();
+        let operation = active.begin().unwrap();
         assert!(active.cancel());
-        let output = finalize_output(
-            opencode::RunOutput {
-                contract_version: opencode::CONTRACT_VERSION,
-                lifecycle: "completed",
-                outcome: "completed",
-                exit_code: Some(0),
-                resolved_model: Some("provider/model".into()),
-                effort: Some("high".into()),
-                report: Some(json!({ "late": true })),
-                documents: None,
-                diagnostics: Vec::new(),
-            },
-            active.complete(),
-        );
+        let output = operation.accept_output(opencode::RunOutput {
+            contract_version: opencode::CONTRACT_VERSION,
+            lifecycle: "completed",
+            outcome: "completed",
+            exit_code: Some(0),
+            resolved_model: Some("provider/model".into()),
+            effort: Some("high".into()),
+            report: Some(json!({ "late": true })),
+            documents: None,
+            diagnostics: Vec::new(),
+        });
         assert_eq!(
             (output.lifecycle, output.outcome),
             ("cancelled", "cancelled")
         );
         assert!(output.report.is_none());
+    }
+
+    #[test]
+    fn suggest_company_context_command_validates_the_posting_and_needs_no_setup() {
+        // No Store, Session or operation slot is managed: the command must not
+        // need any of them.
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![suggest_company_context])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let suggestion = session_tests::call(
+            &window,
+            "suggest_company_context",
+            json!({ "posting": "Data Engineer at Contoso\n\nAbout us:\nWe build analytics for retailers." }),
+        )
+        .unwrap();
+        assert_eq!(
+            suggestion,
+            json!({
+                "name": "Contoso",
+                "role": "Data Engineer",
+                "focus": "builds analytics for retailers",
+                "sourceText": "We build analytics for retailers.",
+                "germanSection": false,
+                "websiteCandidates": []
+            })
+        );
+        for posting in [String::from("  \n"), "x".repeat(1024 * 1024 + 1)] {
+            let error = session_tests::call(
+                &window,
+                "suggest_company_context",
+                json!({ "posting": posting }),
+            )
+            .unwrap_err();
+            assert_eq!(error["code"], "invalid");
+        }
+    }
+
+    #[test]
+    fn fetch_company_description_refuses_before_any_request_and_needs_the_slot() {
+        // Every case here fails before resolving a name, so no test touches
+        // the network.
+        let app = tauri::test::mock_builder()
+            .manage(ActiveOperations::default())
+            .invoke_handler(tauri::generate_handler![fetch_company_description])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        for (url, code) in [
+            ("https://localhost", "company_url_refused"),
+            ("https://192.168.1.1", "company_url_refused"),
+            ("https://intranet", "company_url_refused"),
+            ("http://acme.com:8080/", "company_url_refused"),
+            ("", "company_url_invalid"),
+        ] {
+            let error =
+                session_tests::call(&window, "fetch_company_description", json!({ "url": url }))
+                    .unwrap_err();
+            assert_eq!(error["code"], code, "{url}");
+        }
+        let active = app.state::<ActiveOperations>();
+        let _running = active.begin().unwrap();
+        let error = session_tests::call(
+            &window,
+            "fetch_company_description",
+            json!({ "url": "https://localhost" }),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "conflict");
     }
 
     #[test]
@@ -980,7 +800,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
-            .manage(ActiveRuns::default())
+            .manage(ActiveOperations::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
@@ -1112,7 +932,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_evaluation_accepts_a_validated_report_and_freezes_snapshots() {
-        let _environment = ENGINE_ENV.lock().unwrap();
+        let _environment = engine_env();
         let Ok(admin_url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
             eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; Evaluation E2E was not run.");
             return;
@@ -1173,7 +993,7 @@ mod tests {
                 temp.path().join("app"),
                 temp.path().join("webview"),
             ))
-            .manage(ActiveRuns::default())
+            .manage(ActiveOperations::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
@@ -1220,25 +1040,41 @@ mod tests {
                 "careerMaterialPaths": [sources.join("cv.md")], "dbHost": host, "dbPort": port,
                 "dbName": format!("{database}_absent"), "dbUser": user,
             });
-            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?["status"] != "ready" {
+            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?
+                ["status"]
+                != "ready"
+            {
                 return Err("fallback setup was not ready".into());
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
-            let session_evaluation = call("start_evaluation", json!({
-                "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
-                "timeout_ms": null, "on_event": "__CHANNEL__:20",
-            })).map_err(|e| e.to_string())?;
+            let session_evaluation = call(
+                "start_evaluation",
+                json!({
+                    "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:20",
+                }),
+            )
+            .map_err(|e| e.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if !session_evaluation["id"].as_str().is_some_and(command_store::is_session_id) {
+            if !session_evaluation["id"]
+                .as_str()
+                .is_some_and(command_store::is_session_id)
+            {
                 return Err("expected a session Evaluation before connecting Postgres".into());
             }
             // Include a failed Run in the work abandoned on upgrade.
             secrets::set(secrets::JEV, "").unwrap();
-            let session_failure = call("start_evaluation", json!({
-                "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
-                "timeout_ms": null, "on_event": "__CHANNEL__:21",
-            })).map_err(|e| e.to_string())?;
-            if session_failure["runs"][0]["lifecycle"] != "failed" || !session_failure["acceptedReport"].is_null() {
+            let session_failure = call(
+                "start_evaluation",
+                json!({
+                    "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:21",
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+            if session_failure["runs"][0]["lifecycle"] != "failed"
+                || !session_failure["acceptedReport"].is_null()
+            {
                 return Err("missing engine key must fail closed in session".into());
             }
             let config = json!({
@@ -1254,12 +1090,25 @@ mod tests {
                 return Err("save_config was not ready".into());
             }
             let checks = call("run_diagnostics", json!({})).map_err(|e| e.to_string())?;
-            if !checks.as_array().unwrap().iter().any(|c| c["id"] == "migrations" && c["status"] == "ready") {
+            if !checks
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "migrations" && c["status"] == "ready")
+            {
                 return Err("Postgres diagnostics must connect the store".into());
             }
             if call("list_evaluations", json!({})).map_err(|e| e.to_string())? != json!([])
-                || !call("load_evaluation", json!({"evaluation_id": session_evaluation["id"]})).is_err_and(|e| e["code"] == "not_found") {
-                return Err("connecting Postgres must discard session work without migrating history".into());
+                || !call(
+                    "load_evaluation",
+                    json!({"evaluation_id": session_evaluation["id"]}),
+                )
+                .is_err_and(|e| e["code"] == "not_found")
+            {
+                return Err(
+                    "connecting Postgres must discard session work without migrating history"
+                        .into(),
+                );
             }
             if !call("load_evaluation", json!({"evaluation_id": session_failure["id"]})).is_err_and(|e| e["code"] == "not_found")
                 || !call("recalculate_evaluation", json!({
@@ -1269,10 +1118,22 @@ mod tests {
                 return Err("discarded session Runs must not be loadable or recalculable".into());
             }
             // Switching back cannot resurrect discarded session data or migrate it into history.
-            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?["status"] != "ready"
-                || !call("load_evaluation", json!({"evaluation_id": session_evaluation["id"]})).is_err_and(|e| e["code"] == "not_found")
-                || call("save_config", json!({"config": config})).map_err(|e| e.to_string())?["status"] != "ready" {
-                return Err("discarded session work must stay unavailable after disconnecting Postgres".into());
+            if call("save_config", json!({"config": fallback_config})).map_err(|e| e.to_string())?
+                ["status"]
+                != "ready"
+                || !call(
+                    "load_evaluation",
+                    json!({"evaluation_id": session_evaluation["id"]}),
+                )
+                .is_err_and(|e| e["code"] == "not_found")
+                || call("save_config", json!({"config": config})).map_err(|e| e.to_string())?
+                    ["status"]
+                    != "ready"
+            {
+                return Err(
+                    "discarded session work must stay unavailable after disconnecting Postgres"
+                        .into(),
+                );
             }
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             let evaluation = call(
@@ -1339,20 +1200,37 @@ mod tests {
             {
                 return Err("generation setup changed the source file".into());
             }
-            for kinds in [json!(["cv"]), json!(["cover_letter"]), json!(["cv", "cover_letter"])] {
-                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false}})).unwrap_err();
+            for kinds in [
+                json!(["cv"]),
+                json!(["cover_letter"]),
+                json!(["cv", "cover_letter"]),
+            ] {
+                let unavailable = call("generate_documents", json!({"request": {"evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false, "generator": "opencode"}})).unwrap_err();
                 if unavailable["code"] != "opencode_unavailable"
-                    || unavailable["message"] != "Connect OpenCode to generate documents"
+                    || unavailable["message"] != "OpenCode test adapter."
                 {
                     return Err(
                         "missing OpenCode did not return clean document-only guidance".into(),
                     );
                 }
             }
-            if call("load_evaluation", json!({"evaluation_id": evaluation["id"]})).map_err(|e| e.to_string())? != evaluation {
-                return Err("blocked generation changed the accepted Evaluation or produced a document".into());
+            if call(
+                "load_evaluation",
+                json!({"evaluation_id": evaluation["id"]}),
+            )
+            .map_err(|e| e.to_string())?
+                != evaluation
+            {
+                return Err(
+                    "blocked generation changed the accepted Evaluation or produced a document"
+                        .into(),
+                );
             }
-            if std::fs::read_dir(&working).map_err(|e| e.to_string())?.next().is_some() {
+            if std::fs::read_dir(&working)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_some()
+            {
                 return Err("blocked generation left files in the working directory".into());
             }
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
@@ -1363,6 +1241,7 @@ mod tests {
                         "evaluationId": evaluation["id"],
                         "kinds": ["cv", "cover_letter"],
                         "replaceExisting": false,
+                        "generator": "opencode",
                     },
                 }),
             )
@@ -1393,13 +1272,36 @@ mod tests {
                 json!({ "evaluation_id": evaluation["id"] }),
             )
             .map_err(|error| error.to_string())?;
-            for field in ["posting", "snapshots", "lifecycle", "acceptedReport", "reportRunId"] {
+            for field in [
+                "posting",
+                "snapshots",
+                "lifecycle",
+                "acceptedReport",
+                "reportRunId",
+            ] {
                 if reloaded[field] != evaluation[field] {
                     return Err(format!("document generation changed Evaluation {field}"));
                 }
             }
             if reloaded["documents"].as_array().map_or(0, Vec::len) != 2 {
                 return Err("generated documents did not survive reload".into());
+            }
+            let generation = &reloaded["runs"][1];
+            if reloaded["runs"].as_array().map_or(0, Vec::len) != 2
+                || generation["purpose"] != "document_generation"
+                || generation["priorRunId"] != evaluation["reportRunId"]
+                || generation["model"] != "fake-model"
+                || generation["provider"] != "opencode"
+                || generation["endpoint"] != "unknown"
+                || !generation["stageTimings"].is_object()
+                || documents
+                    .iter()
+                    .any(|document| document["generationRunId"] != generation["id"])
+                || reloaded["runs"][0] != evaluation["runs"][0]
+            {
+                return Err(
+                    "generated documents did not retain coherent generation provenance".into(),
+                );
             }
             let cv = documents
                 .iter()
@@ -1414,7 +1316,10 @@ mod tests {
                 }),
             )
             .map_err(|error| error.to_string())?;
-            if saved["content"] != "# Edited CV" {
+            if saved["content"] != "# Edited CV"
+                || saved["generatedContent"] != cv["generatedContent"]
+                || saved["generationRunId"] != generation["id"]
+            {
                 return Err("generated document save did not return edited content".into());
             }
             let reloaded = call(
@@ -1429,6 +1334,56 @@ mod tests {
             }) {
                 return Err("generated document save did not persist".into());
             }
+            std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
+            for kinds in [json!(["cv"]), json!(["cv", "cover_letter"])] {
+                let protected = call(
+                    "generate_documents",
+                    json!({"request": {
+                        "evaluationId": evaluation["id"], "kinds": kinds, "replaceExisting": false, "generator": "opencode",
+                    }}),
+                )
+                .unwrap_err();
+                if protected["code"] != "document_exists" {
+                    return Err("only existing generated content may offer replacement".into());
+                }
+            }
+            let missing_owner = call("generate_documents", json!({"request": {
+                "evaluationId": "9223372036854775807", "kinds": ["cv"], "replaceExisting": false, "generator": "opencode",
+            }})).unwrap_err();
+            if missing_owner["code"] != "not_found" {
+                return Err("a missing Evaluation must not authorize replacement".into());
+            }
+            let unaccepted = call(
+                "create_evaluation",
+                json!({
+                    "posting": "Unaccepted posting", "paths": [sources.join("cv.md")],
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            let no_report = call(
+                "generate_documents",
+                json!({"request": {
+                    "evaluationId": unaccepted["id"], "kinds": ["cv"], "replaceExisting": false, "generator": "opencode",
+                }}),
+            )
+            .unwrap_err();
+            if no_report["code"] != "conflict" {
+                return Err(
+                    "an unaccepted Evaluation must retain a non-replacement conflict".into(),
+                );
+            }
+            if call(
+                "load_evaluation",
+                json!({"evaluation_id": evaluation["id"]}),
+            )
+            .map_err(|e| e.to_string())?
+                != reloaded
+            {
+                return Err(
+                    "rejected generation changed existing documents or their Evaluation".into(),
+                );
+            }
+            std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
             std::env::set_var("JOBFINDER_FAKE_OPENCODE", "success");
             let second_accepted = call(
@@ -1475,8 +1430,12 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
-            if retried["runs"].as_array().map_or(0, Vec::len) != 2
-                || retried["runs"][1]["priorRunId"] != evaluation["runs"][0]["id"]
+            if retried["runs"].as_array().map_or(0, Vec::len) != 3
+                || retried["runs"][2]["purpose"] != "evaluation"
+                || retried["runs"][2]["priorRunId"] != evaluation["runs"][0]["id"]
+                || retried["runs"][1] != *generation
+                || retried["documents"] != reloaded["documents"]
+                || retried["reportRunId"] != evaluation["reportRunId"]
                 || retried["snapshots"][0]["content"] != json!(source_bytes)
                 || retried["acceptedReport"]["criteria"][0]["evidence"][0]["excerpt"]
                     != std::str::from_utf8(source_bytes).unwrap()
@@ -1488,7 +1447,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": retried["runs"][1]["id"],
+                    "prior_run_id": retried["runs"][2]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:10",
                 }),
@@ -1496,7 +1455,9 @@ mod tests {
             .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if failed_retry["lifecycle"] != "accepted"
-                || failed_retry["runs"][2]["lifecycle"] != "failed"
+                || failed_retry["runs"][3]["lifecycle"] != "failed"
+                || failed_retry["runs"][3]["priorRunId"] != retried["runs"][2]["id"]
+                || failed_retry["runs"][1] != *generation
                 || failed_retry["acceptedReport"] != evaluation["acceptedReport"]
             {
                 return Err("a failed retry erased the prior accepted report".into());
@@ -1516,7 +1477,7 @@ mod tests {
                 "retry_evaluation",
                 json!({
                     "evaluation_id": evaluation["id"],
-                    "prior_run_id": failed_retry["runs"][2]["id"],
+                    "prior_run_id": failed_retry["runs"][3]["id"],
                     "timeout_ms": null,
                     "on_event": "__CHANNEL__:14",
                 }),
@@ -1525,61 +1486,109 @@ mod tests {
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if switched_retry["posting"] != evaluation["posting"]
                 || switched_retry["snapshots"] != evaluation["snapshots"]
-                || switched_retry["runs"][3]["provider"] != "clef-flash"
-                || switched_retry["runs"][3]["priorRunId"] != failed_retry["runs"][2]["id"]
+                || switched_retry["runs"][4]["provider"] != "clef-flash"
+                || switched_retry["runs"][4]["priorRunId"] != failed_retry["runs"][3]["id"]
+                || switched_retry["runs"][1] != *generation
             {
                 return Err("switching Provider did not preserve frozen inputs for retry".into());
             }
-            let older = call("create_evaluation", json!({
-                "posting": "Requirements:\nRust systems\nBenefits:\nFree lunch",
-                "paths": [sources.join("cv.md")],
-            })).map_err(|error| error.to_string())?;
-            let prior = call("persist_run", json!({ "request": {
-                "evaluationId": older["id"], "priorRunId": null, "prompt": "Older run",
-                "promptVersion": "evaluation.jev.v1", "contractVersion": "jobfinder.jev.v1",
-                "model": "fake-jev", "effort": "structured-decision", "lifecycle": "failed",
-            }})).map_err(|error| error.to_string())?;
+            let older = call(
+                "create_evaluation",
+                json!({
+                    "posting": "Requirements:\nRust systems\nBenefits:\nFree lunch",
+                    "paths": [sources.join("cv.md")],
+                }),
+            )
+            .map_err(|error| error.to_string())?;
+            let prior = call(
+                "persist_run",
+                json!({ "request": {
+                    "evaluationId": older["id"], "priorRunId": null, "prompt": "Older run",
+                    "promptVersion": "evaluation.jev.v1", "contractVersion": "jobfinder.jev.v1",
+                    "model": "fake-jev", "effort": "structured-decision", "lifecycle": "failed",
+                }}),
+            )
+            .map_err(|error| error.to_string())?;
             std::env::set_var("JOBFINDER_FAKE_JEV", "success");
-            let upgraded = call("retry_evaluation", json!({
-                "evaluation_id": older["id"], "prior_run_id": prior["id"],
-                "timeout_ms": null, "on_event": "__CHANNEL__:13",
-            })).map_err(|error| error.to_string())?;
+            let upgraded = call(
+                "retry_evaluation",
+                json!({
+                    "evaluation_id": older["id"], "prior_run_id": prior["id"],
+                    "timeout_ms": null, "on_event": "__CHANNEL__:13",
+                }),
+            )
+            .map_err(|error| error.to_string())?;
             std::env::remove_var("JOBFINDER_FAKE_JEV");
             if upgraded["runs"][0]["promptVersion"] != "evaluation.jev.v1"
                 || upgraded["runs"][1]["promptVersion"] != evaluation::PROMPT_VERSION
                 || upgraded["runs"][1]["priorRunId"] != prior["id"]
-                || upgraded["acceptedReport"]["criteria"].as_array().map_or(0, Vec::len) != 1
+                || upgraded["acceptedReport"]["criteria"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+                    != 1
                 || upgraded["acceptedReport"]["criteria"][0]["title"] != "Rust systems"
             {
                 return Err("retry of an older Run did not use the current filter".into());
             }
             let mut failures = Vec::new();
             for mode in [None, Some("failure")] {
-                if let Some(mode) = mode { std::env::set_var("JOBFINDER_FAKE_JEV", mode); }
-                else { std::env::remove_var("JOBFINDER_FAKE_JEV"); }
-                let failed = call("start_evaluation", json!({
-                    "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
-                    "timeout_ms": null, "on_event": "__CHANNEL__:8",
-                })).map_err(|e| e.to_string())?;
-                if failed["lifecycle"] != "failed" || !failed["acceptedReport"].is_null()
-                    || !failed["reportRunId"].is_null() || failed["runs"][0]["lifecycle"] != "failed"
-                    || failed["runs"][0]["diagnostics"].as_array().is_none_or(Vec::is_empty) {
-                    return Err(format!("engine failure must retain a failed Run without a report: {mode:?}"));
+                if let Some(mode) = mode {
+                    std::env::set_var("JOBFINDER_FAKE_JEV", mode);
+                } else {
+                    std::env::remove_var("JOBFINDER_FAKE_JEV");
+                }
+                let failed = call(
+                    "start_evaluation",
+                    json!({
+                        "posting": "Rust systems experience", "paths": [sources.join("cv.md")],
+                        "timeout_ms": null, "on_event": "__CHANNEL__:8",
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                if failed["lifecycle"] != "failed"
+                    || !failed["acceptedReport"].is_null()
+                    || !failed["reportRunId"].is_null()
+                    || failed["runs"][0]["lifecycle"] != "failed"
+                    || failed["runs"][0]["diagnostics"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                {
+                    return Err(format!(
+                        "engine failure must retain a failed Run without a report: {mode:?}"
+                    ));
                 }
                 failures.push(failed);
             }
             // A fresh application has no Session data or shared pool: failures must come from Postgres.
             let restarted = tauri::test::mock_builder()
-                .manage(Store::new(temp.path().join("app"), temp.path().join("webview")))
+                .manage(Store::new(
+                    temp.path().join("app"),
+                    temp.path().join("webview"),
+                ))
                 .manage(Session::default())
                 .invoke_handler(tauri::generate_handler![load_evaluation, list_evaluations])
-                .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-            let restarted_window = tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default()).build().unwrap();
-            let history = session_tests::call(&restarted_window, "list_evaluations", json!({})).map_err(|e| e.to_string())?;
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let restarted_window =
+                tauri::WebviewWindowBuilder::new(&restarted, "main", Default::default())
+                    .build()
+                    .unwrap();
+            let history = session_tests::call(&restarted_window, "list_evaluations", json!({}))
+                .map_err(|e| e.to_string())?;
             for failed in failures {
-                let loaded = session_tests::call(&restarted_window, "load_evaluation", json!({"evaluation_id": failed["id"]})).map_err(|e| e.to_string())?;
-                if loaded != failed || !history.as_array().unwrap().iter().any(|row|
-                    row["id"] == failed["id"] && row["lifecycle"] == "failed" && row["score"].is_null()) {
+                let loaded = session_tests::call(
+                    &restarted_window,
+                    "load_evaluation",
+                    json!({"evaluation_id": failed["id"]}),
+                )
+                .map_err(|e| e.to_string())?;
+                if loaded != failed
+                    || !history.as_array().unwrap().iter().any(|row| {
+                        row["id"] == failed["id"]
+                            && row["lifecycle"] == "failed"
+                            && row["score"].is_null()
+                    })
+                {
                     return Err("missing-key and outage Runs must survive restart in history without scores".into());
                 }
             }

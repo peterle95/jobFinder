@@ -1,0 +1,290 @@
+//! Matched Technologies: names from a curated built-in list that both the
+//! posting's requirement sentences and the Primary CV contain.
+//!
+//! Fixed rules; no model, no dictionary and no network. Only names from the
+//! list can ever be reported, so generic words ("APIs", "Datenbanken", "KI")
+//! never become a match.
+
+/// One technology: the display name used in the letter and the spellings that
+/// count as naming it. An alias written in lower case matches in any ASCII
+/// case; an alias with a capital letter matches only as written, for names
+/// that are also ordinary words (Swift, Spring, Rails, Flask, Spark).
+pub(crate) struct Technology {
+    pub(crate) name: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const fn technology(name: &'static str, aliases: &'static [&'static str]) -> Technology {
+    Technology { name, aliases }
+}
+
+/// The curated list. Never add generic words (API, REST, database, AI, cloud,
+/// frontend, Excel ...): an entry must name one specific technology.
+pub(crate) const TECHNOLOGIES: &[Technology] = &[
+    // Languages
+    technology("Python", &["python"]),
+    technology("TypeScript", &["typescript"]),
+    technology("JavaScript", &["javascript"]),
+    technology("Java", &["java"]),
+    technology("Kotlin", &["kotlin"]),
+    technology("Rust", &["rust"]),
+    technology("C++", &["c++"]),
+    technology("C#", &["c#", "csharp"]),
+    // The bare word "go" is never matched.
+    technology("Go", &["golang"]),
+    technology("Ruby", &["ruby"]),
+    technology("PHP", &["php"]),
+    technology("Swift", &["Swift"]),
+    technology("Scala", &["scala"]),
+    technology("SQL", &["sql"]),
+    technology("Bash", &["bash"]),
+    technology("PowerShell", &["powershell"]),
+    technology("Dart", &["dart"]),
+    technology("Elixir", &["elixir"]),
+    technology("Haskell", &["haskell"]),
+    // Web and frameworks
+    technology("React", &["react", "reactjs", "react.js"]),
+    technology("Angular", &["angular"]),
+    technology("Vue", &["vue", "vue.js", "vuejs"]),
+    technology("Svelte", &["svelte"]),
+    technology("Next.js", &["next.js", "nextjs"]),
+    technology("Node.js", &["node.js", "nodejs"]),
+    technology("Django", &["django"]),
+    technology("Flask", &["Flask"]),
+    technology("FastAPI", &["fastapi"]),
+    technology("Spring Boot", &["spring boot"]),
+    technology("Spring", &["Spring"]),
+    technology(".NET", &[".net", "dotnet"]),
+    technology("Rails", &["Rails", "ruby on rails"]),
+    technology("Laravel", &["laravel"]),
+    technology("Tauri", &["tauri"]),
+    technology("Tailwind CSS", &["tailwind css", "tailwindcss", "tailwind"]),
+    technology("GraphQL", &["graphql"]),
+    // Data
+    technology("PostgreSQL", &["postgresql", "postgres"]),
+    technology("MySQL", &["mysql"]),
+    technology("SQLite", &["sqlite"]),
+    technology("MongoDB", &["mongodb"]),
+    technology("Redis", &["redis"]),
+    technology("Elasticsearch", &["elasticsearch"]),
+    technology("Kafka", &["kafka"]),
+    technology("Apache Spark", &["Apache Spark", "Spark"]),
+    technology("Snowflake", &["snowflake"]),
+    technology("dbt", &["dbt"]),
+    technology("Airflow", &["airflow"]),
+    technology("pandas", &["pandas"]),
+    // Cloud and DevOps
+    technology("AWS", &["aws"]),
+    technology("Azure", &["azure"]),
+    technology("Google Cloud", &["google cloud", "gcp"]),
+    technology("Docker", &["docker"]),
+    technology("Kubernetes", &["kubernetes", "k8s"]),
+    technology("Terraform", &["terraform"]),
+    technology("Ansible", &["ansible"]),
+    technology("Jenkins", &["jenkins"]),
+    technology("GitHub Actions", &["github actions"]),
+    technology("GitLab CI", &["gitlab ci"]),
+    technology("Git", &["git"]),
+    technology("Linux", &["linux"]),
+    // AI tools
+    technology("Claude Code", &["claude code"]),
+    technology("Claude", &["claude"]),
+    technology("MCP", &["mcp"]),
+    technology("OpenAI", &["openai"]),
+    technology("LangChain", &["langchain"]),
+    technology("PyTorch", &["pytorch"]),
+    technology("TensorFlow", &["tensorflow"]),
+    technology("scikit-learn", &["scikit-learn"]),
+];
+
+/// Technologies named in `text`, each once, in order of first appearance.
+///
+/// At each position the longest alias wins and its span is consumed, so
+/// "Claude Code" never also counts as "Claude" and "Spring Boot" never as
+/// "Spring". A match needs a boundary on both sides: the text's start or end,
+/// or a character that is neither alphanumeric nor `+` or `#`.
+pub(crate) fn mentioned(text: &str) -> Vec<&'static str> {
+    let mut aliases: Vec<(&str, &str)> = TECHNOLOGIES
+        .iter()
+        .flat_map(|technology| {
+            technology
+                .aliases
+                .iter()
+                .map(move |alias| (*alias, technology.name))
+        })
+        .collect();
+    aliases.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+    // ASCII lowercasing keeps every byte offset, so a span found in `lower`
+    // is the same span in `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(character) = text[index..].chars().next() {
+        let hit = boundary(text[..index].chars().next_back())
+            .then(|| {
+                aliases.iter().find(|(alias, _)| {
+                    let haystack = if alias.chars().any(|c| c.is_ascii_uppercase()) {
+                        text
+                    } else {
+                        lower.as_str()
+                    };
+                    haystack[index..].starts_with(alias)
+                        && boundary(text[index + alias.len()..].chars().next())
+                })
+            })
+            .flatten();
+        match hit {
+            Some((alias, name)) => {
+                if !found.contains(name) {
+                    found.push(*name);
+                }
+                index += alias.len();
+            }
+            None => index += character.len_utf8(),
+        }
+    }
+    found
+}
+
+/// Up to `limit` technologies the posting names that the CV also names, in
+/// posting order.
+pub(crate) fn matched(posting_text: &str, cv_text: &str, limit: usize) -> Vec<&'static str> {
+    let cv = mentioned(cv_text);
+    mentioned(posting_text)
+        .into_iter()
+        .filter(|name| cv.contains(name))
+        .take(limit)
+        .collect()
+}
+
+fn boundary(neighbour: Option<char>) -> bool {
+    neighbour
+        .is_none_or(|character| !(character.is_alphanumeric() || matches!(character, '+' | '#')))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INNOSOLV: &str = include_str!("../fixtures/innosolv-linkedin-posting.txt");
+
+    /// The requirement sentences the evaluation filter selects, as the letter
+    /// reads them.
+    fn selected(posting: &str) -> String {
+        crate::evaluation::filter::prepare(posting)
+            .0
+            .into_iter()
+            .map(|requirement| requirement.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_innosolv_requirements_name_five_technologies_and_no_generic_words() {
+        assert_eq!(
+            mentioned(&selected(INNOSOLV)),
+            ["Claude", "Python", "TypeScript", "Claude Code", "MCP"]
+        );
+    }
+
+    #[test]
+    fn the_cv_must_name_the_same_technology() {
+        let posting = selected(INNOSOLV);
+        let cv = "Built Python and TypeScript services.\nAutomated reviews with Claude Code and MCP servers.";
+        assert_eq!(
+            matched(&posting, cv, 3),
+            ["Python", "TypeScript", "Claude Code"],
+            "the CV's only \"Claude\" is inside \"Claude Code\""
+        );
+        assert_eq!(
+            matched(&posting, "I use claude code every day.", 3),
+            ["Claude Code"]
+        );
+        assert!(matched("Experience with Claude Code.", "Claude", 3).is_empty());
+        assert!(matched("Experience with Claude.", "Claude Code", 3).is_empty());
+    }
+
+    #[test]
+    fn spellings_and_boundaries() {
+        for (text, name) in [
+            ("Typescript", Some("TypeScript")),
+            ("TYPESCRIPT", Some("TypeScript")),
+            ("Postgres", Some("PostgreSQL")),
+            ("NodeJS", Some("Node.js")),
+            ("We use Node.js.", Some("Node.js")),
+            ("k8s", Some("Kubernetes")),
+            ("TypeScript-Kenntnisse", Some("TypeScript")),
+            ("(Python)", Some("Python")),
+            ("Python, Rust", Some("Python")),
+            ("C++", Some("C++")),
+            ("C#", Some("C#")),
+            ("Golang", Some("Go")),
+            ("Pythonentwicklung", None),
+            ("Go", None),
+            ("go to market", None),
+            ("JavaScript", Some("JavaScript")),
+            ("C++17", None),
+        ] {
+            assert_eq!(mentioned(text).first().copied(), name, "{text:?}");
+        }
+        assert_eq!(mentioned("C, C++ and C#"), ["C++", "C#"]);
+    }
+
+    #[test]
+    fn names_that_are_ordinary_words_match_only_as_written() {
+        assert_eq!(mentioned("Swift and SwiftUI"), ["Swift"]);
+        assert!(mentioned("swift delivery").is_empty());
+        assert_eq!(mentioned("Spring Boot services"), ["Spring Boot"]);
+        assert_eq!(mentioned("spring boot services"), ["Spring Boot"]);
+        assert!(mentioned("in spring we hire").is_empty());
+        assert!(mentioned("rails and flask and a spark").is_empty());
+        assert_eq!(
+            mentioned("Rails, Flask, Spark"),
+            ["Rails", "Flask", "Apache Spark"]
+        );
+    }
+
+    #[test]
+    fn generic_words_are_never_technologies() {
+        for text in [
+            "API",
+            "APIs",
+            "REST",
+            "Datenbank",
+            "Datenbanken",
+            "database",
+            "databases",
+            "KI",
+            "AI",
+            "ML",
+            "CRM",
+            "ERP",
+            "Dashboard",
+            "Dashboards",
+            "Automation",
+            "Automationen",
+            "cloud",
+            "Cloud",
+            "frontend",
+            "Frontend",
+            "backend",
+            "Backend",
+            "Excel",
+            "Chrome",
+            "Chrome-Extensions",
+            "Apple",
+            "Apple-Equipment",
+        ] {
+            assert!(mentioned(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn posting_order_and_the_limit_decide() {
+        let cv = "Python, Kotlin and Rust";
+        let posting = "Rust, Kotlin and Python";
+        assert_eq!(matched(posting, cv, 3), ["Rust", "Kotlin", "Python"]);
+        assert_eq!(matched(posting, cv, 2), ["Rust", "Kotlin"]);
+        assert_eq!(mentioned("Rust, rust and RUST"), ["Rust"]);
+    }
+}

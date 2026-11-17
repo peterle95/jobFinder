@@ -1,3 +1,11 @@
+use crate::provider::{default_decision_endpoint, default_decision_provider, Transport};
+#[cfg(test)]
+pub(crate) use crate::provider::{
+    provider_privacy, DECISION_ENDPOINT_CLEF, DECISION_ENDPOINT_GEMINI, DECISION_ENDPOINT_JEV,
+    DECISION_ENDPOINT_LAYA, DECISION_ENDPOINT_LOCAL, DECISION_PROVIDER_CLEF,
+    DECISION_PROVIDER_CLEF_OMNI, DECISION_PROVIDER_GEMINI, DECISION_PROVIDER_JEV,
+    DECISION_PROVIDER_LAYA, DECISION_PROVIDER_LOCAL,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgConnectOptions, Connection, Executor, PgConnection};
 use std::{
@@ -26,82 +34,38 @@ pub struct Config {
     pub db_user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password_env: String,
-    /// Decision-engine transport identity. Untouched installs keep the
-    /// hardcoded Jev path: provider "jev" with the TypeSafe endpoint.
+    /// Saved selection; missing endpoints resolve using this Provider's policy.
     #[serde(default = "default_decision_provider")]
     pub decision_provider: String,
-    #[serde(default = "default_decision_endpoint")]
+    #[serde(default)]
     pub decision_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_consent_endpoint: Option<String>,
+    /// Default Document Generator id; a generation request may override it.
+    /// The default is not written, so a default configuration stays readable
+    /// by builds that predate the field.
+    #[serde(
+        default = "default_document_generator",
+        skip_serializing_if = "is_default_document_generator"
+    )]
+    pub document_generator: String,
 }
 
-/// Paid legacy provider. Saved Jev configurations keep working unchanged.
-pub const DECISION_PROVIDER_JEV: &str = "jev";
-/// Endpoint used when no provider is switched. Matches the hardcoded Jev path.
-pub const DECISION_ENDPOINT_JEV: &str = "https://api.typesafe.ai/v1/systemone";
-/// Free-tier hosted provider available after configuring an account endpoint.
-pub const DECISION_PROVIDER_CLEF: &str = "clef-flash";
-/// Default hosted endpoint. Replace ACCOUNT_ID with the Cloudflare account
-/// holding the free-tier allocation; live checks stay opt-in, never in CI.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_CLEF: &str =
-    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash";
-/// Larger free-tier hosted provider on the same account allocation: better
-/// binary judgment and faster per request, roughly 4x the Neurons per token.
-pub const DECISION_PROVIDER_CLEF_OMNI: &str = "clef-omni";
-/// Default larger-model endpoint. Same ACCOUNT_ID replacement as clef-flash.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_CLEF_OMNI: &str =
-    "https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni";
-/// Community provider selected only behind an explicit stored-data warning.
-pub const DECISION_PROVIDER_LAYA: &str = "laya";
-/// Community endpoint. Rate-limited per IP; requests may be stored.
-/// Live checks stay opt-in, never in CI.
-#[allow(dead_code)]
-pub const DECISION_ENDPOINT_LAYA: &str = "https://api.laya.community/v1/systemone";
-/// Offline fallback provider. Requires a decision-capable llama-server build
-/// (see docs/local-sidecar.md), not an older chat-only server.
-pub const DECISION_PROVIDER_LOCAL: &str = "local";
-/// Default localhost endpoint for the local sidecar. No key is needed and no
-/// career text leaves the machine on this Provider.
-pub const DECISION_ENDPOINT_LOCAL: &str = "http://127.0.0.1:8080/v1/systemone";
+/// The shipping default Document Generator (ADR 0011). It is what an absent
+/// configuration field and an absent request field mean.
+pub(crate) const DEFAULT_DOCUMENT_GENERATOR: &str = "algorithm";
 
-fn default_decision_provider() -> String {
-    DECISION_PROVIDER_JEV.into()
+pub(crate) fn default_document_generator() -> String {
+    DEFAULT_DOCUMENT_GENERATOR.into()
 }
 
-fn default_decision_endpoint() -> String {
-    DECISION_ENDPOINT_JEV.into()
+fn is_default_document_generator(value: &str) -> bool {
+    value == DEFAULT_DOCUMENT_GENERATOR
 }
 
-pub(crate) const COMMUNITY_CONSENT_MESSAGE: &str = "Accept the community stored-data warning in Settings for this exact endpoint before checking or evaluating.";
-
-pub(crate) fn community_consent_valid(provider: &str, endpoint: &str, consent: Option<&str>) -> bool {
-    let community_recipient = url::Url::parse(endpoint).is_ok_and(|url|
-        url.host_str().is_some_and(|host| host.trim_end_matches('.') == "api.laya.community"));
-    (provider != DECISION_PROVIDER_LAYA && !community_recipient)
-        || (!endpoint.trim().is_empty() && consent == Some(endpoint))
+fn legacy_version() -> u8 {
+    1
 }
-
-/// Privacy line shown before a Provider is picked and alongside its Runs.
-/// Hosted Providers receive selected career text; local-only keeps it on device.
-#[allow(dead_code)]
-pub fn provider_privacy(provider: &str) -> &'static str {
-    if provider == DECISION_PROVIDER_JEV {
-        "Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents."
-    } else if provider == DECISION_PROVIDER_CLEF || provider == DECISION_PROVIDER_CLEF_OMNI {
-        "Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets."
-    } else if provider == DECISION_PROVIDER_LAYA {
-        "Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials."
-    } else if provider == DECISION_PROVIDER_LOCAL {
-        "Local-only: Career Materials stay on this device; no career text leaves the machine."
-    } else {
-        "Hosted: selected career text and retrieved saved statements leave the device to the configured Provider."
-    }
-}
-
-fn legacy_version() -> u8 { 1 }
 
 #[derive(Debug, Serialize)]
 pub struct Diagnostic {
@@ -248,40 +212,33 @@ fn normalize(
     }
     for persistence in [storage, webview_storage] {
         let destination = resolved_destination(persistence).map_err(|_| config_error("unavailable", "Cannot resolve an app persistence folder. Check configuration and WebView2 folder permissions and restart jobFinder."))?;
-        if [&repository, &working]
+        if [&repository, &working].iter().any(|source| {
+            let default_working = persistence == storage
+                && same_path(source, &working)
+                && same_path(&working, &destination.join("working"));
+            !default_working
+                && (path_within(&destination, source) || path_within(source, &destination))
+        }) || sources
             .iter()
-            .any(|source| {
-                let default_working = persistence == storage && same_path(source, &working)
-                    && same_path(&working, &destination.join("working"));
-                !default_working && (path_within(&destination, source) || path_within(source, &destination))
-            })
-            || sources
-                .iter()
-                .any(|source| path_within(source, &destination))
+            .any(|source| path_within(source, &destination))
         {
             return Err(config_error("invalid", "Configured directories must not overlap the app configuration or WebView2 data folders. Choose separate source and working directories; settings were not saved."));
         }
     }
     validate_database(config)?;
-    validate_decision_transport(config)?;
+    if crate::frozen_documents::Generator::from_id(&config.document_generator).is_none() {
+        return Err(config_error(
+            "invalid",
+            "Choose the built-in generator or OpenCode as the document generator, then save again.",
+        ));
+    }
+    let transport = Transport::from_config(config)
+        .validated()
+        .map_err(|error| config_error("invalid", error.message))?;
     let mut normalized = config.clone();
-    if normalized.decision_provider.trim().is_empty() {
-        normalized.decision_provider = default_decision_provider();
-    }
-    if normalized.decision_endpoint.trim().is_empty() {
-        // An empty endpoint backfills to the selected Provider's default so
-        // the local sidecar never inherits the hosted Jev path.
-        normalized.decision_endpoint = if normalized.decision_provider == DECISION_PROVIDER_LOCAL {
-            DECISION_ENDPOINT_LOCAL.into()
-        } else {
-            default_decision_endpoint()
-        };
-    }
+    normalized.decision_provider = transport.provider;
+    normalized.decision_endpoint = transport.endpoint;
     normalized.repository = display_path(&repository);
-    if !community_consent_valid(&normalized.decision_provider, &normalized.decision_endpoint,
-        normalized.community_consent_endpoint.as_deref()) {
-        return Err(config_error("invalid", COMMUNITY_CONSENT_MESSAGE));
-    }
     normalized.working_directory = display_path(&working);
     normalized.career_material_paths = sources
         .into_iter()
@@ -309,58 +266,10 @@ pub(crate) fn display_path(path: &Path) -> String {
     comparable_path(path).to_owned()
 }
 
-pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            && parsed.username().is_empty() && parsed.password().is_none()
-            && parsed.query().is_none() && parsed.fragment().is_none()
-            && parsed.host_str().is_some_and(|host| {
-                matches!(host.trim_start_matches('[').trim_end_matches(']'),
-                    "127.0.0.1" | "::1" | "localhost")
-            })
-    })
-}
-
-pub(crate) fn is_safe_decision_endpoint(endpoint: &str) -> bool {
-    endpoint.len() <= 2048 && url::Url::parse(endpoint).is_ok_and(|parsed| {
-        parsed.host_str().is_some()
-            && (parsed.scheme() == "https"
-                || (parsed.scheme() == "http" && is_local_endpoint(endpoint)))
-    })
-}
-
-fn validate_decision_transport(config: &Config) -> Result<(), Diagnostic> {
-    // Empty values backfill to the provider default in normalize; only non-empty values are validated here.
-    if !config.decision_provider.is_empty()
-        && (config.decision_provider.len() > 64
-            || !config
-                .decision_provider
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    {
-        return Err(config_error("invalid", "Choose a valid decision-engine provider (letters, digits, underscores, hyphens)."));
-    }
-    if config.decision_provider == DECISION_PROVIDER_LOCAL
-        && !config.decision_endpoint.is_empty()
-        && config.decision_endpoint != "local"
-    {
-        // The local sidecar must stay on this device: only localhost URLs are
-        // accepted so career text cannot leave the machine on this Provider.
-        if !is_local_endpoint(&config.decision_endpoint) {
-            return Err(config_error("invalid", "The local sidecar endpoint must stay on this device: use a localhost URL (127.0.0.1, ::1, localhost) or \"local\"."));
-        }
-        return Ok(());
-    }
-    if !config.decision_endpoint.is_empty() && config.decision_endpoint != "local" {
-        if !is_safe_decision_endpoint(&config.decision_endpoint) {
-            return Err(config_error("invalid", "Use HTTPS for remote decision-engine endpoints; HTTP is allowed only on localhost (127.0.0.1, ::1, localhost)."));
-        }
-    }
-    Ok(())
-}
-
 fn validate_database(config: &Config) -> Result<(), Diagnostic> {
-    if !matches!(config.schema_version, 1 | 2) || (config.schema_version == 2 && !config.password_env.is_empty()) {
+    if !matches!(config.schema_version, 1 | 2)
+        || (config.schema_version == 2 && !config.password_env.is_empty())
+    {
         return Err(config_error("invalid", "Unsupported configuration version or legacy credential field. Use the OS credential manager setup."));
     }
     if !matches!(config.db_host.as_str(), "127.0.0.1" | "::1" | "localhost") || config.db_port == 0
@@ -390,19 +299,22 @@ fn validate_database(config: &Config) -> Result<(), Diagnostic> {
 
 impl Store {
     pub fn defaults(&self) -> Config {
-        // Use the configured Jev service until the user explicitly sets up
-        // another Provider. Clef's account-specific URL is only a template.
+        // New installations start on Gemini Decision 1; saved selections are kept.
+        // Clef's account-specific URL is only a template.
         Config {
             schema_version: 2,
             repository: String::new(),
             working_directory: display_path(&self.directory.join("working")),
             career_material_paths: Vec::new(),
-            db_host: "127.0.0.1".into(), db_port: 5432,
-            db_name: "jobfinder".into(), db_user: "jobfinder".into(),
+            db_host: "127.0.0.1".into(),
+            db_port: 5432,
+            db_name: "jobfinder".into(),
+            db_user: "jobfinder".into(),
             password_env: String::new(),
             decision_provider: default_decision_provider(),
             decision_endpoint: default_decision_endpoint(),
             community_consent_endpoint: None,
+            document_generator: default_document_generator(),
         }
     }
     pub fn new(directory: PathBuf, webview_directory: PathBuf) -> Self {
@@ -462,8 +374,15 @@ impl Store {
                     Ok(_) => Ok(()),
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         let metadata = fs::symlink_metadata(&backup)?;
-                        if metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == bytes.len() as u64 && fs::read(backup)? == bytes { Ok(()) }
-                        else { Err(std::io::ErrorKind::AlreadyExists.into()) }
+                        if metadata.is_file()
+                            && !metadata.file_type().is_symlink()
+                            && metadata.len() == bytes.len() as u64
+                            && fs::read(backup)? == bytes
+                        {
+                            Ok(())
+                        } else {
+                            Err(std::io::ErrorKind::AlreadyExists.into())
+                        }
                     }
                     Err(error) => Err(error.error),
                 }
@@ -482,22 +401,48 @@ impl Store {
             );
         };
         let mut candidate = config.clone();
-        if candidate.working_directory.is_empty() { candidate.working_directory = self.defaults().working_directory; }
-        let default_working = self.directory.join("working");
-        if same_path(Path::new(&candidate.working_directory), &default_working) && !default_working.exists() {
-            // Validate the source boundary against the destination before creating anything.
-            let destination = match resolved_destination(&default_working) { Ok(path) => path, Err(_) => return config_error("unavailable", "Cannot resolve the default working directory.") };
-            let repository = match directory(&candidate.repository) { Ok(path) => path, Err(error) => return error };
-            if path_within(&destination, &repository) || path_within(&repository, &destination) {
-                return config_error("invalid", "The repository must not overlap the default working directory.");
-            }
-            if fs::create_dir_all(&default_working).is_err() { return config_error("unavailable", "Cannot create the default working directory in app-data."); }
+        if candidate.working_directory.is_empty() {
+            candidate.working_directory = self.defaults().working_directory;
         }
-        let mut config = match normalize(&candidate, &self.directory, &self.webview_directory, true) {
+        let default_working = self.directory.join("working");
+        if same_path(Path::new(&candidate.working_directory), &default_working)
+            && !default_working.exists()
+        {
+            // Validate the source boundary against the destination before creating anything.
+            let destination = match resolved_destination(&default_working) {
+                Ok(path) => path,
+                Err(_) => {
+                    return config_error(
+                        "unavailable",
+                        "Cannot resolve the default working directory.",
+                    )
+                }
+            };
+            let repository = match directory(&candidate.repository) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            if path_within(&destination, &repository) || path_within(&repository, &destination) {
+                return config_error(
+                    "invalid",
+                    "The repository must not overlap the default working directory.",
+                );
+            }
+            if fs::create_dir_all(&default_working).is_err() {
+                return config_error(
+                    "unavailable",
+                    "Cannot create the default working directory in app-data.",
+                );
+            }
+        }
+        let mut config = match normalize(&candidate, &self.directory, &self.webview_directory, true)
+        {
             Ok(config) => config,
             Err(error) => return error,
         };
-        if let Err(error) = migrate_credentials(&mut config) { return error; }
+        if let Err(error) = migrate_credentials(&mut config) {
+            return error;
+        }
         let result = self.write(&config);
         match result {
             Ok(()) => config_error("ready", "Settings saved atomically outside configured directories. Checks use these saved settings."),
@@ -506,33 +451,38 @@ impl Store {
     }
 
     fn write(&self, config: &Config) -> std::io::Result<()> {
-            let bytes = serde_json::to_vec_pretty(&config)?;
-            if bytes.len() > 16_384 {
-                return Err(std::io::ErrorKind::InvalidInput.into());
-            }
-            fs::create_dir_all(&self.directory)?;
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(self.directory.join("config.json"))?;
-            Ok(())
+        let bytes = serde_json::to_vec_pretty(&config)?;
+        if bytes.len() > 16_384 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        fs::create_dir_all(&self.directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(self.directory.join("config.json"))?;
+        Ok(())
     }
 }
 
 fn migrate_credentials(config: &mut Config) -> Result<(), Diagnostic> {
     if config.schema_version == 1 {
         let password = legacy_password(config)?;
-        crate::secrets::set(&crate::secrets::database(config), &password).map_err(|_| secret_error())?;
+        crate::secrets::set(&crate::secrets::database(config), &password)
+            .map_err(|_| secret_error())?;
         config.password_env.clear();
         config.schema_version = 2;
     }
     Ok(())
 }
 
-fn secret_error() -> Diagnostic { diagnostic("postgres", "unavailable", "The OS credential manager is unavailable. Unlock it and retry; secrets are never saved in config.json.") }
+fn secret_error() -> Diagnostic {
+    diagnostic("postgres", "unavailable", "The OS credential manager is unavailable. Unlock it and retry; secrets are never saved in config.json.")
+}
 
 fn legacy_password(config: &Config) -> Result<String, Diagnostic> {
-    if config.password_env.is_empty() { return Ok(String::new()); }
+    if config.password_env.is_empty() {
+        return Ok(String::new());
+    }
     std::env::var(&config.password_env).ok().filter(|value| !value.is_empty()).ok_or_else(|| diagnostic("postgres", "missing", "The legacy password environment variable is missing. Restore it and restart once to migrate it into the OS credential manager."))
 }
 
@@ -568,12 +518,25 @@ pub async fn provision(config: &Config, user: &str, password: &str) -> Diagnosti
     use sqlx::ConnectOptions;
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let Ok(_guard) = LOCK.try_lock() else {
-        return diagnostic("postgres", "unavailable", "Database provisioning is already running. Wait and retry.");
+        return diagnostic(
+            "postgres",
+            "unavailable",
+            "Database provisioning is already running. Wait and retry.",
+        );
     };
-    if validate_database(config).is_err() || config.schema_version != 2
-        || user.is_empty() || user.len() > 63 || password.len() > 4096
-        || config.db_user == user || matches!(config.db_user.as_str(), "postgres" | "pg_signal_backend") {
-        return diagnostic("postgres", "invalid", "Use a separate administrator and a dedicated non-administrator application role.");
+    if validate_database(config).is_err()
+        || config.schema_version != 2
+        || user.is_empty()
+        || user.len() > 63
+        || password.len() > 4096
+        || config.db_user == user
+        || matches!(config.db_user.as_str(), "postgres" | "pg_signal_backend")
+    {
+        return diagnostic(
+            "postgres",
+            "invalid",
+            "Use a separate administrator and a dedicated non-administrator application role.",
+        );
     }
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let account = crate::secrets::database(config);

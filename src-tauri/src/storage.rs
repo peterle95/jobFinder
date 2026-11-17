@@ -18,6 +18,7 @@ const OPERATION_MESSAGE: &str = "The Evaluation storage operation could not comp
 const INVALID_MESSAGE: &str = "The Evaluation request is invalid. Review required text, identifiers, lifecycle values, and size limits before retrying.";
 const DOCUMENT_EXISTS_MESSAGE: &str = "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.";
 const DOCUMENT_OWNER_MESSAGE: &str = "The requested Generated Document does not belong to this Evaluation. Reload local history and retry.";
+const STALE_GENERATION_MESSAGE: &str = "The accepted report changed during document generation. Reload this Evaluation and generate again; existing documents and edits are preserved.";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StorageError {
@@ -27,6 +28,11 @@ pub struct StorageError {
 
 fn error(code: &'static str, message: &'static str) -> StorageError {
     StorageError { code, message }
+}
+
+/// The fixed rejection for a request field outside its allowed values.
+pub(crate) fn invalid_request() -> StorageError {
+    error("invalid", INVALID_MESSAGE)
 }
 
 fn default_run_provider() -> String {
@@ -56,7 +62,7 @@ pub struct PersistRunRequest {
     pub diagnostics: Vec<DiagnosticInput>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiagnosticInput {
     pub kind: String,
@@ -69,6 +75,88 @@ pub struct GenerateDocumentsRequest {
     pub evaluation_id: String,
     pub kinds: Vec<String>,
     pub replace_existing: bool,
+    /// Document Generator for this generation only; absent uses the default.
+    #[serde(default)]
+    pub generator: Option<String>,
+    /// Company details the user confirmed for this generation only.
+    #[serde(default)]
+    pub company: Option<CompanyContext>,
+}
+
+/// Company details the user confirmed for one generation (ADR 0011). They
+/// live only in that request and its generation Run.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompanyContext {
+    pub name: Option<String>,
+    pub role: Option<String>,
+    /// Completes "{name} ..." in the cover letter.
+    pub focus: Option<String>,
+    /// Where the focus came from: `posting`, `website` or `user`.
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+}
+
+const SOURCE_URL_MAX: usize = 2048;
+
+/// Normalises the confirmed company details. Values are trimmed and empty ones
+/// dropped; anything that could change the Markdown or prompt they are inserted
+/// into is rejected with the fixed `invalid` error. Returns `None` when nothing
+/// usable remains.
+pub fn validate_company_context(
+    company: Option<&CompanyContext>,
+) -> Result<Option<CompanyContext>, StorageError> {
+    let Some(company) = company else {
+        return Ok(None);
+    };
+    let clean = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let invalid = || error("invalid", INVALID_MESSAGE);
+    let name = clean(&company.name);
+    let role = clean(&company.role);
+    let focus = clean(&company.focus).map(|focus| {
+        focus
+            .strip_suffix('.')
+            .map(|stripped| stripped.trim_end().to_string())
+            .unwrap_or(focus)
+    });
+    let source = clean(&company.source);
+    let source_url = clean(&company.source_url);
+    if name
+        .as_deref()
+        .is_some_and(|name| !crate::company::plain_value(name, crate::company::NAME_MAX))
+        || role
+            .as_deref()
+            .is_some_and(|role| !crate::company::plain_value(role, crate::company::ROLE_MAX))
+        || focus
+            .as_deref()
+            .is_some_and(|focus| focus.is_empty() || !crate::company::plain_focus(focus))
+        || (focus.is_some() && name.is_none())
+        || source
+            .as_deref()
+            .is_some_and(|source| !matches!(source, "posting" | "website" | "user"))
+        || source_url.as_deref().is_some_and(|url| {
+            source.as_deref() != Some("website")
+                || !crate::company::plain_value(url, SOURCE_URL_MAX)
+        })
+    {
+        return Err(invalid());
+    }
+    if name.is_none() && role.is_none() && focus.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(CompanyContext {
+        name,
+        role,
+        focus,
+        source,
+        source_url,
+    }))
 }
 
 /// Ephemeral direct-tailoring request: posting + source paths, no Evaluation.
@@ -80,6 +168,12 @@ pub struct DirectDocumentsRequest {
     pub posting: String,
     pub paths: Vec<String>,
     pub kinds: Vec<String>,
+    /// Document Generator for this generation only; absent uses the default.
+    #[serde(default)]
+    pub generator: Option<String>,
+    /// Company details the user confirmed for this generation only.
+    #[serde(default)]
+    pub company: Option<CompanyContext>,
 }
 
 pub fn validate_direct_documents_request(
@@ -99,6 +193,58 @@ pub fn validate_direct_documents_request(
 pub struct GeneratedDocumentInput {
     pub kind: String,
     pub content: String,
+}
+
+/// Direct drafts with what went into them. The explanation is the generation
+/// Run's `document_explanation` diagnostic; it is `None` when none was recorded.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectDocuments {
+    pub documents: Vec<GeneratedDocumentInput>,
+    pub explanation: Option<serde_json::Value>,
+}
+
+/// Native-only terminal execution; direct drafts discard its metadata.
+/// The attempt carries the provenance of the Document Generator that produced it.
+#[derive(Debug)]
+pub(crate) struct GenerationAttempt {
+    pub result: Result<Vec<GeneratedDocumentInput>, StorageError>,
+    pub lifecycle: &'static str,
+    pub provider: &'static str,
+    pub endpoint: &'static str,
+    pub prompt_version: &'static str,
+    pub contract_version: &'static str,
+    pub prompt: String,
+    pub model: String,
+    pub effort: String,
+    pub diagnostics: Vec<DiagnosticInput>,
+    pub duration_ms: i64,
+    pub stage_timings: StageTimings,
+}
+
+impl GenerationAttempt {
+    pub(crate) fn reject(
+        &mut self,
+        lifecycle: &'static str,
+        outcome: &'static str,
+        error: StorageError,
+    ) {
+        self.lifecycle = lifecycle;
+        // Failed output may contain arbitrary provider bodies or credentials.
+        // Retain only a fixed product-owned diagnostic, never raw failed streams.
+        self.diagnostics = vec![DiagnosticInput { kind: "generation_outcome".into(),
+            content: serde_json::json!({"outcome": outcome, "code": error.code, "message": error.message}).to_string().into_bytes() }];
+        self.result = Err(error);
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTimings {
+    pub prompt_build_ms: i64,
+    pub model_run_ms: i64,
+    pub normalization_ms: i64,
+    pub persistence_ms: i64,
 }
 
 #[derive(Debug)]
@@ -164,6 +310,9 @@ pub struct Snapshot {
 pub struct Run {
     pub id: String,
     pub prior_run_id: Option<String>,
+    pub purpose: String,
+    pub duration_ms: Option<i64>,
+    pub stage_timings: Option<StageTimings>,
     pub prompt: String,
     pub prompt_version: String,
     pub contract_version: String,
@@ -197,6 +346,7 @@ pub struct GeneratedDocument {
     pub generated_content: String,
     pub content: String,
     pub updated_at: String,
+    pub generation_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
@@ -217,7 +367,8 @@ pub struct RememberedQualification {
 }
 
 pub fn normalize_qualification(statement: &str) -> String {
-    statement.to_lowercase()
+    statement
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
@@ -225,7 +376,12 @@ pub fn normalize_qualification(statement: &str) -> String {
 }
 
 fn qualification_key(statement: &str) -> Result<String, StorageError> {
-    let invalid = || error("invalid", "Enter a qualification containing letters or numbers, with at most 8000 input bytes.");
+    let invalid = || {
+        error(
+            "invalid",
+            "Enter a qualification containing letters or numbers, with at most 8000 input bytes.",
+        )
+    };
     if statement.len() > 8000 {
         return Err(invalid());
     }
@@ -254,21 +410,36 @@ async fn remember_qualification_on<'a>(
     let row = sqlx::query("INSERT INTO remembered_qualifications (normalized_statement, verdict) VALUES ($1, $2) ON CONFLICT ((md5(normalized_statement))) DO UPDATE SET verdict = EXCLUDED.verdict, updated_at = clock_timestamp() WHERE remembered_qualifications.normalized_statement = EXCLUDED.normalized_statement RETURNING normalized_statement, verdict, updated_at::text")
         .bind(key).bind(verdict).fetch_one(executor).await.map_err(operation_error)?;
     Ok(RememberedQualification {
-        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
+        normalized_statement: row.get(0),
+        verdict: row.get(1),
+        updated_at: row.get(2),
     })
 }
 
-pub async fn list_remembered_qualifications(pool: &PgPool) -> Result<Vec<RememberedQualification>, StorageError> {
+pub async fn list_remembered_qualifications(
+    pool: &PgPool,
+) -> Result<Vec<RememberedQualification>, StorageError> {
     let rows = sqlx::query("SELECT normalized_statement, verdict, updated_at::text FROM remembered_qualifications ORDER BY normalized_statement")
         .fetch_all(pool).await.map_err(operation_error)?;
-    Ok(rows.into_iter().map(|row| RememberedQualification {
-        normalized_statement: row.get(0), verdict: row.get(1), updated_at: row.get(2),
-    }).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| RememberedQualification {
+            normalized_statement: row.get(0),
+            verdict: row.get(1),
+            updated_at: row.get(2),
+        })
+        .collect())
 }
 
-pub async fn delete_remembered_qualification(pool: &PgPool, statement: &str) -> Result<(), StorageError> {
+pub async fn delete_remembered_qualification(
+    pool: &PgPool,
+    statement: &str,
+) -> Result<(), StorageError> {
     sqlx::query("DELETE FROM remembered_qualifications WHERE normalized_statement = $1")
-        .bind(qualification_key(statement)?).execute(pool).await.map_err(operation_error)?;
+        .bind(qualification_key(statement)?)
+        .execute(pool)
+        .await
+        .map_err(operation_error)?;
     Ok(())
 }
 
@@ -287,7 +458,8 @@ fn id(value: &str) -> Result<i64, StorageError> {
         .ok_or_else(|| error("invalid", INVALID_MESSAGE))
 }
 
-pub(crate) fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {    let mut unique = Vec::with_capacity(2);
+pub(crate) fn validate_kinds(kinds: &[String]) -> Result<Vec<String>, StorageError> {
+    let mut unique = Vec::with_capacity(2);
     for kind in kinds {
         if !matches!(kind.as_str(), "cv" | "cover_letter") {
             return Err(error("invalid", INVALID_MESSAGE));
@@ -368,6 +540,13 @@ fn validate_run(request: &PersistRunRequest) -> Result<(i64, Option<i64>), Stora
     Ok((evaluation_id, prior_run_id))
 }
 
+/// The most diagnostics one Run keeps.
+pub(crate) const RUN_DIAGNOSTICS_MAX: usize = 1024;
+/// The largest single diagnostic, in bytes.
+pub(crate) const DIAGNOSTIC_BYTES_MAX: usize = 16 * 1024 * 1024;
+/// The most diagnostic bytes one Run keeps.
+pub(crate) const RUN_DIAGNOSTIC_BYTES_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), StorageError> {
     let valid_text = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
     // Empty provider/endpoint backfill to the Jev default at insert time;
@@ -384,6 +563,7 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
     if !request.endpoint.is_empty()
         && (request.endpoint.len() > 2048
             || !(request.endpoint == "local"
+                || (request.provider == "opencode" && request.endpoint == "unknown")
                 || request.endpoint.starts_with("http://")
                 || request.endpoint.starts_with("https://")))
     {
@@ -398,7 +578,7 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
             request.lifecycle.as_str(),
             "queued" | "running" | "completed" | "failed" | "incomplete" | "cancelled"
         )
-        || request.diagnostics.len() > 1024
+        || request.diagnostics.len() > RUN_DIAGNOSTICS_MAX
     {
         return Err(error("invalid", INVALID_MESSAGE));
     }
@@ -413,12 +593,12 @@ pub(crate) fn validate_run_fields(request: &PersistRunRequest) -> Result<(), Sto
                 .kind
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            || diagnostic.content.len() > 16 * 1024 * 1024
+            || diagnostic.content.len() > DIAGNOSTIC_BYTES_MAX
         {
             return Err(error("invalid", INVALID_MESSAGE));
         }
     }
-    if total > 64 * 1024 * 1024 {
+    if total > RUN_DIAGNOSTIC_BYTES_MAX {
         return Err(error("invalid", INVALID_MESSAGE));
     }
     Ok(())
@@ -563,15 +743,19 @@ async fn check_evaluation_link(
         ));
     }
     if let Some(prior_run_id) = prior_run_id {
-        let linked = sqlx::query("SELECT id FROM runs WHERE evaluation_id = $1 AND id = $2")
-            .bind(evaluation_id)
-            .bind(prior_run_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(operation_error)?
-            .is_some();
-        if !linked {
+        let purpose = sqlx::query_scalar::<_, String>(
+            "SELECT purpose FROM runs WHERE evaluation_id = $1 AND id = $2",
+        )
+        .bind(evaluation_id)
+        .bind(prior_run_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(operation_error)?;
+        if purpose.is_none() {
             return Err(error("conflict", "The prior Run does not belong to this Evaluation. Reload the Evaluation and retry with one of its Runs."));
+        }
+        if purpose.as_deref() != Some("evaluation") {
+            return Err(error("conflict", "Document-generation Runs cannot be retried as Evaluations. Choose an Evaluation Run or generate documents again."));
         }
     }
     Ok(())
@@ -582,6 +766,7 @@ async fn insert_run(
     evaluation_id: i64,
     prior_run_id: Option<i64>,
     request: PersistRunRequest,
+    purpose: &str,
     duration_ms: Option<i64>,
 ) -> Result<Run, StorageError> {
     let terminal = matches!(
@@ -599,7 +784,7 @@ async fn insert_run(
     } else {
         request.endpoint.clone()
     };
-    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, started_at, finished_at, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN clock_timestamp() END, CASE WHEN $12 THEN clock_timestamp() END, $13) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
+    let row = sqlx::query("INSERT INTO runs (evaluation_id, prior_run_id, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, started_at, finished_at, purpose, duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN clock_timestamp() END, CASE WHEN $12 THEN clock_timestamp() END, $13, $14) RETURNING id::text, created_at::text, started_at::text, finished_at::text")
         .bind(evaluation_id)
         .bind(prior_run_id)
         .bind(&request.prompt)
@@ -612,6 +797,7 @@ async fn insert_run(
         .bind(&request.lifecycle)
         .bind(started)
         .bind(terminal)
+        .bind(purpose)
         .bind(duration_ms)
         .fetch_one(&mut **transaction)
         .await
@@ -643,6 +829,9 @@ async fn insert_run(
     Ok(Run {
         id: run_number,
         prior_run_id: request.prior_run_id,
+        purpose: purpose.into(),
+        duration_ms,
+        stage_timings: None,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,
@@ -668,14 +857,22 @@ pub async fn append_run(pool: &PgPool, request: PersistRunRequest) -> Result<Run
         "FOR KEY SHARE",
     )
     .await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, None).await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "evaluation",
+        None,
+    )
+    .await?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(run)
 }
 
 /// Atomic terminal write: one Run plus its diagnostics and the owning
-/// Evaluation lifecycle/accepted report commit together, so a valid report is
-/// never stored without its completed Run and vice versa.
+/// Evaluation lifecycle/accepted report and its producing Run identity commit
+/// together, so first acceptance never relies on a historical Run guess.
 pub async fn append_run_and_set_evaluation(
     pool: &PgPool,
     request: PersistRunRequest,
@@ -692,18 +889,85 @@ pub async fn append_run_and_set_evaluation(
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
-    let run = insert_run(&mut transaction, evaluation_id, prior_run_id, request, None).await?;
-    // A recovery Run must not erase the Evaluation's prior accepted report.
-    // Its own terminal state and diagnostics remain visible in the appended Run.
-    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL AND $1 != 'accepted' THEN 'accepted' ELSE $1 END, accepted_report = COALESCE($2, accepted_report) WHERE id = $3")
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "evaluation",
+        None,
+    )
+    .await?;
+    // Only first acceptance selects an engine report. Later retries retain their
+    // own Run/diagnostics without rewriting the original or a recalculated report.
+    sqlx::query("UPDATE evaluations SET lifecycle = CASE WHEN accepted_report IS NOT NULL THEN 'accepted' ELSE $1 END, accepted_report = COALESCE(accepted_report, $2), accepted_run_id = CASE WHEN accepted_report IS NULL AND $2 IS NOT NULL THEN $4 ELSE accepted_run_id END WHERE id = $3")
         .bind(evaluation_lifecycle)
         .bind(report.map(sqlx::types::Json))
         .bind(evaluation_id)
+        .bind(id(&run.id)?)
         .execute(&mut *transaction)
         .await
         .map_err(operation_error)?;
     transaction.commit().await.map_err(operation_error)?;
     Ok(run)
+}
+
+/// Shared report/staleness rules and local Run metadata; adapters own atomic writes.
+pub(crate) struct PreparedRecalculation {
+    pub request: PersistRunRequest,
+    pub report: serde_json::Value,
+    pub normalization_ms: i64,
+    pub prompt_build_ms: i64,
+}
+
+pub(crate) fn prepare_recalculation(
+    evaluation: &Evaluation,
+    prior_run_id: &str,
+    confirmations: &[crate::evaluation::Confirmation],
+) -> Result<PreparedRecalculation, StorageError> {
+    if evaluation.report_run_id.as_deref() != Some(prior_run_id) {
+        return Err(error(
+            "conflict",
+            "The report has changed. Reload this Evaluation before confirming its items.",
+        ));
+    }
+    let prior = evaluation
+        .runs
+        .iter()
+        .find(|run| run.id == prior_run_id)
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+    let original = evaluation
+        .accepted_report
+        .as_ref()
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
+    let paths = evaluation
+        .snapshots
+        .iter()
+        .map(|s| s.source_path.clone())
+        .collect::<Vec<_>>();
+    let normalization_started = std::time::Instant::now();
+    let report = crate::evaluation::recalculate_report(original, confirmations, &paths)
+        .ok_or_else(|| error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
+    let normalization_ms = normalization_started.elapsed().as_millis() as i64;
+    let prompt_started = std::time::Instant::now();
+    let request = PersistRunRequest {
+        evaluation_id: evaluation.id.clone(), prior_run_id: Some(prior_run_id.into()),
+        prompt: format!("Recalculate Run {prior_run_id} from user confirmations; retain weights and use the existing score aggregation."),
+        prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
+        model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
+        effort: "user-confirmation".into(), lifecycle: "completed".into(),
+        diagnostics: vec![DiagnosticInput {
+            kind: "confirmations".into(),
+            content: serde_json::to_vec(confirmations).map_err(|_| error("invalid", INVALID_MESSAGE))?,
+        }],
+    };
+    let prompt_build_ms = prompt_started.elapsed().as_millis() as i64;
+    Ok(PreparedRecalculation {
+        request,
+        report,
+        normalization_ms,
+        prompt_build_ms,
+    })
 }
 
 pub async fn recalculate_evaluation(
@@ -716,43 +980,50 @@ pub async fn recalculate_evaluation(
     let evaluation_number = id(evaluation_id)?;
     let prior_number = id(prior_run_id)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    check_evaluation_link(&mut transaction, evaluation_number, Some(prior_number), "FOR UPDATE").await?;
+    check_evaluation_link(
+        &mut transaction,
+        evaluation_number,
+        Some(prior_number),
+        "FOR UPDATE",
+    )
+    .await?;
     let evaluation = load_evaluation_on(&mut transaction, evaluation_id).await?;
-    if evaluation.report_run_id.as_deref() != Some(prior_run_id) {
-        return Err(error("conflict", "The report has changed. Reload this Evaluation before confirming its items."));
-    }
-    let prior = evaluation.runs.iter().find(|run| run.id == prior_run_id)
-        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
-    let original = evaluation.accepted_report.as_ref().ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
-    let paths = evaluation.snapshots.iter().map(|s| s.source_path.clone()).collect::<Vec<_>>();
-    let normalization_started = std::time::Instant::now();
-    let report = crate::evaluation::recalculate_report(original, confirmations, &paths)
-        .ok_or_else(|| error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
-    let normalization_ms = normalization_started.elapsed().as_millis() as i64;
-    let prompt_started = std::time::Instant::now();
-    let request = PersistRunRequest {
-        evaluation_id: evaluation_id.into(), prior_run_id: Some(prior_run_id.into()),
-        prompt: format!("Recalculate Run {prior_run_id} from user confirmations; retain weights and use the existing score aggregation."),
-        prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
-        model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
-        effort: "user-confirmation".into(), lifecycle: "completed".into(),
-        diagnostics: vec![DiagnosticInput {
-            kind: "confirmations".into(),
-            content: serde_json::to_vec(confirmations).map_err(|_| error("invalid", INVALID_MESSAGE))?,
-        }],
-    };
-    let prompt_build_ms = prompt_started.elapsed().as_millis() as i64;
+    let PreparedRecalculation {
+        request,
+        report,
+        normalization_ms,
+        prompt_build_ms,
+    } = prepare_recalculation(&evaluation, prior_run_id, confirmations)?;
     validate_run(&request)?;
     let persistence_started = std::time::Instant::now();
+    let original = evaluation
+        .accepted_report
+        .as_ref()
+        .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
     for confirmation in confirmations {
-        let statement = original["criteria"][confirmation.criterion_index]["title"].as_str()
+        let statement = original["criteria"][confirmation.criterion_index]["title"]
+            .as_str()
             .ok_or_else(|| error("invalid", INVALID_MESSAGE))?;
         remember_qualification_on(&mut *transaction, statement, confirmation.verdict).await?;
     }
-    let run = insert_run(&mut transaction, evaluation_number, Some(prior_number), request, Some(started.elapsed().as_millis() as i64)).await?;
-    sqlx::query("INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)")
-        .bind(evaluation_number).bind(id(&run.id)?).bind(sqlx::types::Json(report))
-        .execute(&mut *transaction).await.map_err(operation_error)?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_number,
+        Some(prior_number),
+        request,
+        "evaluation",
+        Some(started.elapsed().as_millis() as i64),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO recalculated_reports (evaluation_id, run_id, report) VALUES ($1, $2, $3)",
+    )
+    .bind(evaluation_number)
+    .bind(id(&run.id)?)
+    .bind(sqlx::types::Json(report))
+    .execute(&mut *transaction)
+    .await
+    .map_err(operation_error)?;
     sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, 0, $3, $4)")
         .bind(id(&run.id)?).bind(prompt_build_ms).bind(normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
         .execute(&mut *transaction).await.map_err(operation_error)?;
@@ -777,13 +1048,113 @@ pub async fn generated_documents_exist(
     .map_err(operation_error)
 }
 
-pub async fn persist_generated_documents(
+fn generation_request(
+    evaluation_id: &str,
+    report_run_id: &str,
+    generation: &GenerationAttempt,
+) -> PersistRunRequest {
+    PersistRunRequest {
+        evaluation_id: evaluation_id.into(),
+        prior_run_id: Some(report_run_id.into()),
+        prompt: generation.prompt.clone(),
+        prompt_version: generation.prompt_version.into(),
+        contract_version: generation.contract_version.into(),
+        model: generation.model.clone(),
+        effort: generation.effort.clone(),
+        provider: generation.provider.into(),
+        endpoint: generation.endpoint.into(),
+        lifecycle: generation.lifecycle.into(),
+        diagnostics: generation.diagnostics.clone(),
+    }
+}
+
+/// Successful acceptance is atomic with documents. Rejections record only the
+/// captured attempt, after any failed document transaction has rolled back.
+pub(crate) async fn persist_generation(
     pool: &PgPool,
     evaluation_id: &str,
-    documents: Vec<GeneratedDocumentInput>,
+    report_run_id: &str,
+    report: &serde_json::Value,
+    mut generation: GenerationAttempt,
     replace_existing: bool,
 ) -> Result<Vec<GeneratedDocument>, StorageError> {
-    let evaluation_id = id(evaluation_id)?;
+    let result = match &generation.result {
+        Ok(_) => {
+            persist_generated_documents(
+                pool,
+                evaluation_id,
+                report_run_id,
+                report,
+                &generation,
+                replace_existing,
+            )
+            .await
+        }
+        Err(error) => Err(error.clone()),
+    };
+    if let Err(error) = &result {
+        if error.code == "unconfirmed_commit" {
+            // PostgreSQL may already have accepted the completed Run/documents.
+            // Do not invent a second terminal outcome after a lost acknowledgement.
+            return Err(StorageError {
+                code: "unavailable",
+                message: OPERATION_MESSAGE,
+            });
+        }
+        if generation.result.is_ok() {
+            let outcome = if error.message == STALE_GENERATION_MESSAGE {
+                "stale_report"
+            } else if error.code == "document_exists" {
+                "document_exists"
+            } else {
+                "persistence_failed"
+            };
+            generation.reject("failed", outcome, error.clone());
+        }
+        persist_generation_outcome(pool, evaluation_id, report_run_id, &generation).await?;
+    }
+    result
+}
+
+async fn persist_generation_outcome(
+    pool: &PgPool,
+    evaluation_id: &str,
+    report_run_id: &str,
+    generation: &GenerationAttempt,
+) -> Result<(), StorageError> {
+    let started = std::time::Instant::now();
+    let request = generation_request(evaluation_id, report_run_id, generation);
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
+    let mut transaction = pool.begin().await.map_err(operation_error)?;
+    check_evaluation_link(&mut transaction, evaluation_id, prior_run_id, "FOR UPDATE").await?;
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "document_generation",
+        Some(generation.duration_ms),
+    )
+    .await?;
+    sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(id(&run.id)?).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
+        .bind(generation.stage_timings.normalization_ms).bind(started.elapsed().as_millis() as i64)
+        .execute(&mut *transaction).await.map_err(operation_error)?;
+    transaction.commit().await.map_err(operation_error)
+}
+
+pub(crate) async fn persist_generated_documents(
+    pool: &PgPool,
+    evaluation_id: &str,
+    report_run_id: &str,
+    report: &serde_json::Value,
+    generation: &GenerationAttempt,
+    replace_existing: bool,
+) -> Result<Vec<GeneratedDocument>, StorageError> {
+    let persistence_started = std::time::Instant::now();
+    let documents = generation.result.as_ref().map_err(Clone::clone)?;
+    let request = generation_request(evaluation_id, report_run_id, generation);
+    let (evaluation_id, prior_run_id) = validate_run(&request)?;
     let kinds = validate_document_inputs(&documents)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     let accepted = sqlx::query(
@@ -800,6 +1171,25 @@ pub async fn persist_generated_documents(
             "Generated Documents require an accepted Evaluation with its accepted report. Reload local history and choose an accepted Evaluation.",
         ));
     }
+    // Read AFTER acquiring the Evaluation lock: a recalculation that committed
+    // while this writer waited must be visible, not the locking statement's snapshot.
+    let selected = sqlx::query(
+        "SELECT run_id, report FROM current_evaluation_reports WHERE evaluation_id = $1",
+    )
+    .bind(evaluation_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(operation_error)?;
+    if selected.get::<Option<i64>, _>(0) != prior_run_id
+        || selected.get::<Option<serde_json::Value>, _>(1).as_ref() != Some(report)
+    {
+        return Err(error("conflict", STALE_GENERATION_MESSAGE));
+    }
+    let report_run = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM runs WHERE evaluation_id = $1 AND id = $2 AND purpose = 'evaluation' AND lifecycle = 'completed')")
+        .bind(evaluation_id).bind(prior_run_id).fetch_one(&mut *transaction).await.map_err(operation_error)?;
+    if !report_run {
+        return Err(error("conflict", "The accepted report's producing Run is unavailable. Reload local history and choose an accepted Evaluation with its producing Run."));
+    }
     if !replace_existing
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM generated_documents WHERE evaluation_id = $1 AND kind = ANY($2))",
@@ -810,14 +1200,25 @@ pub async fn persist_generated_documents(
         .await
         .map_err(operation_error)?
     {
-        return Err(error("conflict", DOCUMENT_EXISTS_MESSAGE));
+        return Err(error("document_exists", DOCUMENT_EXISTS_MESSAGE));
     }
+    let run = insert_run(
+        &mut transaction,
+        evaluation_id,
+        prior_run_id,
+        request,
+        "document_generation",
+        Some(generation.duration_ms),
+    )
+    .await?;
+    let generation_run_id = id(&run.id)?;
     let mut persisted = Vec::with_capacity(documents.len());
     for document in documents {
-        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content) VALUES ($1, $2, $3, $3) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text")
+        let row = sqlx::query("INSERT INTO generated_documents (evaluation_id, kind, generated_content, content, generation_run_id) VALUES ($1, $2, $3, $3, $4) ON CONFLICT (evaluation_id, kind) DO UPDATE SET generated_content = EXCLUDED.generated_content, content = EXCLUDED.content, generation_run_id = EXCLUDED.generation_run_id, updated_at = clock_timestamp() RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
             .bind(evaluation_id)
             .bind(&document.kind)
             .bind(&document.content)
+            .bind(generation_run_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(operation_error)?;
@@ -827,9 +1228,28 @@ pub async fn persist_generated_documents(
             generated_content: row.get(2),
             content: row.get(3),
             updated_at: row.get(4),
+            generation_run_id: row.get(5),
         });
     }
-    transaction.commit().await.map_err(operation_error)?;
+    sqlx::query("INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(generation_run_id).bind(generation.stage_timings.prompt_build_ms).bind(generation.stage_timings.model_run_ms)
+        .bind(generation.stage_timings.normalization_ms).bind(persistence_started.elapsed().as_millis() as i64)
+        .execute(&mut *transaction).await.map_err(operation_error)?;
+    transaction.commit().await.map_err(|failure| {
+        match &failure {
+            // A server-reported rejection, including query_canceled (57014),
+            // confirms rollback. Connection/shutdown errors and missing responses
+            // leave acceptance unknown. This internal code never crosses IPC.
+            sqlx::Error::Database(database)
+                if database.code().is_some_and(|code| {
+                    !code.starts_with("08") && (!code.starts_with("57") || code == "57014")
+                }) =>
+            {
+                operation_error(failure)
+            }
+            _ => error("unconfirmed_commit", OPERATION_MESSAGE),
+        }
+    })?;
     Ok(persisted)
 }
 
@@ -842,7 +1262,7 @@ pub async fn save_generated_document(
     let (evaluation_id, document_id) =
         validate_document_edit(evaluation_id, document_id, &content)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
-    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text")
+    let row = sqlx::query("UPDATE generated_documents SET content = $1, updated_at = clock_timestamp() WHERE id = $2 AND evaluation_id = $3 RETURNING id::text, kind, generated_content, content, updated_at::text, generation_run_id::text")
         .bind(content)
         .bind(document_id)
         .bind(evaluation_id)
@@ -857,6 +1277,7 @@ pub async fn save_generated_document(
         generated_content: row.get(2),
         content: row.get(3),
         updated_at: row.get(4),
+        generation_run_id: row.get(5),
     })
 }
 
@@ -870,7 +1291,11 @@ pub async fn load_evaluation(
 
 /// Read a sealed report for diagnostics without substituting later Confirmations.
 #[allow(dead_code)] // Used by the opt-in recall example, not the desktop IPC.
-pub async fn load_run_report(pool: &PgPool, evaluation_id: &str, run_id: &str) -> Result<Option<serde_json::Value>, StorageError> {
+pub async fn load_run_report(
+    pool: &PgPool,
+    evaluation_id: &str,
+    run_id: &str,
+) -> Result<Option<serde_json::Value>, StorageError> {
     let row = sqlx::query("SELECT COALESCE(c.report, CASE WHEN r.id = COALESCE(e.accepted_run_id, (SELECT id FROM runs WHERE evaluation_id = e.id AND purpose = 'evaluation' AND lifecycle = 'completed' ORDER BY created_at, id LIMIT 1)) THEN e.accepted_report END) FROM runs r JOIN evaluations e ON e.id = r.evaluation_id LEFT JOIN recalculated_reports c ON c.run_id = r.id WHERE r.evaluation_id = $1 AND r.id = $2")
         .bind(id(evaluation_id)?).bind(id(run_id)?).fetch_optional(pool).await.map_err(operation_error)?
         .ok_or_else(|| error("not_found", "The requested Run does not belong to this Evaluation."))?;
@@ -893,7 +1318,7 @@ async fn load_evaluation_on(
         .fetch_all(&mut *connection)
         .await
         .map_err(operation_error)?;
-    let run_rows = sqlx::query("SELECT id, id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, created_at::text, started_at::text, finished_at::text FROM runs WHERE evaluation_id = $1 ORDER BY runs.created_at, runs.id")
+    let run_rows = sqlx::query("SELECT r.id, r.id::text, prior_run_id::text, prompt, prompt_version, contract_version, model, provider, endpoint, effort, lifecycle, created_at::text, started_at::text, finished_at::text, purpose, duration_ms, t.prompt_build_ms, t.model_run_ms, t.normalization_ms, t.persistence_ms FROM runs r LEFT JOIN run_stage_timings t ON t.run_id = r.id WHERE evaluation_id = $1 ORDER BY r.created_at, r.id")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -909,12 +1334,26 @@ async fn load_evaluation_on(
         runs.push(Run {
             id: run_row.get(1),
             prior_run_id: run_row.get(2),
+            purpose: run_row.get(14),
+            duration_ms: run_row.get(15),
+            stage_timings: run_row
+                .get::<Option<i64>, _>(16)
+                .map(|prompt_build_ms| StageTimings {
+                    prompt_build_ms,
+                    model_run_ms: run_row.get(17),
+                    normalization_ms: run_row.get(18),
+                    persistence_ms: run_row.get(19),
+                }),
             prompt: run_row.get(3),
             prompt_version: run_row.get(4),
             contract_version: run_row.get(5),
             model: run_row.get(6),
-            provider: run_row.try_get(7).unwrap_or_else(|_| default_run_provider()),
-            endpoint: run_row.try_get(8).unwrap_or_else(|_| default_run_endpoint()),
+            provider: run_row
+                .try_get(7)
+                .unwrap_or_else(|_| default_run_provider()),
+            endpoint: run_row
+                .try_get(8)
+                .unwrap_or_else(|_| default_run_endpoint()),
             effort: run_row.get(9),
             lifecycle: run_row.get(10),
             created_at: run_row.get(11),
@@ -931,7 +1370,7 @@ async fn load_evaluation_on(
                 .collect(),
         });
     }
-    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
+    let document_rows = sqlx::query("SELECT id::text, kind, generated_content, content, updated_at::text, generation_run_id::text FROM generated_documents WHERE evaluation_id = $1 ORDER BY kind")
         .bind(evaluation_id)
         .fetch_all(&mut *connection)
         .await
@@ -962,14 +1401,21 @@ async fn load_evaluation_on(
                 generated_content: document.get(2),
                 content: document.get(3),
                 updated_at: document.get(4),
+                generation_run_id: document.get(5),
             })
             .collect(),
     })
 }
 
-pub async fn list_evaluations(pool: &PgPool, search: &str) -> Result<Vec<EvaluationHistory>, StorageError> {
+pub async fn list_evaluations(
+    pool: &PgPool,
+    search: &str,
+) -> Result<Vec<EvaluationHistory>, StorageError> {
     if search.len() > 4000 {
-        return Err(error("invalid", "Keep the history search within 1000 characters."));
+        return Err(error(
+            "invalid",
+            "Keep the history search within 1000 characters.",
+        ));
     }
     let rows = sqlx::query("SELECT e.id::text, LEFT(SPLIT_PART(posting, E'\\n', 1), 240), lifecycle, (c.report ->> 'score')::integer, c.report ->> 'recommendation', created_at::text FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id WHERE strpos(lower(posting), lower($1)) > 0 ORDER BY created_at DESC, e.id DESC LIMIT 100")
         .bind(search.trim())
@@ -1060,6 +1506,31 @@ mod tests {
         }
     }
 
+    fn generation(documents: Vec<GeneratedDocumentInput>) -> GenerationAttempt {
+        GenerationAttempt {
+            result: Ok(documents),
+            lifecycle: "completed",
+            provider: "opencode",
+            endpoint: "unknown",
+            prompt_version: crate::opencode::DOCUMENTS_PROMPT_VERSION,
+            contract_version: crate::opencode::CONTRACT_VERSION,
+            prompt: "Frozen document fixture".into(),
+            model: "fixture-model".into(),
+            effort: "inherited".into(),
+            diagnostics: vec![DiagnosticInput {
+                kind: "stdout".into(),
+                content: b"fixture".to_vec(),
+            }],
+            duration_ms: 12,
+            stage_timings: StageTimings {
+                prompt_build_ms: 1,
+                model_run_ms: 10,
+                normalization_ms: 1,
+                persistence_ms: 0,
+            },
+        }
+    }
+
     #[test]
     fn validation_and_recovery_classification_are_fixed_and_redacted() {
         assert_eq!(validate_submission("", 0).unwrap_err().code, "invalid");
@@ -1117,6 +1588,8 @@ mod tests {
             evaluation_id: "1".into(),
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
+            generator: None,
+            company: None,
         };
         assert_eq!(
             validate_generate_documents_request(&request).unwrap().1,
@@ -1147,18 +1620,221 @@ mod tests {
             posting: "Junior frontend posting".into(),
             paths: vec![r"C:\career\cv.md".into()],
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
+            generator: None,
+            company: None,
         };
         // Direct requests carry no evaluation id; kinds still dedupe.
         assert_eq!(
             validate_direct_documents_request(&request).unwrap(),
             vec!["cv", "cover_letter"]
         );
-        let empty_posting = DirectDocumentsRequest { posting: "  ".into(), ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&empty_posting).unwrap_err().code, "invalid");
-        let bad_kind = DirectDocumentsRequest { kinds: vec!["letter-SECRET".into()], ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&bad_kind).unwrap_err().code, "invalid");
-        let bad_path = DirectDocumentsRequest { paths: vec![" ".into()], ..request.clone() };
-        assert_eq!(validate_direct_documents_request(&bad_path).unwrap_err().code, "invalid");
+        let empty_posting = DirectDocumentsRequest {
+            posting: "  ".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&empty_posting)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        let bad_kind = DirectDocumentsRequest {
+            kinds: vec!["letter-SECRET".into()],
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&bad_kind)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+        let bad_path = DirectDocumentsRequest {
+            paths: vec![" ".into()],
+            ..request.clone()
+        };
+        assert_eq!(
+            validate_direct_documents_request(&bad_path)
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+    }
+
+    fn company(
+        name: Option<&str>,
+        role: Option<&str>,
+        focus: Option<&str>,
+        source: Option<&str>,
+        source_url: Option<&str>,
+    ) -> CompanyContext {
+        CompanyContext {
+            name: name.map(str::to_string),
+            role: role.map(str::to_string),
+            focus: focus.map(str::to_string),
+            source: source.map(str::to_string),
+            source_url: source_url.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn confirmed_company_details_are_normalised_or_rejected_as_invalid() {
+        assert_eq!(validate_company_context(None).unwrap(), None);
+        // Trimmed, empty values dropped, one trailing period removed.
+        assert_eq!(
+            validate_company_context(Some(&company(
+                Some("  Contoso "),
+                Some(" Data Engineer "),
+                Some(" builds analytics for retailers. "),
+                Some("posting"),
+                Some(" "),
+            )))
+            .unwrap(),
+            Some(company(
+                Some("Contoso"),
+                Some("Data Engineer"),
+                Some("builds analytics for retailers"),
+                Some("posting"),
+                None,
+            ))
+        );
+        // Nothing usable left is the same as no company details.
+        assert_eq!(
+            validate_company_context(Some(&company(Some(" "), Some(""), None, None, None)))
+                .unwrap(),
+            None
+        );
+        let accepted = [
+            company(Some("Contoso"), None, None, None, None),
+            company(None, Some("Data Engineer"), None, None, None),
+            company(Some("1&1 Versatel"), Some("SRE"), None, None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("weaves carpets"),
+                Some("user"),
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("is a retailer"),
+                Some("website"),
+                Some("https://contoso.example/about"),
+            ),
+            company(
+                Some(&"a".repeat(120)),
+                Some(&"r".repeat(120)),
+                Some(&"f".repeat(200)),
+                None,
+                None,
+            ),
+        ];
+        for value in accepted {
+            assert!(validate_company_context(Some(&value)).is_ok(), "{value:?}");
+        }
+        let rejected = [
+            company(Some(&"a".repeat(121)), None, None, None, None),
+            company(None, Some(&"r".repeat(121)), None, None, None),
+            company(Some("Contoso"), None, Some(&"f".repeat(201)), None, None),
+            company(Some("Con\ntoso"), None, None, None, None),
+            company(Some("Contoso"), Some("Data\u{7}Engineer"), None, None, None),
+            company(Some("<b>Contoso"), None, None, None, None),
+            company(Some("Contoso [x]"), None, None, None, None),
+            company(Some("Contoso | Jobs"), None, None, None, None),
+            company(Some("Contoso"), Some("*Lead*"), None, None, None),
+            company(Some("Contoso `x`"), None, None, None, None),
+            company(Some("-Contoso"), None, None, None, None),
+            company(Some("Contoso"), None, Some("We build tools"), None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("our tools are good"),
+                None,
+                None,
+            ),
+            company(Some("Contoso"), None, Some("I build tools"), None, None),
+            company(
+                Some("Contoso"),
+                None,
+                Some("sells at http://x.example"),
+                None,
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("sells at www.x.example"),
+                None,
+                None,
+            ),
+            company(
+                None,
+                Some("Data Engineer"),
+                Some("builds analytics"),
+                None,
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("builds analytics"),
+                Some("search"),
+                None,
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("builds analytics"),
+                Some("user"),
+                Some("https://contoso.example"),
+            ),
+            company(
+                Some("Contoso"),
+                None,
+                Some("is a retailer"),
+                Some("website"),
+                Some(&format!("https://contoso.example/{}", "a".repeat(2048))),
+            ),
+        ];
+        for value in rejected {
+            let error = validate_company_context(Some(&value)).unwrap_err();
+            assert_eq!(
+                (error.code, error.message),
+                ("invalid", INVALID_MESSAGE),
+                "{value:?}"
+            );
+        }
+        // "we" only counts as a whole first word.
+        assert!(validate_company_context(Some(&company(
+            Some("Contoso"),
+            None,
+            Some("weaves carpets"),
+            None,
+            None
+        )))
+        .is_ok());
+    }
+
+    #[test]
+    fn company_details_are_optional_camel_case_and_closed() {
+        let request: DirectDocumentsRequest = serde_json::from_value(serde_json::json!({
+            "posting": "Posting", "paths": [], "kinds": ["cv"]
+        }))
+        .unwrap();
+        assert_eq!(request.company, None);
+        let request: GenerateDocumentsRequest = serde_json::from_value(serde_json::json!({
+            "evaluationId": "1", "kinds": ["cover_letter"], "replaceExisting": false,
+            "company": { "name": "Contoso", "sourceUrl": "https://contoso.example" }
+        }))
+        .unwrap();
+        assert_eq!(
+            request.company.unwrap().source_url.as_deref(),
+            Some("https://contoso.example")
+        );
+        assert!(serde_json::from_value::<CompanyContext>(
+            serde_json::json!({ "name": "Contoso", "industry": "retail" })
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -1168,10 +1844,26 @@ mod tests {
             return;
         };
         let options: PgConnectOptions = url.parse().unwrap();
-        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
-        let database = format!("jobfinder_qualifications_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-        admin.execute(format!("CREATE DATABASE \"{database}\"").as_str()).await.unwrap();
-        let pool = connect_with_options(options.database(&database)).await.unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_qualifications_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
         let exercise_pool = pool.clone();
         let outcome = tokio::spawn(async move {
             assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
@@ -1206,9 +1898,155 @@ mod tests {
             assert!(list_remembered_qualifications(&exercise_pool).await.unwrap().is_empty());
         }).await;
         pool.close().await;
-        admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
         admin.close().await;
         outcome.expect("Remembered qualification integration assertions failed");
+    }
+
+    #[tokio::test]
+    async fn postgres_generation_runs_record_the_attempt_provenance() {
+        let Ok(url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {
+            eprintln!("SKIP: JOBFINDER_TEST_DATABASE_URL is not set; generation provenance integration coverage was not run.");
+            return;
+        };
+        let options: PgConnectOptions = url.parse().unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_provenance_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
+        let exercise_pool = pool.clone();
+        let outcome = tokio::spawn(async move {
+            let report = serde_json::json!({"score": 100});
+            let evaluation = create_evaluation(
+                &exercise_pool,
+                CreateEvaluationRequest {
+                    posting: "provenance posting".into(),
+                    snapshots: vec![snapshot("cv.md", b"cv")],
+                },
+            )
+            .await
+            .unwrap();
+            let report_run = append_run_and_set_evaluation(
+                &exercise_pool,
+                run(&evaluation.id, None),
+                "accepted",
+                Some(report.clone()),
+            )
+            .await
+            .unwrap();
+            let local = |documents| GenerationAttempt {
+                provider: "local",
+                endpoint: "local",
+                prompt_version: "documents.algorithm.v1",
+                contract_version: "jobfinder.run.v1",
+                model: "jobfinder.algorithm".into(),
+                effort: "deterministic".into(),
+                ..generation(documents)
+            };
+            let documents = persist_generation(
+                &exercise_pool,
+                &evaluation.id,
+                &report_run.id,
+                &report,
+                local(vec![GeneratedDocumentInput {
+                    kind: "cv".into(),
+                    content: "local CV".into(),
+                }]),
+                false,
+            )
+            .await
+            .unwrap();
+            let mut failed = local(vec![]);
+            failed.reject(
+                "failed",
+                "failed",
+                error("primary_cv_not_english", "fixed message"),
+            );
+            assert_eq!(
+                persist_generation(
+                    &exercise_pool,
+                    &evaluation.id,
+                    &report_run.id,
+                    &report,
+                    failed,
+                    true,
+                )
+                .await
+                .unwrap_err()
+                .code,
+                "primary_cv_not_english"
+            );
+            let loaded = load_evaluation(&exercise_pool, &evaluation.id)
+                .await
+                .unwrap();
+            let generation_runs: Vec<_> = loaded
+                .runs
+                .iter()
+                .filter(|run| run.purpose == "document_generation")
+                .collect();
+            assert_eq!(generation_runs.len(), 2);
+            for run in &generation_runs {
+                assert_eq!(
+                    (
+                        run.provider.as_str(),
+                        run.endpoint.as_str(),
+                        run.prompt_version.as_str(),
+                        run.contract_version.as_str(),
+                        run.model.as_str(),
+                        run.effort.as_str(),
+                    ),
+                    (
+                        "local",
+                        "local",
+                        "documents.algorithm.v1",
+                        "jobfinder.run.v1",
+                        "jobfinder.algorithm",
+                        "deterministic",
+                    )
+                );
+            }
+            let completed = generation_runs
+                .iter()
+                .find(|run| run.lifecycle == "completed")
+                .unwrap();
+            assert_eq!(
+                documents[0].generation_run_id.as_deref(),
+                Some(completed.id.as_str())
+            );
+            let failed = generation_runs
+                .iter()
+                .find(|run| run.lifecycle == "failed")
+                .unwrap();
+            assert_eq!(failed.diagnostics.len(), 1);
+            assert_eq!(failed.diagnostics[0].kind, "generation_outcome");
+        })
+        .await;
+        pool.close().await;
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
+        admin.close().await;
+        outcome.expect("Generation provenance integration assertions failed");
     }
 
     #[tokio::test]
@@ -1220,10 +2058,26 @@ mod tests {
             return;
         };
         let options: PgConnectOptions = url.parse().unwrap();
-        let admin = PgPoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
-        let database = format!("jobfinder_recalculate_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-        admin.execute(format!("CREATE DATABASE \"{database}\"").as_str()).await.unwrap();
-        let pool = connect_with_options(options.database(&database)).await.unwrap();
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .unwrap();
+        let database = format!(
+            "jobfinder_recalculate_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        admin
+            .execute(format!("CREATE DATABASE \"{database}\"").as_str())
+            .await
+            .unwrap();
+        let pool = connect_with_options(options.database(&database))
+            .await
+            .unwrap();
         let exercise_pool = pool.clone();
         let outcome = tokio::spawn(async move {
             let pool = &exercise_pool;
@@ -1305,7 +2159,10 @@ mod tests {
             assert!(next["criteria"][1].get("suggestion").is_none());
         }).await;
         pool.close().await;
-        admin.execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str()).await.unwrap();
+        admin
+            .execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
         admin.close().await;
         outcome.expect("Recalculation integration assertions failed");
     }
@@ -1424,10 +2281,12 @@ mod tests {
             let persisted = persist_generated_documents(
                 &exercise_pool,
                 &first.id,
-                vec![GeneratedDocumentInput {
+                &first_run.id,
+                &serde_json::json!({"score": 100}),
+                &generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "generated CV".into(),
-                }],
+                }]),
                 false,
             )
             .await
@@ -1445,26 +2304,30 @@ mod tests {
                 persist_generated_documents(
                     &exercise_pool,
                     &first.id,
-                    vec![GeneratedDocumentInput {
+                    &first_run.id,
+                    &serde_json::json!({"score": 100}),
+                    &generation(vec![GeneratedDocumentInput {
                         kind: "cv".into(),
                         content: "generated CV retry".into(),
-                    }],
+                    }]),
                     false,
                 )
                 .await
                 .unwrap_err()
                 .code,
-                "conflict"
+                "document_exists"
             );
             let after_conflict = load_evaluation(&exercise_pool, &first.id).await.unwrap();
             assert_eq!(after_conflict.documents[0].content, "edited CV");
             let replaced = persist_generated_documents(
                 &exercise_pool,
                 &first.id,
-                vec![GeneratedDocumentInput {
+                &first_run.id,
+                &serde_json::json!({"score": 100}),
+                &generation(vec![GeneratedDocumentInput {
                     kind: "cv".into(),
                     content: "replacement CV".into(),
-                }],
+                }]),
                 true,
             )
             .await
@@ -1513,13 +2376,28 @@ mod tests {
                     .await
                     .is_err()
             );
+            let generation_id = id(replaced[0].generation_run_id.as_deref().unwrap()).unwrap();
+            for query in [
+                "UPDATE runs SET purpose = 'evaluation' WHERE id = $1",
+                "UPDATE runs SET duration_ms = duration_ms + 1 WHERE id = $1",
+                "UPDATE run_stage_timings SET model_run_ms = model_run_ms + 1 WHERE run_id = $1",
+                "INSERT INTO run_stage_timings (run_id, prompt_build_ms, model_run_ms, normalization_ms, persistence_ms) VALUES ($1, 0, 0, 0, 0)",
+            ] {
+                assert!(sqlx::query(query).bind(generation_id).execute(&exercise_pool).await.is_err(), "generation history/timings must remain immutable: {query}");
+            }
+            for query in [
+                "UPDATE generated_documents SET generated_content = 'unbound replacement' WHERE id = $1",
+                "UPDATE generated_documents SET generation_run_id = NULL WHERE id = $1",
+            ] {
+                assert!(sqlx::query(query).bind(id(&replaced[0].id).unwrap()).execute(&exercise_pool).await.is_err(), "replacement protections must remain intact: {query}");
+            }
 
             exercise_pool.close().await;
             let restarted = connect_with_options(exercise_options).await.unwrap();
             let loaded = load_evaluation(&restarted, &first.id).await.unwrap();
             assert_eq!(loaded.posting, "immutable posting one");
             assert_eq!(loaded.snapshots[0].content, vec![0, 255, 1]);
-            assert_eq!(loaded.runs.len(), 2);
+            assert_eq!(loaded.runs.len(), 4);
             assert_eq!(loaded.runs[0].diagnostics[0].content, vec![0, 255, b'\n']);
             assert_eq!(loaded.documents.len(), 1);
             assert_eq!(loaded.documents[0].kind, "cv");

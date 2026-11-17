@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic } from './App';
+import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic, type Report, type Run } from './App';
+import type { GeneratedDocument } from './DocumentAuthoring';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(), Channel: vi.fn().mockImplementation(() => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
@@ -82,7 +83,7 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
-test('new users start on Jev and can explicitly configure the free-tier Provider', async () => {
+test('new users start on Gemini and can explicitly configure the free-tier Provider', async () => {
   window.location.hash = '#/settings';
   const clefEndpoint = 'https://api.cloudflare.com/client/v4/accounts/test-account/ai/run/@cf/cloudflare/clef-flash';
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -96,8 +97,8 @@ test('new users start on Jev and can explicitly configure the free-tier Provider
   render(<App />);
   await screen.findByText(checks[4].message);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
-  expect(provider.value).toBe('jev');
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  expect(provider.value).toBe('gemini');
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
   fireEvent.change(provider, { target: { value: 'clef-flash' } });
   expect(provider.value).toBe('clef-flash');
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('ACCOUNT_ID');
@@ -313,9 +314,34 @@ test('Foundation separates sources from the engine and associates guidance with 
   expect(within(advanced).getByLabelText('OpenCode working directory')).toBeTruthy();
 });
 
+test('Settings chooses the default document generator and saves it with the configuration', async () => {
+  window.location.hash = '#/settings';
+  persisted = config;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'list_remembered_qualifications') return [];
+    return checks;
+  });
+  render(<App />);
+  const foundation = screen.getByRole('region', { name: 'Make yourself at home' });
+  await waitFor(() => expect((within(foundation).getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
+  const group = within(foundation).getByRole('group', { name: 'Document generator' });
+  const generator = within(group).getByRole('combobox', { name: 'Document generator' }) as HTMLSelectElement;
+  expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
+  expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
+  expect(generator.value).toBe('algorithm');
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. No career text leaves the machine.');
+  fireEvent.change(generator, { target: { value: 'opencode' } });
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode' } });
+});
+
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
-  const expectedSaved = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
+  const expectedSaved = { ...config, decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
@@ -327,7 +353,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config: expectedSaved });
   view.unmount();
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
+  vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
     if (command === 'list_remembered_qualifications') return [];
@@ -335,7 +361,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   });
   render(<App />);
   await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
-  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('gemini');
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
   await screen.findByText(checks[4].message);
   fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
@@ -344,7 +370,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
 
 test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
   window.location.hash = '#/settings';
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
+  vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'snapshot_sources') return [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }];
@@ -609,6 +635,40 @@ test('confirmations share pending choices, undo, survive save failure, and recal
   expect(report.criteria[0].status).toBe('unknown');
 });
 
+test('authoring both origins preserves pending Confirmations and participates in active-work exclusion', async () => {
+  let finishGeneration!: (documents: unknown) => void;
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', reportRunId: '41', createdAt: 'now', snapshots: [], runs: [], documents: [],
+    acceptedReport: { score: 0, recommendation: 'Insufficient evidence', criteria: [{ title: 'German B2', weight: 100, status: 'unknown', rationale: 'Unknown', evidence: [] }],
+      strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] } };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'generate_documents') return new Promise(resolve => { finishGeneration = resolve; });
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cv', content: '# Direct CV' }], explanation: null };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  await openEvaluationInMain(evaluation.id);
+  fireEvent.click(await screen.findByRole('button', { name: 'I have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'I have this' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  await act(async () => finishGeneration([{ id: '42', kind: 'cv', content: '# Saved CV', generatedContent: '# Saved CV', updatedAt: 'now' }]));
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Frontend engineer' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByDisplayValue('# Direct CV');
+  expect(screen.getByText('Pending: I have this')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  expect(screen.getByDisplayValue('# Saved CV')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'I have this' }).getAttribute('aria-pressed')).toBe('true');
+  expect((screen.getByRole('button', { name: 'Recalculate' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+});
+
 test('pending confirmations reset when another Evaluation is selected', async () => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: missing };
@@ -680,7 +740,7 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     snapshots: [{ sourcePath: config.careerMaterialPaths[0], content: [67, 86], byteLength: 2, modifiedUnixMs: 1 }],
     runs: [{ id: 'session-run-1', lifecycle: 'completed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'start_evaluation') return evaluation;
     if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { id: 'session-run-2', priorRunId: 'session-run-1', lifecycle: 'failed', promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', model: 'unresolved', effort: 'structured-decision', diagnostics: [] }] };
@@ -1142,6 +1202,417 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
+test('generation activity cannot change the report producer or the default Evaluation retry target', async () => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const producer = { id: '41', priorRunId: null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const eligible = { ...producer, id: '42', priorRunId: '41', lifecycle: 'failed' };
+  const generation = { ...producer, id: '43', priorRunId: '41', purpose: 'document_generation', model: 'provider/document-model',
+    provider: 'opencode', endpoint: 'unknown', effort: 'inherited', promptVersion: 'documents.v2', contractVersion: 'jobfinder.run.v1', durationMs: 120,
+    stageTimings: { promptBuildMs: 10, modelRunMs: 100, normalizationMs: 10, persistenceMs: 2 } };
+  const evaluation = { id: '40', posting: 'Frozen posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [producer, eligible, generation], documents: [
+      { id: '50', kind: 'cv', generatedContent: '# CV', content: '# CV', updatedAt: 'now', generationRunId: '43' },
+    ] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') return evaluation;
+    if (command === 'retry_evaluation') return { ...evaluation, runs: [...evaluation.runs, { ...producer, id: '44', priorRunId: '42' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  await screen.findByDisplayValue('# CV');
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+  expect(screen.getByText('Accepted · report-model · structured-decision')).toBeTruthy();
+  const generationCard = screen.getByRole('heading', { name: 'Run 43' }).closest('li')!;
+  expect(within(generationCard).getByText('Document generation')).toBeTruthy();
+  expect(within(generationCard).getByText('uses report from Run 41')).toBeTruthy();
+  expect(within(generationCard).queryByRole('button', { name: /Retry/ })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Retry Run 42' })).toBeTruthy();
+  expect(screen.getByText('Generated by OpenCode (Run 43).')).toBeTruthy();
+  fireEvent.click(within(generationCard).getByText('Technical details'));
+  expect(await within(generationCard).findByText('opencode')).toBeTruthy();
+  expect(within(generationCard).getByText('unknown')).toBeTruthy();
+  expect(within(generationCard).getByText('provider/document-model')).toBeTruthy();
+  expect(within(generationCard).getByText(/downstream recipient was not observed/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '40', prior_run_id: '42', timeout_ms: null, on_event: {},
+  }));
+  await screen.findByText('retries Run 42');
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+});
+
+test.each([null, undefined])('unknown legacy report producer stays unknown independently of retry eligibility: %s', async reportRunId => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const failed = { id: '41', priorRunId: null, lifecycle: 'failed', model: 'unrelated-failed-model',
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const evaluation = { id: '40', posting: 'Legacy posting', lifecycle: 'accepted', acceptedReport: report, reportRunId, createdAt: 'then', snapshots: [],
+    runs: [failed, { ...failed, id: '42', purpose: 'document_generation', lifecycle: 'completed', model: 'document-model' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks;
+    if (command === 'load_evaluation' || command === 'retry_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  expect(await screen.findByText('Evaluation · Run —')).toBeTruthy();
+  expect(screen.getByText('Accepted · — · —')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '40', prior_run_id: '41', timeout_ms: null, on_event: {},
+  }));
+  expect(screen.getByText('Evaluation · Run —')).toBeTruthy();
+});
+
+test('upgraded history composes manual Provider selection, retry, Confirmations and current-draft exports', async () => {
+  window.location.hash = '#/settings';
+  persisted = { ...config, decisionProvider: 'clef-omni', decisionEndpoint: 'https://saved-recipient.example/v1/systemone?tenant=legacy' };
+  const legacyRun: Run = { id: '41', priorRunId: null, lifecycle: 'completed', model: 'legacy-jev',
+    promptVersion: 'evaluation.jev.v2', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const legacyCorrection: Run = { ...legacyRun, id: '42', priorRunId: '41', model: 'jobfinder.local', effort: 'user-confirmation',
+    diagnostics: [{ position: 0, kind: 'confirmations', content: Array.from(new TextEncoder().encode('[{"criterionIndex":0,"verdict":"partially_have"}]')), recordedAt: 'then' }] };
+  const legacyReport: Report = { score: 25, recommendation: 'Weak match', criteria: [
+    { title: 'Rust systems experience', weight: 50, status: 'partially_meets', rationale: 'Confirmed by you.', evidence: [],
+      qualification: { verdict: 'partially_have', source: 'confirmed_by_you' } },
+    { title: 'German B2', weight: 50, status: 'unknown', rationale: 'No evidence.', evidence: [] },
+  ], strengths: [], gaps: [], uncertainty: ['German B2'], conflicts: [], actions: [], sources: [] };
+  let currentReport = legacyReport;
+  let reportRunId = '42';
+  let runs = [legacyRun, legacyCorrection];
+  let documents: GeneratedDocument[] = [{ id: '50', kind: 'cv', generatedContent: '# Legacy generated CV', content: '# Legacy saved edits', updatedAt: 'then' }];
+  const evaluation = () => ({ id: '40', posting: 'Legacy Rust posting', lifecycle: 'accepted', acceptedReport: currentReport,
+    reportRunId, createdAt: 'then', snapshots: [], runs, documents });
+  const clipboard = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'save_config') { persisted = (args as { config: Config }).config; return { ...missing, status: 'ready', message: 'Settings saved.' }; }
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'list_remembered_qualifications') return [{ normalizedStatement: 'rust systems experience', verdict: 'partially_have', updatedAt: 'then' }];
+    if (command === 'list_evaluations') return [{ id: '40', title: 'Legacy Rust posting', lifecycle: 'accepted', createdAt: 'then', score: currentReport.score, recommendation: currentReport.recommendation }];
+    if (command === 'load_evaluation') return evaluation();
+    if (command === 'retry_evaluation') {
+      runs = [...runs, { ...legacyRun, id: '43', priorRunId: '42', purpose: 'evaluation', provider: 'local',
+        endpoint: 'http://127.0.0.1:8080/v1/systemone?tenant=current', model: 'upgrade-current-model' }];
+      return evaluation();
+    }
+    if (command === 'recalculate_evaluation') {
+      reportRunId = '44';
+      currentReport = { ...legacyReport, score: 75, recommendation: 'Good match', uncertainty: [], strengths: ['German B2'],
+        criteria: [legacyReport.criteria[0], { ...legacyReport.criteria[1], status: 'meets', rationale: 'Confirmed by you.',
+          qualification: { source: 'confirmed_by_you', verdict: 'have' } }] };
+      runs = [...runs, { ...legacyCorrection, id: '44', priorRunId: '42', purpose: 'evaluation', provider: 'local', endpoint: 'local',
+        diagnostics: [{ position: 0, kind: 'confirmations', content: Array.from(new TextEncoder().encode('[{"criterionIndex":1,"verdict":"have"}]')), recordedAt: 'now' }] }];
+      return evaluation();
+    }
+    if (command === 'generate_documents') {
+      const { request } = args as { request: { kinds: GeneratedDocument['kind'][]; replaceExisting: boolean } };
+      if (request.kinds.includes('cv') && !request.replaceExisting) throw { code: 'document_exists' };
+      const id = request.replaceExisting ? '46' : '45';
+      runs = [...runs, { ...legacyRun, id, priorRunId: '44', purpose: 'document_generation', provider: 'opencode', endpoint: 'unknown', model: 'document-model' }];
+      const generated = request.kinds.map((kind): GeneratedDocument => ({ id: kind === 'cv' ? '50' : '51', kind,
+        content: `# ${kind} from Run ${id}`, generatedContent: `# ${kind} from Run ${id}`, generationRunId: id, updatedAt: 'now' }));
+      documents = [...documents.filter(document => !request.kinds.includes(document.kind)), ...generated];
+      return generated;
+    }
+    if (command === 'save_generated_document') {
+      const { documentId, content } = args as { documentId: string; content: string };
+      documents = documents.map(document => document.id === documentId ? { ...document, content } : document);
+      return documents.find(document => document.id === documentId);
+    }
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cv', content: '# Ephemeral tailored CV' }], explanation: null };
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  const view = render(<App />);
+  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  await waitFor(() => expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('clef-omni'));
+  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://saved-recipient.example/v1/systemone?tenant=legacy');
+  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'local' } });
+  fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: 'http://127.0.0.1:8080/v1/systemone?tenant=current' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  expect(persisted?.decisionProvider).toBe('local');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
+  fireEvent.click(await screen.findByRole('button', { name: /Legacy Rust posting.*accepted/ }));
+  await screen.findByDisplayValue('# Legacy saved edits');
+  expect(screen.getByText('Evaluation · Run 42')).toBeTruthy();
+  expect(screen.getByText('Generation Run unavailable for this older document.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await screen.findByRole('heading', { name: 'Run 43' });
+  expect(invoke).toHaveBeenCalledWith('retry_evaluation', { evaluation_id: '40', prior_run_id: '42', timeout_ms: null, on_event: {} });
+  expect(screen.getByText('Evaluation · Run 42')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 25 out of 100' })).toBeTruthy();
+  fireEvent.click(within(screen.getByRole('group', { name: 'Uncertainty: German B2' })).getByRole('button', { name: 'I have this' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Recalculate' }));
+  await screen.findByText('Recalculated in Run 44. Your qualifications are remembered.');
+  expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', { evaluation_id: '40', prior_run_id: '42', confirmations: [{ criterionIndex: 1, verdict: 'have' }] });
+  expect(screen.getByText('Evaluation · Run 44')).toBeTruthy();
+  expect(within(screen.getByRole('heading', { name: 'Run 44' }).closest('li')!).getByText('recalculates Run 42')).toBeTruthy();
+  expect(screen.getByRole('img', { name: 'Match score: 75 out of 100' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await screen.findByDisplayValue('# cover_letter from Run 45');
+  await screen.findByRole('heading', { name: 'Run 45' });
+  expect(screen.getByDisplayValue('# Legacy saved edits')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Replace both' }));
+  await screen.findByDisplayValue('# cv from Run 46');
+  await screen.findByRole('heading', { name: 'Run 46' });
+  expect(screen.getAllByText('Generated by OpenCode (Run 46).')).toHaveLength(2);
+  for (const id of ['45', '46']) {
+    const card = screen.getByRole('heading', { name: `Run ${id}` }).closest('li')!;
+    expect(within(card).getByText('uses report from Run 44')).toBeTruthy();
+    expect(within(card).queryByRole('button', { name: /Retry/ })).toBeNull();
+  }
+  expect(screen.getByText('Evaluation · Run 44')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Upgraded saved edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  await screen.findByText(/CV submitted edits saved/);
+  expect(documents.find(document => document.kind === 'cv')).toMatchObject({ content: '# Upgraded saved edit', generatedContent: '# cv from Run 46', generationRunId: '46' });
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newest unsaved export' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
+  await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Newest unsaved export'));
+  fireEvent.click(within(screen.getByLabelText('CV').closest('.generated-document')!).getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(print).toHaveBeenCalledTimes(1);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Newest unsaved export');
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
+  await screen.findByDisplayValue('# Ephemeral tailored CV');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Ephemeral tailored CV');
+  expect(screen.queryByRole('button', { name: 'Save CV' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Legacy Rust posting' } });
+  expect(screen.getByDisplayValue('# Newest unsaved export')).toBeTruthy();
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Newest unsaved export');
+  expect(legacyReport.score).toBe(25);
+  view.unmount();
+  window.location.hash = '';
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
+  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(0);
+});
+
+test('saved generation and explicit replacement refresh activity while ordinary saves retain provenance', async () => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const producer = { id: '41', priorRunId: null as string | null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  let runs = [producer];
+  let documents: { id: string; kind: string; content: string; generatedContent: string; generationRunId: string; updatedAt: string }[] = [];
+  const evaluation = () => ({ id: '40', posting: 'Frozen posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs, documents });
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') return evaluation();
+    if (command === 'generate_documents') {
+      const { request } = args as { request: { replaceExisting: boolean } };
+      if (documents.length && !request.replaceExisting) throw { code: 'document_exists' };
+      const id = String(41 + runs.length);
+      runs = [...runs, { ...producer, id, priorRunId: '41', purpose: 'document_generation', model: 'document-model', effort: 'inherited',
+        promptVersion: 'documents.v3', contractVersion: 'jobfinder.run.v1' }];
+      documents = ['cv', 'cover_letter'].map((kind, index) => ({ id: String(50 + index), kind,
+        content: `# ${kind} from Run ${id}`, generatedContent: `# ${kind} from Run ${id}`, generationRunId: id, updatedAt: 'now' }));
+      return documents;
+    }
+    if (command === 'save_generated_document') {
+      const { documentId, content } = args as { documentId: string; content: string };
+      documents = documents.map(document => document.id === documentId ? { ...document, content } : document);
+      return documents.find(document => document.id === documentId);
+    }
+    if (command === 'retry_evaluation') return { ...evaluation(), runs: [...runs, { ...producer, id: '44', priorRunId: '41' }] };
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  fireEvent.click(await screen.findByRole('button', { name: 'Generate both' }));
+  await screen.findByDisplayValue('# cv from Run 42');
+  await screen.findByRole('heading', { name: 'Run 42' });
+  expect(screen.getAllByText('Generated by Run 42.')).toHaveLength(2);
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# My saved edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  await screen.findByText(/CV submitted edits saved/);
+  expect(screen.getAllByText('Generated by Run 42.')).toHaveLength(2);
+  expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# My saved edit');
+  fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Replace both' }));
+  await screen.findByDisplayValue('# cv from Run 43');
+  await screen.findByRole('heading', { name: 'Run 43' });
+  expect(screen.getByDisplayValue('# cover_letter from Run 43')).toBeTruthy();
+  expect(screen.getAllByText('Generated by Run 43.')).toHaveLength(2);
+  expect(screen.getByRole('heading', { name: 'Run 42' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Retry Run 43' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry Run 42' })).toBeNull();
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '40', prior_run_id: '41', timeout_ms: null, on_event: {},
+  }));
+});
+
+test.each([
+  ['provider_error', 'failed', /The OpenCode provider failed/],
+  ['cancelled', 'cancelled', /Document generation cancelled/],
+  ['invalid', 'incomplete', /could not be validated/],
+  ['conflict', 'failed', /reload an accepted Evaluation/],
+  ['unavailable', 'failed', /Generation acceptance or history could not be confirmed/],
+])('unsuccessful saved generation refreshes purpose-aware activity without replacing drafts: %s', async (code, lifecycle, notice) => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const producer = { id: '41', priorRunId: null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const saved = { id: '50', kind: 'cv', content: '# Saved CV', generatedContent: '# Original CV', generationRunId: '42', updatedAt: 'now' };
+  const evaluation = { id: '40', posting: 'Frozen posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [producer], documents: [saved] };
+  let failed = false;
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') return failed ? { ...evaluation, documents: [{ ...saved, content: '# Must not replace my draft' }],
+      runs: [producer, { ...producer, id: '43', priorRunId: '41', purpose: 'document_generation', lifecycle }] } : evaluation;
+    if (command === 'generate_documents') { failed = true; throw { code, message: 'PRIVATE provider response' }; }
+    if (command === 'retry_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  await screen.findByDisplayValue('# Saved CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Keep my unsaved draft' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByText(notice);
+  const card = (await screen.findByRole('heading', { name: 'Run 43' })).closest('li')!;
+  expect(within(card).getByText('Document generation')).toBeTruthy();
+  expect(within(card).getByText(lifecycle)).toBeTruthy();
+  expect(within(card).queryByRole('button', { name: /Retry/ })).toBeNull();
+  expect(screen.getByDisplayValue('# Keep my unsaved draft')).toBeTruthy();
+  expect(screen.getByText('Generated by Run 42.')).toBeTruthy();
+  expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry latest Run' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('retry_evaluation', {
+    evaluation_id: '40', prior_run_id: '41', timeout_ms: null, on_event: {},
+  }));
+  expect(document.body.textContent).not.toContain('PRIVATE');
+});
+
+test.each(['same selection', 'new selection', 'refresh failure'])('unsuccessful generation activity refresh preserves recovery and context: %s', async outcome => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const producer = { id: '41', priorRunId: null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const saved = { id: '50', kind: 'cv', content: '# Saved CV', generatedContent: '# Original CV', generationRunId: '42', updatedAt: 'now' };
+  const evaluation = { id: '40', posting: 'Frozen posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [producer], documents: [saved] };
+  let refreshing = false;
+  let finish!: (value: unknown) => void;
+  let fail!: (error: unknown) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') {
+      if ((args as { evaluation_id: string }).evaluation_id === 'other') return { ...evaluation, id: 'other', posting: 'Other posting',
+        runs: [{ ...producer, id: '99' }], reportRunId: '99', documents: [{ ...saved, id: '90', content: '# Other CV' }] };
+      if (refreshing) return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      return evaluation;
+    }
+    if (command === 'generate_documents') { refreshing = true; throw { code: 'cancelled', message: 'PRIVATE' }; }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  await screen.findByDisplayValue('# Saved CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Draft before cancellation' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByText(/Document generation cancelled/);
+  expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newer draft during failure refresh' } });
+  if (outcome === 'new selection') {
+    await openEvaluationInMain('other');
+    await screen.findByDisplayValue('# Other CV');
+  }
+  await act(async () => {
+    if (outcome === 'refresh failure') fail(new Error('PRIVATE storage response'));
+    else finish({ ...evaluation, documents: [{ ...saved, content: '# Must not replace draft' }],
+      runs: [producer, { ...producer, id: '43', priorRunId: '41', purpose: 'document_generation', lifecycle: 'cancelled' }] });
+  });
+  if (outcome === 'new selection') {
+    expect(screen.getByDisplayValue('# Other CV')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Run 99' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Run 43' })).toBeNull();
+    expect(screen.queryByText(/Document generation cancelled/)).toBeNull();
+  } else {
+    expect(screen.getByDisplayValue('# Newer draft during failure refresh')).toBeTruthy();
+    expect(screen.getByText('Generated by Run 42.')).toBeTruthy();
+    expect(screen.getByText(/Document generation cancelled/)).toBeTruthy();
+    if (outcome === 'refresh failure') {
+      expect(screen.getByText(/Activity could not be refreshed; reload local history to check whether the attempt was recorded/)).toBeTruthy();
+    } else expect(screen.getByRole('heading', { name: 'Run 43' })).toBeTruthy();
+  }
+  expect((screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(document.body.textContent).not.toContain('PRIVATE');
+});
+
+test.each(['same selection', 'new selection', 'refresh failure'])('post-generation activity refresh preserves drafts and context: %s', async outcome => {
+  const report = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const run = { id: '41', priorRunId: null, purpose: 'evaluation', lifecycle: 'completed', model: 'report-model',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  const generated = { id: '50', kind: 'cv', content: '# Generated CV', generatedContent: '# Generated CV', generationRunId: '43', updatedAt: 'now' };
+  const evaluation = { id: '40', posting: 'Frozen posting', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now', snapshots: [], runs: [run], documents: [] };
+  let refreshing = false;
+  let finish!: (value: unknown) => void;
+  let fail!: (error: unknown) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') {
+      if ((args as { evaluation_id: string }).evaluation_id === 'other') return { ...evaluation, id: 'other', posting: 'Other posting', runs: [{ ...run, id: '99' }], reportRunId: '99', documents: [{ ...generated, id: '90', content: '# Other CV', generationRunId: null }] };
+      if (refreshing) return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      return evaluation;
+    }
+    if (command === 'generate_documents') { refreshing = true; return [generated]; }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('40');
+  fireEvent.click(await screen.findByRole('button', { name: 'Generate CV' }));
+  await screen.findByDisplayValue('# Generated CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newer edit during activity refresh' } });
+  if (outcome === 'new selection') {
+    await openEvaluationInMain('other');
+    await screen.findByDisplayValue('# Other CV');
+  }
+  await act(async () => {
+    if (outcome === 'refresh failure') fail(new Error('PRIVATE refresh detail'));
+    else finish({ ...evaluation, runs: [run, { ...run, id: '43', priorRunId: '41', purpose: 'document_generation' }], documents: [generated] });
+  });
+  if (outcome === 'new selection') {
+    expect(screen.getByDisplayValue('# Other CV')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Run 99' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Run 43' })).toBeNull();
+    expect(screen.getByText('Generation Run unavailable for this older document.')).toBeTruthy();
+  } else {
+    expect(screen.getByDisplayValue('# Newer edit during activity refresh')).toBeTruthy();
+    expect(screen.getByText('Generated by Run 43.')).toBeTruthy();
+    if (outcome === 'refresh failure') {
+      expect(screen.getByText('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.')).toBeTruthy();
+      expect(document.body.textContent).not.toContain('PRIVATE');
+      expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
+    } else expect(screen.getByRole('heading', { name: 'Run 43' })).toBeTruthy();
+  }
+});
+
 test('exposes cancellation while an Evaluation Run is active', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
@@ -1157,34 +1628,6 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
   expect(screen.getByText('Cancelling the active Run...')).toBeTruthy();
-});
-
-test('exposes cancellation while Generated Documents are active', async () => {
-  const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
-  const evaluation = { id: '60', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '61', createdAt: 'now',
-    snapshots: [], runs: [{ id: '61', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
-  let rejectGeneration: (error: unknown) => void = () => {};
-  vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
-    if (command === 'start_evaluation') return evaluation;
-    if (command === 'generate_documents') return new Promise((_, reject) => { rejectGeneration = reject; });
-    if (command === 'cancel_active_evaluation') return undefined;
-    throw new Error('Unexpected command');
-  });
-  render(<App />);
-  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
-  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
-  await screen.findByRole('button', { name: 'Generate CV' });
-  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Cancel generation' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
-  expect(screen.getByText('Cancelling document generation...')).toBeTruthy();
-  rejectGeneration({ code: 'cancelled', message: 'Document generation was cancelled.' });
-  await screen.findByText('Document generation cancelled. Existing content remains unchanged.');
-  expect(screen.queryByRole('button', { name: 'Replace CV' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Cancel generation' })).toBeNull();
 });
 
 test('does not report a failed save when only the subsequent checks fail', async () => {
@@ -1592,7 +2035,7 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     { id: '43', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' },
   ];
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
     if (command === 'start_evaluation') return evaluation;
     if (command === 'generate_documents') return documents;
@@ -1624,14 +2067,125 @@ test.each(['missing', 'ready'])('OpenCode %s gates fresh documents without block
     fireEvent.click(screen.getByRole('button', { name: 'Generate both' }));
     await screen.findByDisplayValue('# Generated CV');
     expect(screen.getByDisplayValue('# Generated letter')).toBeTruthy();
-    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false } });
+    expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: evaluation.id, kinds: ['cv', 'cover_letter'], replaceExisting: false, generator: 'opencode' } });
   }
   expect(within(screen.getByRole('main', { name: 'Accepted report' })).getByText('Strong match')).toBeTruthy();
   expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
   expect(screen.getByText('Accepted · fake-jev · structured-decision')).toBeTruthy();
 });
 
-test('loads, edits, replaces, and copies Generated Documents only for the selected Evaluation', async () => {
+test.each(['missing', 'ready'])('with the default configuration OpenCode %s does not gate fresh documents', async opencode => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'generate_documents') return [{ id: '42', kind: 'cv', generatedContent: '# Built-in CV', content: '# Built-in CV', updatedAt: 'now' }];
+    throw new Error('Unexpected command');
+  });
+  expect(config.documentGenerator).toBeUndefined();
+  render(<App />);
+  await screen.findByRole('button', { name: opencode === 'ready' ? 'History on • OpenCode connected' : 'History on • Connect OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
+    const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe('');
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByDisplayValue('# Built-in CV');
+});
+
+test('the built-in generator saves documents while OpenCode is missing and labels its on-device Run', async () => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const producer: Run = { id: '41', priorRunId: null, purpose: 'evaluation', lifecycle: 'completed', model: 'fake-jev',
+    promptVersion: 'evaluation.jev.v5', contractVersion: 'jobfinder.jev.v1', effort: 'structured-decision' };
+  let runs: Run[] = [producer];
+  let documents: GeneratedDocument[] = [];
+  const evaluation = () => ({ id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs, documents });
+  const explanation = { version: 1, generator: 'algorithm', company: null, coverLetter: null, truncated: false,
+    cv: { requirements: [{ title: 'Rust', weight: 10, status: 'meets', eligible: true, evidence: [{ job: null, text: 'Built Rust services.' }] }] } };
+  persisted = { ...config, documentGenerator: 'algorithm' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? 'missing' : 'ready' }));
+    if (command === 'start_evaluation' || command === 'load_evaluation') return evaluation();
+    if (command === 'generate_documents') {
+      runs = [...runs, { ...producer, id: '42', priorRunId: '41', purpose: 'document_generation', provider: 'local', endpoint: 'local',
+        model: 'jobfinder.algorithm', effort: 'deterministic', promptVersion: 'documents.algorithm.v1', contractVersion: 'jobfinder.run.v1',
+        diagnostics: [{ position: 0, kind: 'document_explanation', content: Array.from(new TextEncoder().encode(JSON.stringify(explanation))), recordedAt: 'now' }] }];
+      documents = [{ id: '50', kind: 'cv', content: '# Built-in CV', generatedContent: '# Built-in CV', generationRunId: '42', updatedAt: 'now' }];
+      return documents;
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust engineer' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  expect(screen.getByText(/^Documents are composed on this device from your Primary CV\. Generate from/)).toBeTruthy();
+  expect(screen.queryByText(/OpenCode is required only for documents/)).toBeNull();
+  for (const label of ['Generate CV', 'Generate cover letter', 'Generate both']) {
+    const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe('');
+  }
+  expect(screen.queryByText(/Connect OpenCode to generate documents/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
+  await screen.findByDisplayValue('# Built-in CV');
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cv'], replaceExisting: false, generator: 'algorithm' } });
+  await screen.findByText('Generated by the built-in generator (Run 42).');
+  const card = (await screen.findByRole('heading', { name: 'Run 42' })).closest('li')!;
+  fireEvent.click(within(card).getByText('Technical details'));
+  expect(await within(card).findByText('Generated on this device by the built-in algorithm; no career text left the machine.')).toBeTruthy();
+  expect(within(card).queryByText(/OpenCode uses its own provider configuration/)).toBeNull();
+  expect(within(card).getByText('jobfinder.algorithm')).toBeTruthy();
+  // The explanation is not repeated as a raw diagnostic.
+  expect(within(card).queryByLabelText('document_explanation diagnostic')).toBeNull();
+  expect(within(card).queryByText(/Built Rust services/)).toBeNull();
+});
+
+test('the built-in generator tailors drafts while OpenCode is missing and shows its fixed errors', async () => {
+  const notEnglish = 'The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.';
+  let failure: { code: string; message: string } | null = null;
+  persisted = { ...config, documentGenerator: 'algorithm' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? 'missing' : 'ready' }));
+    if (command === 'generate_documents_direct') {
+      if (failure) throw failure;
+      return { documents: [{ kind: 'cv', content: '# Tailored built-in CV' }], explanation: null };
+    }
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Requirements:\nRust' } });
+  const tailor = screen.getByRole('button', { name: 'Generate tailored CV' }) as HTMLButtonElement;
+  expect(tailor.disabled).toBe(false);
+  expect(screen.queryByText(/Connect OpenCode to tailor documents/)).toBeNull();
+  fireEvent.click(tailor);
+  await screen.findByDisplayValue('# Tailored built-in CV');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Requirements:\nRust', paths: config.careerMaterialPaths, kinds: ['cv'], generator: 'algorithm' } });
+  fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Keep this edit' } });
+  failure = { code: 'primary_cv_not_english', message: notEnglish };
+  fireEvent.click(tailor);
+  expect((await screen.findByText(notEnglish)).getAttribute('role')).toBe('status');
+  failure = { code: 'unknown', message: 'SECRET' };
+  fireEvent.click(tailor);
+  await screen.findByText('Tailored documents could not be generated. The built-in generator could not produce the document. Check the Primary CV in Settings, then retry. Existing content and drafts are preserved.');
+  expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Keep this edit');
+  expect(document.body.textContent).not.toContain('SECRET');
+  expect(document.body.textContent).not.toContain('OpenCode readiness');
+});
+
+test('keeps saved authoring drafts with their Evaluation across navigation and active work', async () => {
   const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [{ title: 'Evidence', weight: 100, status: 'meets', rationale: 'Accepted evidence.', evidence: [{ kind: 'local', source: config.careerMaterialPaths[0], excerpt: 'Accepted excerpt.', url: null }] }], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const first = { id: '1', title: 'First posting', lifecycle: 'accepted', createdAt: '2026-09-09T12:00:00Z', score: 92, recommendation: 'Strong match' };
   const second = { id: '2', title: 'Second posting', lifecycle: 'accepted', createdAt: '2026-09-08T12:00:00Z', score: 92, recommendation: 'Strong match' };
@@ -1639,28 +2193,14 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   const secondDocument = { id: '22', kind: 'cover_letter', generatedContent: '# Generated letter', content: '# Generated letter', updatedAt: 'now' };
   const run = { id: '1', lifecycle: 'completed', promptVersion: 'evaluation.v1', contractVersion: 'jobfinder.run.v1', model: 'fake-model', effort: 'low' };
   const loaded = (item: typeof first, documents: typeof firstDocument[]) => ({ ...item, posting: item.title, acceptedReport, snapshots: [], runs: [run], documents });
-  let rejectFirstGeneration: (error: Error) => void = () => {};
-  const clipboard = vi.fn().mockResolvedValue(undefined);
-  const print = vi.spyOn(window, 'print').mockImplementation(() => {
-    expect(document.querySelector('.cv-print-sheet')?.textContent).toBe('Local edit');
-    expect(document.querySelector('.cv-print-sheet')?.textContent).not.toContain('Accepted evidence.');
-  });
-  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  let rejectFirstGeneration: (error: unknown) => void = () => {};
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'list_evaluations') return [first, second];
     if (command === 'load_evaluation') return (args as { evaluation_id: string }).evaluation_id === '1'
       ? loaded(first, [firstDocument]) : loaded(second, [secondDocument]);
-    if (command === 'save_generated_document') return { ...firstDocument, content: (args as { content: string }).content };
-    if (command === 'generate_documents') {
-      const request = (args as { request: { evaluationId: string; kinds: string[]; replaceExisting: boolean } }).request;
-      if (request.evaluationId === first.id && request.kinds.includes('cover_letter') && !request.replaceExisting) {
-        return new Promise<Array<typeof firstDocument>>((_, reject) => { rejectFirstGeneration = reject; });
-      }
-      if (!request.replaceExisting) throw new Error('protected');
-      return [{ ...firstDocument, generatedContent: '# Replacement CV', content: '# Replacement CV' }];
-    }
+    if (command === 'generate_documents') return new Promise((_, reject) => { rejectFirstGeneration = reject; });
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -1669,16 +2209,6 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
   expect(screen.queryByDisplayValue('# Generated letter')).toBeNull();
-  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
-  expect(print).toHaveBeenCalledTimes(1);
-  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
-  expect(screen.getByText(/Choose Microsoft Print to PDF in the print dialog/)).toBeTruthy();
-  print.mockImplementationOnce(() => { throw new Error('printer unavailable'); });
-  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
-  expect(screen.getByText(/The print dialog could not open/)).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '   ' } });
-  expect((screen.getByRole('button', { name: 'Print / Save as PDF' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Local edit' } });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'New posting' } });
   expect(screen.queryByLabelText('CV')).toBeNull();
@@ -1692,30 +2222,69 @@ test('loads, edits, replaces, and copies Generated Documents only for the select
   }
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: first.title } });
   expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Local edit');
-  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '1', documentId: '11', content: '# Local edit' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Copy CV' }));
-  await waitFor(() => expect(clipboard).toHaveBeenCalledWith('# Local edit'));
-  expect(screen.getByText('CV copied.')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Generate CV' }));
-  await screen.findByText(/Existing generated content is protected/);
-  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: false } });
-  fireEvent.click(screen.getByRole('button', { name: 'Replace CV' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents', { request: { evaluationId: '1', kinds: ['cv'], replaceExisting: true } }));
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await waitFor(() => expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(true));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole('button', { name: 'Cancel generation' })).toBeTruthy();
   await openEvaluationInMain('2');
   expect(screen.queryByLabelText('Selected Evaluation')).toBeNull();
-  rejectFirstGeneration(new Error('protected'));
-  await screen.findByRole('button', { name: 'Replace cover letter' });
+  await act(async () => rejectFirstGeneration({ code: 'cancelled' }));
   await openEvaluationInMain('2');
   expect(await screen.findByDisplayValue('# Generated letter')).toBeTruthy();
-  expect(screen.queryByDisplayValue('# Replacement CV')).toBeNull();
+  expect(screen.queryByLabelText('CV')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Replace cover letter' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Print / Save as PDF' })).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
-  print.mockRestore();
+  expect(screen.getByRole('button', { name: 'Print / Save as PDF' })).toBeTruthy();
+  expect(screen.getByRole('region', { name: 'cover letter page preview' }).textContent).toContain('Generated letter');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(document.querySelector('.document-print-sheet')?.textContent).toBe('Generated letter');
+  expect(screen.queryByText(/Document generation cancelled/)).toBeNull();
+  await openEvaluationInMain('1');
+  expect(await screen.findByDisplayValue('# Local edit')).toBeTruthy();
+  expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+test.each(['success', 'failure'])('pending save %s preserves newer edits across cross-window Evaluation selection', async outcome => {
+  const acceptedReport = { score: 92, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  let firstDocument = { id: '11', kind: 'cv', content: '# First CV', generatedContent: '# First CV', updatedAt: 'now' };
+  const secondDocument = { ...firstDocument, id: '22', content: '# Second CV', generatedContent: '# Second CV' };
+  let finish!: (document: typeof firstDocument) => void;
+  let fail!: (error: unknown) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'load_evaluation') {
+      const id = (args as { evaluation_id: string }).evaluation_id;
+      return { id, posting: id === '1' ? 'First posting' : 'Second posting', lifecycle: 'accepted', acceptedReport, createdAt: 'now', snapshots: [], runs: [], documents: [id === '1' ? firstDocument : secondDocument] };
+    }
+    if (command === 'save_generated_document') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# First CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Submitted first edit' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save CV' }));
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Newer first edit' } });
+  await openEvaluationInMain('2');
+  await screen.findByDisplayValue('# Second CV');
+  fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Unsaved second edit' } });
+  await act(async () => {
+    if (outcome === 'success') {
+      firstDocument = { ...firstDocument, content: '# Submitted first edit' };
+      finish(firstDocument);
+    } else fail(new Error('SECRET'));
+  });
+  expect((screen.getByLabelText('CV') as HTMLTextAreaElement).value).toBe('# Unsaved second edit');
+  expect(screen.queryByText(/submitted edits saved|edits could not be saved/)).toBeNull();
+  await openEvaluationInMain('1');
+  await screen.findByDisplayValue('# Newer first edit');
+  expect((screen.getByRole('button', { name: 'Save CV' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.getByRole('region', { name: 'CV page preview' }).textContent).toContain('Newer first edit');
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  await openEvaluationInMain('2');
+  await screen.findByDisplayValue('# Unsaved second edit');
+  expect(document.body.textContent).not.toContain('SECRET');
 });
 
 test.each([
@@ -1739,7 +2308,7 @@ test.each([
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: label }));
   await screen.findByRole('heading', { name: 'Make yourself at home' });
-  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
+  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
   await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
@@ -1808,7 +2377,7 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   const evaluation = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '2', createdAt: 'now',
     snapshots: [], runs: [{ id: '2', lifecycle: 'completed', model: 'jev', effort: 'structured-decision' }], documents: [savedCv] };
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
     if (command === 'load_evaluation') return evaluation;
     if (command === 'generate_documents') {
@@ -2382,8 +2951,8 @@ test.each([
       generated = true;
       return [savedCv];
     }
-    if (command === 'generate_documents_direct') return (args as { request: { kinds: string[] } }).request.kinds
-      .map(kind => ({ kind, content: `# Frontend ${kind}` }));
+    if (command === 'generate_documents_direct') return { documents: (args as { request: { kinds: string[] } }).request.kinds
+      .map(kind => ({ kind, content: `# Frontend ${kind}` })), explanation: null };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -2398,11 +2967,12 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: new RegExp(`^Generate (?:tailored )?${label}$`, 'i') }));
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).disabled).toBe(true);
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('generate_documents_direct', {
-    request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds },
+    request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds, generator: 'algorithm' },
   }));
   for (const kind of kinds) expect(await screen.findByDisplayValue(`# Frontend ${kind}`)).toBeTruthy();
   expect(screen.queryByRole('textbox', { name: 'CV' })).toBeNull();
-  expect(document.querySelectorAll('.cv-print-sheet')).toHaveLength(kinds.includes('cv') ? 1 : 0);
+  expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(1);
+  expect(screen.getAllByRole('button', { name: 'Print / Save as PDF' })).toHaveLength(kinds.length);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'start_evaluation')).toHaveLength(1);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'generate_documents')).toHaveLength(1);
   expect(screen.queryByRole('button', { name: /^Replace / })).toBeNull();
@@ -2421,7 +2991,7 @@ test.each([
   vi.mocked(invoke).mockImplementation(async (command) => {
     if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
     if (command === 'run_diagnostics') return ready;
-    if (command === 'generate_documents_direct') return kinds.map(kind => ({ kind, content: `# Tailored ${kind}` }));
+    if (command === 'generate_documents_direct') return { documents: kinds.map(kind => ({ kind, content: `# Tailored ${kind}` })), explanation: null };
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -2435,39 +3005,67 @@ test.each([
     const draft = await screen.findByLabelText(`Tailored ${kind === 'cv' ? 'CV' : 'cover letter'}`);
     expect((draft as HTMLTextAreaElement).value).toBe(`# Tailored ${kind}`);
   }
-  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds } });
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds, generator: 'algorithm' } });
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
   expect(screen.getByText(/Tailored drafts ready\. They are not saved/)).toBeTruthy();
   expect(screen.queryByText(/Drafts are tailored precisely/)).toBeNull();
 });
 
-test('direct drafts stay bound to their posting across pending requests', async () => {
-  let finish!: (documents: { kind: string; content: string }[]) => void;
-  const pending = new Promise(resolve => { finish = resolve; });
+const companySuggestion = { name: 'Contoso', role: 'Frontend Developer', focus: 'builds shop software', sourceText: '', germanSection: false, websiteCandidates: [] };
+
+test('start screen suggests company details when the posting field is left and sends them with a tailored letter', async () => {
+  const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check.id === 'jev' ? { ...check, status: 'missing' } : check);
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
+    if (command === 'run_diagnostics') return ready;
+    if (command === 'suggest_company_context') return companySuggestion;
+    if (command === 'generate_documents_direct') return { documents: [{ kind: 'cover_letter', content: '# Tailored letter' }], explanation: null };
+    throw new Error('Unexpected command');
+  });
+  const storage = vi.spyOn(Storage.prototype, 'setItem');
+  render(<App />);
+  const tailor = await screen.findByRole('button', { name: 'Generate tailored cover letter' });
+  const posting = screen.getByLabelText('Job posting');
+  fireEvent.change(posting, { target: { value: 'Junior frontend posting' } });
+  expect(invoke).not.toHaveBeenCalledWith('suggest_company_context', expect.anything());
+  fireEvent.blur(posting);
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Contoso'));
+  expect(invoke).toHaveBeenCalledWith('suggest_company_context', { posting: 'Junior frontend posting' });
+  expect(screen.getByText('The letter will say: Contoso builds shop software.')).toBeTruthy();
+  fireEvent.click(tailor);
+  await screen.findByDisplayValue('# Tailored letter');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds: ['cover_letter'],
+    generator: 'algorithm', company: { name: 'Contoso', role: 'Frontend Developer', focus: 'builds shop software', source: 'posting' } } });
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  expect(storage).not.toHaveBeenCalled();
+});
+
+test('an accepted Evaluation prefills company details once and a changed posting is suggested on leaving the field', async () => {
+  const report = { score: 100, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '40', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '41', createdAt: 'now',
+    snapshots: [], runs: [{ id: '41', lifecycle: 'completed', model: 'fake-jev', effort: 'structured-decision' }], documents: [] };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
-    if (command === 'run_diagnostics') return checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check);
-    if (command === 'generate_documents_direct') return (args as { request: { posting: string } }).request.posting === 'First posting'
-      ? [{ kind: 'cv', content: '# First CV' }] : pending;
+    if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
+    if (command === 'start_evaluation') return evaluation;
+    if (command === 'suggest_company_context') return (args as { posting: string }).posting === 'Rust engineer' ? companySuggestion : { ...companySuggestion, name: 'Fabrikam' };
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'First posting' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  await screen.findByDisplayValue('# First CV');
-  fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# First edit' } });
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Generate tailored CV' }));
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Third posting' } });
-  await act(async () => finish([{ kind: 'cv', content: '# Second CV' }]));
-  expect(screen.queryByLabelText('Tailored CV')).toBeNull();
-  expect(screen.queryByText(/Tailored drafts ready/)).toBeNull();
-  expect(document.querySelector('.cv-print-sheet')).toBeNull();
-  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Second posting' } });
-  expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Second CV');
-  expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
+  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
+  await screen.findByText('Evaluation accepted. Report accepted with score 100/100.');
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Contoso'));
+  const suggestions = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'suggest_company_context');
+  // Leaving the unchanged posting does not ask again for the same Evaluation.
+  fireEvent.blur(screen.getByLabelText('Job posting'));
+  fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
+  expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('');
+  fireEvent.blur(screen.getByLabelText('Job posting'));
+  await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Fabrikam'));
+  expect(suggestions()).toEqual([
+    ['suggest_company_context', { posting: 'Rust engineer' }],
+    ['suggest_company_context', { posting: 'Junior frontend posting' }],
+  ]);
 });

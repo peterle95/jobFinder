@@ -118,9 +118,7 @@ impl<'a> CommandStore<'a> {
 
     pub async fn load(&self, id: &str) -> Result<Evaluation, StorageError> {
         match self {
-            Self::Postgres(pool) if !is_session_id(id) => {
-                storage::load_evaluation(pool, id).await
-            }
+            Self::Postgres(pool) if !is_session_id(id) => storage::load_evaluation(pool, id).await,
             Self::Session(session) => session
                 .0
                 .lock()
@@ -182,33 +180,12 @@ impl<'a> CommandStore<'a> {
         };
         let mut data = session.0.lock().unwrap();
         let evaluation = data.evaluations.get(id).ok_or_else(expired)?;
-        if evaluation.report_run_id.as_deref() != Some(prior_id) {
-            return Err(error(
-                "conflict",
-                "The report has changed. Reload this Evaluation before confirming its items.",
-            ));
-        }
-        let prior = evaluation
-            .runs
-            .iter()
-            .find(|r| r.id == prior_id)
-            .ok_or_else(expired)?;
-        let paths = evaluation
-            .snapshots
-            .iter()
-            .map(|s| s.source_path.clone())
-            .collect::<Vec<_>>();
-        let report = evaluation.accepted_report.as_ref().and_then(|r| evaluation::recalculate_report(r, confirmations, &paths))
-            .ok_or(error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
-        let request = PersistRunRequest {
-            evaluation_id: id.into(), prior_run_id: Some(prior_id.into()),
-            prompt: format!("Recalculate Run {prior_id} from user confirmations; retain weights and use the existing score aggregation."),
-            prompt_version: prior.prompt_version.clone(), contract_version: prior.contract_version.clone(),
-            model: "jobfinder.local".into(), provider: "local".into(), endpoint: "local".into(),
-            effort: "user-confirmation".into(), lifecycle: "completed".into(),
-            diagnostics: vec![DiagnosticInput { kind: "confirmations".into(), content: serde_json::to_vec(confirmations).unwrap() }],
-        };
-        append_session(&mut data, request, Some(("accepted", Some(report))))?;
+        let prepared = storage::prepare_recalculation(evaluation, prior_id, confirmations)?;
+        append_session(
+            &mut data,
+            prepared.request,
+            Some(("accepted", Some(prepared.report))),
+        )?;
         Ok(data.evaluations[id].clone())
     }
 }
@@ -227,11 +204,12 @@ fn append_session(
         .evaluations
         .get_mut(&request.evaluation_id)
         .ok_or_else(expired)?;
-    if request
-        .prior_run_id
-        .as_ref()
-        .is_some_and(|id| !evaluation.runs.iter().any(|r| &r.id == id))
-    {
+    if request.prior_run_id.as_ref().is_some_and(|id| {
+        !evaluation
+            .runs
+            .iter()
+            .any(|r| &r.id == id && r.purpose == "evaluation")
+    }) {
         return Err(error(
             "conflict",
             "The prior Run does not belong to this Evaluation.",
@@ -251,6 +229,9 @@ fn append_session(
     let run = Run {
         id: session_id()?,
         prior_run_id: request.prior_run_id,
+        purpose: "evaluation".into(),
+        duration_ms: None,
+        stage_timings: None,
         prompt: request.prompt,
         prompt_version: request.prompt_version,
         contract_version: request.contract_version,

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          components: rustfmt
+      - run: npm ci
+      # The icons directory is gitignored; tauri-build needs icons/icon.ico on Windows.
+      - run: npm run desktop:icons
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      # PostgreSQL-backed tests print SKIP here: CI has no JOBFINDER_TEST_DATABASE_URL.
+      # The runner's default %TEMP% is the 8.3 short path C:\Users\RUNNER~1\...,
+      # which config validation canonicalizes to C:\Users\runneradmin\..., so
+      # tempdir-based tests compare unequal paths. RUNNER_TEMP has no short form.
+      - run: cargo test --manifest-path src-tauri/Cargo.toml -j 2
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}

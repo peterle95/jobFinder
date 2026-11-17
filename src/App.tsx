@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import CvPreview from './CvPreview';
+import { generatorLabels, generatorPrivacy, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 import { DesignShell, StartView, ReportView, criterionExplanation, type DesignScreen } from './EvaluationViews';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
@@ -24,6 +24,7 @@ export type Config = {
   decisionProvider?: string;
   decisionEndpoint?: string;
   communityConsentEndpoint?: string | null;
+  documentGenerator?: DocumentGenerator;
 };
 export type Diagnostic = {
   id: string;
@@ -54,9 +55,10 @@ type RunDiagnostic = { position: number; kind: string; content: number[]; record
 export type Run = {
   id: string; priorRunId: string | null; lifecycle: string; promptVersion: string; contractVersion: string;
   model: string; provider?: string; endpoint?: string; effort: string; diagnostics?: RunDiagnostic[];
+  purpose?: 'evaluation' | 'document_generation'; durationMs?: number | null;
+  stageTimings?: { promptBuildMs: number; modelRunMs: number; normalizationMs: number; persistenceMs: number } | null;
 };
-type GeneratedDocument = { id: string; kind: 'cv' | 'cover_letter'; generatedContent: string; content: string; updatedAt: string };
-type DirectDocument = { kind: 'cv' | 'cover_letter'; content: string };
+const isEvaluationRun = (run: Run) => (run.purpose ?? 'evaluation') === 'evaluation';
 type Evaluation = {
     id: string; posting: string; lifecycle: string; acceptedReport: Report | null; reportRunId?: string | null; createdAt: string;
   snapshots: SourceSnapshot[]; runs: Run[]; documents: GeneratedDocument[];
@@ -65,17 +67,21 @@ type EvaluationHistory = Pick<Evaluation, 'id' | 'lifecycle' | 'createdAt'> & { 
 const defaults: Config = {
   repository: '', workingDirectory: '', careerMaterialPaths: [], dbHost: '127.0.0.1', dbPort: 5432,
   schemaVersion: 2, dbName: 'jobfinder', dbUser: 'jobfinder',
-  decisionProvider: 'jev',
-  decisionEndpoint: 'https://api.typesafe.ai/v1/systemone',
+  decisionProvider: 'gemini',
+  decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
 };
+// Mirror of DEFAULT_DOCUMENT_GENERATOR (setup.rs): the saved configuration omits the default.
+const defaultDocumentGenerator: DocumentGenerator = 'algorithm';
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
+const jevEndpointDefault = 'https://api.typesafe.ai/v1/systemone';
 const layaEndpoint = 'https://api.laya.community/v1/systemone';
 const localEndpointDefault = 'http://127.0.0.1:8080/v1/systemone';
 const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash';
 const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
-  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only for documents.',
+  gemini: 'Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.',
+  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only if you choose it as the document generator.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
   'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
   laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
@@ -84,6 +90,10 @@ const providerPrivacy: Record<string, string> = {
 const clefEndpointFor = (provider?: string) =>
   provider === 'clef-omni' ? clefOmniEndpointTemplate : clefEndpointTemplate;
 const isClefProvider = (provider?: string) => provider === 'clef-flash' || provider === 'clef-omni';
+// Each selectable Provider keeps its own default recipient.
+const providerEndpointDefault = (provider?: string) =>
+  provider === 'local' ? localEndpointDefault : isClefProvider(provider) ? clefEndpointFor(provider)
+  : provider === 'laya' ? layaEndpoint : provider === 'jev' ? jevEndpointDefault : defaults.decisionEndpoint;
 const privacyFor = (provider?: string) =>
   (provider && providerPrivacy[provider]) ?? 'Hosted: selected career text and retrieved saved statements leave the device to the configured Provider.';
 const isCommunityEndpoint = (endpoint?: string) => {
@@ -91,8 +101,7 @@ const isCommunityEndpoint = (endpoint?: string) => {
   catch { return false; }
 };
 
-const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect later for history and documents. Session work is discarded on restart.';
-const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
+const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.';
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
 
@@ -225,15 +234,17 @@ function HistoryApp({ onBack, onSelect, onDeleted, onDeleteBusy, historyRevision
     } finally { setBusy(false); onDeleteBusy(false); }
   }
 
+  const refreshFromEffect = useEffectEvent(() => refresh());
+
   useEffect(() => {
-    void refresh();
+    void refreshFromEffect();
     if (!desktop) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     (async () => {
       try {
         unlisten = await listen(HISTORY_CHANGED_EVENT, () => {
-          void refresh();
+          void refreshFromEffect();
         });
         if (disposed) unlisten();
       } catch { /* event bridge unavailable outside the desktop runtime */
@@ -328,13 +339,15 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         decisionEndpoint: value === previous.decisionProvider ? previous.decisionEndpoint
           : savedConfig?.decisionProvider === value ? savedConfig.decisionEndpoint
           : value === 'local' ? localEndpointDefault
-          : isClefProvider(value) ? clefEndpointFor(value) : defaults.decisionEndpoint }));
+          : providerEndpointDefault(value) }));
     }
   }
 
   async function refresh() {
     await checkDiagnostics();
   }
+
+  const refreshFromEffect = useEffectEvent(() => refresh());
 
   async function notifyHistoryChanged() {
     try {
@@ -355,7 +368,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
         else if (loaded.defaults) setConfig(loaded.defaults);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
-        await refresh();
+        await refreshFromEffect();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
       } finally { setBusy(false); }
@@ -376,7 +389,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       if (decisionKey && config.decisionProvider !== 'local') {
         const secret = decisionKey;
         setDecisionKey('');
-        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'jev', key: secret });
+        const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'gemini', key: secret });
         if (result.status !== 'ready') { setNotice(result.message); return; }
       }
       const result = await invoke<Diagnostic>('save_config', { config });
@@ -471,8 +484,9 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
               <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="6" width="12" height="12" rx="3" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /><rect x="10" y="10" width="4" height="4" rx="1" /></svg></span>Decision engine
             </legend>
-              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'jev'}
+              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'gemini'}
                 onChange={event => pickProvider(event.target.value)}>
+                <option value="gemini">gemini-decision-1 (Google AI Studio)</option>
                 <option value="clef-flash">clef-flash (free-tier hosted)</option>
                 <option value="clef-omni">clef-omni (free-tier hosted, larger)</option>
                 <option value="jev">jev (paid legacy)</option>
@@ -493,11 +507,20 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
               </>}
               {isClefProvider(config.decisionProvider) && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
-              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={config.decisionProvider === 'local' ? localEndpointDefault : isClefProvider(config.decisionProvider) ? clefEndpointFor(config.decisionProvider) : defaults.decisionEndpoint}
+              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={providerEndpointDefault(config.decisionProvider)}
                 autoComplete="off" spellCheck={false}
                 onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
               <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
               <p className="helper setup-security" id="setup-security"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" /><path d="m8.5 12 2.5 2.5 4.5-5" /></svg><span>Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</span></p>
+            </fieldset>
+            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
+              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg></span>Document generator
+            </legend>
+              <label>Default for new documents<span className="setup-select"><select aria-label="Document generator" aria-describedby="generator-privacy" value={config.documentGenerator ?? defaultDocumentGenerator}
+                onChange={event => setConfig({ ...config, documentGenerator: event.target.value as DocumentGenerator })}>
+                {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
+              </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
+              <p className="helper setup-privacy" id="generator-privacy">{generatorPrivacy[config.documentGenerator ?? defaultDocumentGenerator]}</p>
             </fieldset>
             <details className="setup-advanced"><summary>Advanced local settings<span className="helper">Optional</span></summary>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local PostgreSQL</legend>
@@ -536,7 +559,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
             <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
             <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', gemini: 'Gemini Decision 1 (Google AI Studio)', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
               <p>{item.message}</p>
             </li>)}</ul>
             <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
@@ -599,12 +622,20 @@ function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
 
 function RunTechnicalDetails({ run }: { run: Run }) {
   const [expanded, setExpanded] = useState(false);
+  const generation = run.purpose === 'document_generation';
   return <details className="technical-details" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>Technical details</summary>
     {expanded && <>
-      <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? 'jev'}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? 'https://api.typesafe.ai/v1/systemone'}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div></dl>
-      <p className="helper">{privacyFor(run.provider ?? 'jev')}</p>
-      {run.diagnostics?.filter(diagnostic => diagnostic.kind !== 'requirement_filter').map(diagnostic => <div key={diagnostic.position}>
+      <dl className="run-metadata"><div><dt>Provider</dt><dd>{run.provider ?? (generation ? 'unknown' : 'jev')}</dd></div><div><dt>Endpoint</dt><dd>{run.endpoint ?? (generation ? 'unknown' : 'https://api.typesafe.ai/v1/systemone')}</dd></div><div><dt>Model</dt><dd>{run.model}</dd></div><div><dt>Method</dt><dd>{run.effort}</dd></div>
+        <div><dt>Prompt version</dt><dd>{run.promptVersion}</dd></div><div><dt>Contract</dt><dd>{run.contractVersion}</dd></div>
+        {run.durationMs != null && <div><dt>Execution duration</dt><dd>{run.durationMs} ms</dd></div>}
+      </dl>
+      {run.stageTimings && <p className="helper">Prompt {run.stageTimings.promptBuildMs} ms · Model {run.stageTimings.modelRunMs} ms · Validation {run.stageTimings.normalizationMs} ms · Storage {run.stageTimings.persistenceMs} ms</p>}
+      <p className="helper">{!generation ? privacyFor(run.provider ?? 'jev')
+        : run.provider === 'local' ? 'Generated on this device by the built-in algorithm; no career text left the machine.'
+        : 'OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder.'}</p>
+      {/* Both have their own views; the explanation is shown with the document it describes. */}
+      {run.diagnostics?.filter(diagnostic => !['requirement_filter', 'document_explanation'].includes(diagnostic.kind)).map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
       </div>)}
     </>}
@@ -630,26 +661,41 @@ function EvaluationApp() {
   const pendingDiagnostics = useRef<{ version: number; request: Promise<Diagnostic[]> } | null>(null);
   const [evalBusy, setEvalBusy] = useState(false);
   const [evalNotice, setEvalNotice] = useState('');
-  const [documentBusy, setDocumentBusy] = useState(false);
-  const [documentGenerating, setDocumentGenerating] = useState(false);
   const [historyDeleteBusy, setHistoryDeleteBusy] = useState(false);
   const historyDeletion = useRef(false);
   const [historyRevision, setHistoryRevision] = useState(0);
-  const [documentNotice, setDocumentNotice] = useState('');
-  const [replaceKinds, setReplaceKinds] = useState<GeneratedDocument['kind'][]>([]);
-  const [documentDrafts, setDocumentDrafts] = useState<Record<string, string>>({});
-  const [directResult, setDirectResult] = useState<{ posting: string; documents: DirectDocument[] } | null>(null);
-  const [directDrafts, setDirectDrafts] = useState<Record<string, string>>({});
-  const [directRequestPosting, setDirectRequestPosting] = useState('');
-  const [directBusy, setDirectBusy] = useState(false);
-  const [directNotice, setDirectNotice] = useState('');
-  const workBusy = evalBusy || documentBusy || recalculateBusy || historyDeleteBusy || directBusy;
   const desktop = isTauri();
+  const engineReady = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
+  const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
+  const postgresReady = storageReady(diagnostics);
+  const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
+  // OpenCode readiness gates documents only when OpenCode is the chosen generator; the authoring hook applies it.
+  const documentGate = !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
+  const directGate = !desktop ? 'Open the desktop app to tailor documents'
+    : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
+    : !posting.trim() ? 'Paste the job posting above first' : '';
+  const externalWorkBusy = evalBusy || recalculateBusy || historyDeleteBusy;
+  const authoring = useDocumentAuthoring({
+    evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths: savedConfig?.careerMaterialPaths,
+    availability: { saved: documentGate, direct: directGate, desktop, opencodeReady },
+    defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy,
+    onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
+    refreshActivity: async evaluationId => {
+      const version = selectionVersion.current;
+      const loaded = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
+      if (version === selectionVersion.current) {
+        setEvaluation(previous => previous?.id === evaluationId ? { ...previous, runs: loaded.runs } : previous);
+      }
+      await notifyHistoryChanged();
+    },
+    refreshReadiness: refreshDiagnostics,
+  });
+  const workBusy = externalWorkBusy || authoring.busy;
 
   function updateDiagnostics(checks: Diagnostic[]) {
     setDiagnostics(checks);
     if (checks.some(item => item.id === 'opencode' && item.status === 'ready')) {
-      setDocumentNotice(previous => previous === opencodeUnavailableNotice ? '' : previous);
+      authoring.readinessRestored();
     }
     if (storageReady(checks)) {
       setEvaluation(previous => isSessionEvaluation(previous) ? null : previous);
@@ -674,6 +720,8 @@ function EvaluationApp() {
       if (pendingDiagnostics.current?.request === request) pendingDiagnostics.current = null;
     }
   }
+
+  const refreshDiagnosticsFromEffect = useEffectEvent(() => refreshDiagnostics());
 
   function clearExpiredEvaluation(error: unknown) {
     if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'not_found') return false;
@@ -704,8 +752,7 @@ function EvaluationApp() {
   function settingsChanged() {
     selectionVersion.current++;
     setConfirmations({});
-    setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
+    setEvaluation(null); authoring.reset();
     setRunEvents([]);
     setEvalNotice('Settings updated.');
     void loadSavedConfig();
@@ -728,7 +775,7 @@ function EvaluationApp() {
     }
     async function load() {
       await loadSavedConfig();
-      await refreshDiagnostics().catch(() => {});
+      await refreshDiagnosticsFromEffect().catch(() => {});
       setBusy(false);
     }
     void load();
@@ -737,9 +784,9 @@ function EvaluationApp() {
   useEffect(() => {
     if (!desktop || busy || workBusy) return;
     const check = () => {
-      if (document.visibilityState !== 'hidden') void refreshDiagnostics().catch(() => {});
+      if (document.visibilityState !== 'hidden') void refreshDiagnosticsFromEffect().catch(() => {});
     };
-    const retry = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
+    const retry = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -794,13 +841,12 @@ function EvaluationApp() {
 
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
-    setEvaluation(null); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);
-    setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
+    setEvaluation(null); authoring.reset();
     await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
   }
 
-  async function retryEvaluation(priorRun = evaluation?.runs.at(-1)) {
-    if (!evaluation || !priorRun) return;
+  async function retryEvaluation(priorRun = latestEvaluationRun) {
+    if (!evaluation || !priorRun || !isEvaluationRun(priorRun)) return;
     await runEvaluation('retry_evaluation', { evaluation_id: evaluation.id, prior_run_id: priorRun.id });
   }
 
@@ -816,9 +862,6 @@ function EvaluationApp() {
     setConfirmations({});
     setEvalBusy(true);
     setRunEvents([]);
-    setDocumentDrafts({});
-    setDocumentNotice('');
-    setReplaceKinds([]);
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
       const selected = await invoke<Evaluation>('load_evaluation', { evaluation_id: evaluationId });
@@ -874,164 +917,13 @@ function EvaluationApp() {
     </div>;
   }
 
-  const documentName = (kind: GeneratedDocument['kind']) => kind === 'cv' ? 'CV' : 'cover letter';
-
-  async function generateDocuments(kinds: GeneratedDocument['kind'][], replaceExisting = false) {
-    if (!evaluation) return;
-    setDocumentBusy(true);
-    setDocumentGenerating(true);
-    setDocumentNotice(replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
-    try {
-      const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation.id, kinds, replaceExisting } });      setEvaluation(previous => previous?.id === evaluation.id ? {
-        ...previous,
-        documents: [...previous.documents.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents],
-      } : previous);
-      setDocumentDrafts(previous => {
-        const remaining = { ...previous };
-        documents.forEach(document => delete remaining[document.id]);
-        return remaining;
-      });
-      setReplaceKinds([]);
-      setDocumentNotice('Generated Documents saved. Original generated versions are retained with each editable document.');
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
-        setReplaceKinds([]);
-        setDocumentNotice(opencodeUnavailableNotice);
-        void refreshDiagnostics().catch(() => {});
-      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'provider_error') {
-        setReplaceKinds([]);
-        setDocumentNotice('The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry; existing documents and edits are preserved.');
-        void refreshDiagnostics().catch(() => {});
-      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
-        setReplaceKinds([]);
-        setDocumentNotice('Document generation cancelled. Existing content remains unchanged.');
-      } else if (!replaceExisting) {
-        setReplaceKinds(kinds);
-        setDocumentNotice('Existing generated content is protected. Choose Replace only to explicitly replace saved edits.');
-      } else setDocumentNotice('Generated Documents could not be replaced. Existing content remains unchanged.');
-    } finally { setDocumentBusy(false); setDocumentGenerating(false); }
-  }
-
-  async function cancelDocuments() {
-    setDocumentNotice('Cancelling document generation...');
-    try { await invoke('cancel_active_evaluation'); }
-    catch { setDocumentNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
-  }
-
-  async function generateDirectDocuments(kinds: DirectDocument['kind'][]) {
-    if (!savedConfig || !posting.trim() || directBusy) return;
-    setDirectBusy(true);
-    setDirectRequestPosting(posting);
-    setDirectNotice('Tailoring documents from the posting and your career materials...');
-    try {
-      const documents = await invoke<DirectDocument[]>('generate_documents_direct', {
-        request: { posting, paths: savedConfig.careerMaterialPaths, kinds },
-      });
-      setDirectResult({ posting, documents });
-      setDirectDrafts({});
-      setDirectNotice('Tailored drafts ready. They are not saved; copy or print them now. Run an Evaluation to save versioned documents.');
-    } catch (error) {
-      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'opencode_unavailable') {
-        setDirectNotice(opencodeUnavailableNotice);
-        void refreshDiagnostics().catch(() => {});
-      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'provider_error') {
-        setDirectNotice('The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry.');
-        void refreshDiagnostics().catch(() => {});
-      } else if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'cancelled') {
-        setDirectNotice('Document tailoring cancelled. No drafts were created.');
-      } else {
-        setDirectNotice('Tailored documents could not be generated. Check OpenCode readiness and the source boundary in Settings, then retry.');
-      }
-    } finally { setDirectBusy(false); }
-  }
-
-  async function cancelDirectDocuments() {
-    setDirectNotice('Cancelling document tailoring...');
-    try { await invoke('cancel_active_evaluation'); }
-    catch { setDirectNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
-  }
-
-  async function copyDirectDocument(document: DirectDocument) {
-    try {
-      await navigator.clipboard.writeText(directDrafts[document.kind] ?? document.content);
-      setDirectNotice(`${documentName(document.kind)} copied.`);
-    } catch { setDirectNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
-  }
-
-  async function saveDocument(document: GeneratedDocument) {
-    if (!evaluation) return;
-    const content = documentDrafts[document.id] ?? document.content;
-    setDocumentBusy(true);
-    try {
-      const saved = await invoke<GeneratedDocument>('save_generated_document', { evaluationId: evaluation.id, documentId: document.id, content });
-      setEvaluation(previous => previous?.id === evaluation.id ? { ...previous, documents: previous.documents.map(item => item.id === saved.id ? saved : item) } : previous);
-      setDocumentDrafts(previous => { const { [document.id]: _, ...remaining } = previous; return remaining; });
-      setDocumentNotice(`${documentName(document.kind)} edits saved.`);
-    } catch { setDocumentNotice(`${documentName(document.kind)} edits could not be saved. The local draft remains available.`); }
-    finally { setDocumentBusy(false); }
-  }
-
-  async function copyDocument(document: GeneratedDocument) {
-    try {
-      await navigator.clipboard.writeText(documentDrafts[document.id] ?? document.content);
-      setDocumentNotice(`${documentName(document.kind)} copied.`);
-    } catch { setDocumentNotice(`${documentName(document.kind)} could not be copied. Select the text and copy it manually.`); }
-  }
-
-  function printCv() {
-    try {
-      window.print();
-      setDocumentNotice('Choose Microsoft Print to PDF in the print dialog to save your CV. Unsaved edits are included; use Save CV to keep them in jobFinder.');
-    } catch {
-      setDocumentNotice('The print dialog could not open. Your CV is still available; try Print / Save as PDF again.');
-    }
-  }
-
-  function printDirectCv() {
-    try {
-      window.print();
-      setDirectNotice('Choose Microsoft Print to PDF in the print dialog to save your CV. These drafts are not saved in jobFinder; copy or print them now.');
-    } catch {
-      setDirectNotice('The print dialog could not open. Your tailored CV is still available; try Print / Save as PDF again.');
-    }
-  }
-
-   const engineReady = diagnostics.some(item => ['jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
-   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
-   const billingSwitch = diagnostics.find(item => ['jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
+   const billingSwitch = diagnostics.find(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
-   const postgresReady = storageReady(diagnostics);
-   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
-   const documentGate = !diagnostics.some(item => item.id === 'opencode' && item.status === 'ready') ? 'Connect OpenCode to generate documents'
-     : !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
    const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
-   const directGate = !desktop ? 'Open the desktop app to tailor documents'
-    : !opencodeReady ? 'Connect OpenCode to tailor documents'
-    : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
-    : !posting.trim() ? 'Paste the job posting above first' : '';
-  const directDocuments = <section className="generated-documents direct-documents" aria-label="Tailored documents"><h3>Tailor a CV / cover letter — no evaluation needed</h3>
-      {directGate && <p className="helper" id="direct-document-gate">{directGate}.</p>}
-      <div className="actions" title={directGate}>
-        <button type="button" aria-describedby={directGate ? 'direct-document-gate' : undefined} title={directGate} onClick={() => void generateDirectDocuments(['cv'])} disabled={!!directGate || workBusy}>Generate tailored CV</button>
-        <button type="button" title={directGate} onClick={() => void generateDirectDocuments(['cover_letter'])} disabled={!!directGate || workBusy}>Generate tailored cover letter</button>
-        <button type="button" title={directGate} onClick={() => void generateDirectDocuments(['cv', 'cover_letter'])} disabled={!!directGate || workBusy}>Generate tailored both</button>
-        {directBusy && <button type="button" onClick={() => void cancelDirectDocuments()} disabled={!desktop}>Cancel tailoring</button>}
-      </div>
-      {directRequestPosting === posting && directNotice && <p className="helper" role="status">{directNotice}</p>}
-      {directResult?.posting === posting && directResult.documents.map(document => {
-        const draft = directDrafts[document.kind] ?? document.content;
-        const label = documentName(document.kind);
-        return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.kind}><div><label>{label}<textarea aria-label={`Tailored ${label}`} value={draft} onChange={event => setDirectDrafts(previous => ({ ...previous, [document.kind]: event.target.value }))} /></label>
-          <div className="actions"><button type="button" onClick={() => void copyDirectDocument(document)}>Copy {label}</button>
-            {document.kind === 'cv' && <button type="button" className="primary" onClick={printDirectCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div></div>
-          {document.kind === 'cv' && <CvPreview markdown={draft} />}
-        </section>;
-      })}
-    </section>;
-  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId) ?? evaluation?.runs.at(-1);
+  const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);
+  const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run));
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
-  const cv = evaluation?.documents.find(document => document.kind === 'cv');
 
   const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
   if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
@@ -1042,7 +934,7 @@ function EvaluationApp() {
       setHistoryRevision(previous => previous + 1);
       if (selectedVersion !== selectionVersion.current || !evaluation || isSessionEvaluation(evaluation) || (id !== null && evaluation.id !== id)) return;
       selectionVersion.current++;
-      setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]); setRunEvents([]);
+      setEvaluation(null); setConfirmations({}); authoring.reset('saved'); setRunEvents([]);
       setEvalNotice('The selected Evaluation was deleted.');
     }}
     onSelect={evaluationId => { if (!workBusy) { setPage('evaluation'); void selectEvaluation(evaluationId); } }} />;
@@ -1053,10 +945,11 @@ function EvaluationApp() {
        </details>
       {evaluation.runs.length ? <details aria-label="Run history"><summary>Evaluation activity ({evaluation.runs.length} {evaluation.runs.length === 1 ? 'Run' : 'Runs'})</summary><ul className="run-history">{[...evaluation.runs].reverse().map(run => <li className="run-card" key={run.id}>
          <div className="diagnostic-heading"><h4>Run {run.id}</h4><span className={`status ${run.lifecycle === 'completed' ? 'ready' : run.lifecycle === 'failed' ? 'invalid' : 'pending'}`}>{run.lifecycle}</span></div>
-         {run.priorRunId && <p className="helper">{run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
+         <p className="helper">{run.purpose === 'document_generation' ? 'Document generation' : 'Evaluation'}</p>
+         {run.priorRunId && <p className="helper">{run.purpose === 'document_generation' ? 'uses report from' : run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
          {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
          <RunTechnicalDetails run={run} />
-         <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>
+         {isEvaluationRun(run) && <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>}
       </li>)}</ul></details> : null}</div>;
 
   const workspace = <div className="legacy-content">
@@ -1069,11 +962,11 @@ function EvaluationApp() {
           {billingNotice}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
            {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here" disabled={workBusy}
-            autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} />
+            autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} onBlur={authoring.suggestCompany} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
             {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
-            {!evalBusy && evaluation?.runs.length ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
+            {!evalBusy && latestEvaluationRun ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
           </div>
             {evalBusy && evaluation?.acceptedReport && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
             {evalBusy && evaluation?.acceptedReport && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
@@ -1081,30 +974,9 @@ function EvaluationApp() {
          {evaluation?.acceptedReport && <section>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
              <ul className="source-list">{evaluation.acceptedReport.sources.map(source => <li key={source.url}><a href={source.url}>{source.title}</a></li>)}</ul></div>}
-            {!pdfPrototype && (evaluation.posting !== posting ? directDocuments : <section className="generated-documents" aria-label="Generated documents"><h3>Generated documents</h3>
-              <p className="helper">OpenCode is required only for documents. Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>
-              {documentGate && <p className="helper" id="document-gate">{documentGate}. The accepted report and Confirmations remain available.</p>}
-              <div className="actions" title={documentGate}><button type="button" aria-describedby={documentGate ? 'document-gate' : undefined} title={documentGate} onClick={() => void generateDocuments(['cv'])} disabled={!!documentGate || !desktop || workBusy}>Generate CV</button>
-                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cover_letter'])} disabled={!!documentGate || !desktop || workBusy}>Generate cover letter</button>
-                <button type="button" title={documentGate} onClick={() => void generateDocuments(['cv', 'cover_letter'])} disabled={!!documentGate || !desktop || workBusy}>Generate both</button>
-                {documentGenerating && <button type="button" onClick={() => void cancelDocuments()} disabled={!desktop}>Cancel generation</button>}</div>
-             {replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{documentNotice}</p>
-                <button type="button" title={documentGate} onClick={() => void generateDocuments(replaceKinds, true)} disabled={!!documentGate || !desktop || workBusy}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
-             {documentNotice && replaceKinds.length === 0 && <p className="helper" role="status">{documentNotice}</p>}
-             {evaluation.documents.map(document => {
-               const draft = documentDrafts[document.id] ?? document.content;
-               const editing = document.id in documentDrafts;
-               const label = documentName(document.kind);
-                 return <section className={`generated-document${document.kind === 'cv' ? ' cv-workspace' : ''}`} key={document.id}><div><label>{label}<textarea aria-label={label} value={draft} onChange={event => setDocumentDrafts(previous => ({ ...previous, [document.id]: event.target.value }))} /></label>
-                    <div className="actions"><button type="button" onClick={() => void saveDocument(document)} disabled={!desktop || workBusy || !editing}>Save {label}</button>
-                                         <button type="button" onClick={() => void copyDocument(document)}>Copy {label}</button>
-                     {document.kind === 'cv' && <button type="button" className="primary" onClick={printCv} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>}</div></div>
-                  {document.kind === 'cv' && <CvPreview markdown={draft} />}
-                </section>;
-             })}
-            </section>)}
+             {!pdfPrototype && authoring.workspace}
           </section>}
-          {pdfPrototype && PrototypeGeneratedCv && <Suspense fallback={<p>Loading PDF prototype...</p>}><PrototypeGeneratedCv key={evaluation?.id ?? 'sample'} sourceMarkdown={cv ? documentDrafts[cv.id] ?? cv.content : undefined} /></Suspense>}
+          {pdfPrototype && PrototypeGeneratedCv && <Suspense fallback={<p>Loading PDF prototype...</p>}><PrototypeGeneratedCv key={evaluation?.id ?? 'sample'} sourceMarkdown={authoring.cvMarkdown} /></Suspense>}
       </section>
   </div>;
 
@@ -1112,8 +984,7 @@ function EvaluationApp() {
     if (screen === 'start') {
       if (workBusy) return;
       selectionVersion.current++;
-      setEvaluation(null); setConfirmations({}); setDocumentDrafts({}); setDocumentNotice(''); setReplaceKinds([]);       setRunEvents([]); setPosting('');
-      setDirectResult(null); setDirectDrafts({}); setDirectNotice('');
+      setEvaluation(null); setConfirmations({}); authoring.reset(); setRunEvents([]); setPosting('');
       setEvalNotice('');
     } else if (screen !== 'index') setReportScreen(screen);
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
@@ -1134,7 +1005,7 @@ function EvaluationApp() {
       </>}>
       <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
       {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}{tools}
-    </ReportView> : <StartView posting={posting} onPosting={setPosting} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
+    </ReportView> : <StartView posting={posting} onPosting={setPosting} onPostingBlur={authoring.suggestCompany} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
       onCancel={() => void cancelEvaluation()} canCancel={desktop}
       runInfo={evalBusy ? <>
         <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>
@@ -1148,10 +1019,10 @@ function EvaluationApp() {
         {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
         {billingNotice}
         {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        {!evalBusy && evaluation?.runs.length ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
+        {!evalBusy && latestEvaluationRun ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
         {evaluationContext}
       </div>}
-      <div className="legacy-content">{directDocuments}</div>
+      <div className="legacy-content">{authoring.workspace}</div>
     </StartView>}
   </DesignShell>;
 }
