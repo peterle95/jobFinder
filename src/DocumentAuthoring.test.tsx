@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
-import { useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
+import { looksGerman, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const paths = ['C:\\disposable\\cv.md'];
@@ -818,6 +818,56 @@ test('posting text without a phrase is shown read-only, and a German section not
   expect(screen.queryByText(/No company description was found/)).toBeNull();
   expect(field('What the company does').value).toBe('');
   expect(field('What the company does').disabled).toBe(false);
+});
+
+test.each([
+  ['Softwareentwickler – KI / Automationen / interne Tools', true],
+  ['Softwareentwickler (m/w/d)', true],
+  ['Fachinformatiker für Anwendungsentwicklung', true],
+  ['Projektleiter IT', true],
+  ['Werkstudent Data Science', true],
+  ['entwickelt Software für Gebäudedienstleister', true],
+  ['Data Engineer (m/w/d)', true],
+  ['Software Developer', false],
+  ['Data Engineer – AI and Automation', false],
+  ['Senior Engineer (Remote)', false],
+  ['builds analytics for retailers', false],
+  ['Product Manager', false],
+  ['', false],
+])('looksGerman(%j) is %s', (value, expected) => {
+  expect(looksGerman(value)).toBe(expected);
+});
+
+const germanHint = 'This looks German. The built-in letter is English only, so edit it to English before generating.';
+test('a German-looking role or company phrase shows an advisory hint that never blocks the letter', async () => {
+  mockCompany([{ ...contoso, name: 'InnoSolv GmbH', role: 'Softwareentwickler – KI / Automationen / interne Tools', germanSection: true }]);
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('Role').value).toBe('Softwareentwickler – KI / Automationen / interne Tools'));
+  const hint = screen.getByText(germanHint);
+  expect(hint.id).toBe('company-role-german');
+  expect(field('Role').getAttribute('aria-describedby')).toBe('company-role-german');
+  expect(field('Role').getAttribute('aria-invalid')).toBe('false');
+  // The Company field never shows it: "GmbH" is part of the name.
+  expect(field('Company').getAttribute('aria-describedby')).toBeNull();
+  const letter = screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement;
+  expect(letter.disabled).toBe(false);
+  fireEvent.change(field('Role'), { target: { value: 'Software Developer' } });
+  expect(screen.queryByText(germanHint)).toBeNull();
+  expect(field('Role').getAttribute('aria-describedby')).toBeNull();
+
+  // The company phrase gets its own hint, next to any error.
+  fireEvent.change(field('What the company does'), { target: { value: 'entwickelt Software für Gebäudedienstleister' } });
+  expect(screen.getByText(germanHint).id).toBe('company-focus-german');
+  expect(field('What the company does').getAttribute('aria-describedby')).toBe('company-focus-german');
+  expect(letter.disabled).toBe(false);
+  fireEvent.change(field('What the company does'), { target: { value: 'we build Software für Gebäude' } });
+  expect(field('What the company does').getAttribute('aria-describedby')).toBe('company-focus-error company-focus-german');
+  // Back to the suggested phrase, so its source is the posting again.
+  fireEvent.change(field('What the company does'), { target: { value: 'builds analytics for retailers' } });
+  expect(screen.queryByText(germanHint)).toBeNull();
+  fireEvent.click(letter);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm',
+    company: { name: 'InnoSolv GmbH', role: 'Software Developer', focus: 'builds analytics for retailers', source: 'posting' } } }));
 });
 
 test('invalid company details show fixed messages and block only cover letters', async () => {
