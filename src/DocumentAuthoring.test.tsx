@@ -874,4 +874,143 @@ test('without native calls the fields stay usable and no suggestion is requested
   fireEvent.change(field('What the company does'), { target: { value: 'builds analytics' } });
   expect(screen.getByText('The letter will say: Contoso builds analytics.')).toBeTruthy();
   expect(suggestionCalls()).toEqual([]);
+  fireEvent.change(field('Company website'), { target: { value: 'contoso.com' } });
+  expect((screen.getByRole('button', { name: 'Fetch description from contoso.com' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+// Website lookup (plan step 14): only on a click that names the host; the result is an editable suggestion.
+const contosoSite = { name: 'Contoso Health', focus: 'builds clinic software', sourceText: 'Contoso Health builds clinic software for hospitals.', sourceUrl: 'https://www.contoso-health.com/about' };
+function mockWebsite(suggestion: Record<string, unknown>, lookup: (url: string) => Promise<unknown>) {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'suggest_company_context') return suggestion;
+    if (command === 'fetch_company_description') return lookup((args as { url: string }).url);
+    if (command === 'generate_documents') return [savedLetter];
+    if (command === 'generate_documents_direct') return directResult([{ kind: 'cover_letter', content: savedLetter.content }]);
+    if (command === 'cancel_active_evaluation') return undefined;
+    throw new Error('Unexpected command');
+  });
+}
+const lookups = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'fetch_company_description');
+const fetchButton = (host?: string) => screen.getByRole('button', { name: host ? `Fetch description from ${host}` : 'Fetch description from the website' }) as HTMLButtonElement;
+
+test.each(['saved', 'direct'] as const)('%s authoring fetches a website only on a click and sends its description as a website source', async origin => {
+  mockWebsite({ ...contoso, name: '', focus: '', sourceText: '', websiteCandidates: ['contoso-health.com', 'contoso.com'] }, async () => contosoSite);
+  render(<AuthoringDesk saved={origin === 'saved'} />);
+  if (origin === 'direct') fireEvent.click(screen.getByRole('button', { name: 'Leave posting field' }));
+  await waitFor(() => expect(field('Role').value).toBe('Data Engineer'));
+  expect(fetchButton().disabled).toBe(true);
+  // Choosing a candidate, typing, pasting and leaving the field never start a lookup.
+  const links = screen.getByRole('group', { name: 'Links in the posting' });
+  fireEvent.click(within(links).getByRole('button', { name: 'contoso.com' }));
+  expect(field('Company website').value).toBe('contoso.com');
+  fireEvent.change(field('Company website'), { target: { value: 'https://intranet' } });
+  fireEvent.paste(field('Company website'));
+  fireEvent.blur(field('Company website'));
+  expect(fetchButton('intranet').disabled).toBe(false);
+  fireEvent.click(within(links).getByRole('button', { name: 'contoso-health.com' }));
+  expect(screen.getByText('jobFinder requests the public page at contoso-health.com. No career text and no posting text is sent.')).toBeTruthy();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(lookups()).toEqual([]);
+
+  fireEvent.click(fetchButton('contoso-health.com'));
+  await waitFor(() => expect(field('What the company does').value).toBe('builds clinic software'));
+  expect(lookups()).toEqual([['fetch_company_description', { url: 'contoso-health.com' }]]);
+  expect(field('Company').value).toBe('Contoso Health');
+  expect(screen.getByText('From www.contoso-health.com:')).toBeTruthy();
+  expect(screen.getByText(contosoSite.sourceText).tagName).toBe('BLOCKQUOTE');
+  expect(screen.getByText('The letter will say: Contoso Health builds clinic software.')).toBeTruthy();
+
+  const command = origin === 'saved' ? 'generate_documents' : 'generate_documents_direct';
+  const request = (company: object) => origin === 'saved'
+    ? { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm', company } }
+    : { request: { posting: 'Rust engineer', paths, kinds: ['cover_letter'], generator: 'algorithm', company } };
+  const letter = screen.getByRole('button', { name: origin === 'saved' ? 'Generate cover letter' : 'Generate tailored cover letter' }) as HTMLButtonElement;
+  fireEvent.click(letter);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(
+    { name: 'Contoso Health', role: 'Data Engineer', focus: 'builds clinic software', source: 'website', sourceUrl: contosoSite.sourceUrl })));
+  await waitFor(() => expect(letter.disabled).toBe(false));
+  // Once the user rewords the phrase it is theirs, and no address is sent with it.
+  fireEvent.change(field('What the company does'), { target: { value: 'builds software for clinics' } });
+  fireEvent.click(letter);
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(
+    { name: 'Contoso Health', role: 'Data Engineer', focus: 'builds software for clinics', source: 'user' })));
+  expect(lookups()).toHaveLength(1);
+});
+
+test('a website result never overwrites a typed company or an edited phrase', async () => {
+  mockWebsite(contoso, async () => contosoSite);
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  fireEvent.change(field('What the company does'), { target: { value: 'runs data platforms for shops' } });
+  fireEvent.change(field('Company website'), { target: { value: ' https://www.contoso-health.com/ ' } });
+  fireEvent.click(fetchButton('www.contoso-health.com'));
+  await screen.findByText('From www.contoso-health.com:');
+  expect(lookups()).toEqual([['fetch_company_description', { url: 'https://www.contoso-health.com/' }]]);
+  expect(field('Company').value).toBe('Contoso');
+  expect(field('What the company does').value).toBe('runs data platforms for shops');
+  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false,
+    generator: 'algorithm', company: { name: 'Contoso', role: 'Data Engineer', focus: 'runs data platforms for shops', source: 'user' } } }));
+});
+
+test('a phrase filled from the posting but not edited takes the website phrase', async () => {
+  mockWebsite(contoso, async () => ({ ...contosoSite, name: null }));
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('What the company does').value).toBe('builds analytics for retailers'));
+  fireEvent.change(field('Company website'), { target: { value: 'contoso-health.com' } });
+  fireEvent.click(fetchButton('contoso-health.com'));
+  await waitFor(() => expect(field('What the company does').value).toBe('builds clinic software'));
+  expect(field('Company').value).toBe('Contoso');
+});
+
+test('each website failure shows its fixed message and leaves the company details editable', async () => {
+  let failure: unknown;
+  mockWebsite(contoso, async () => { throw failure; });
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  fireEvent.change(field('Role'), { target: { value: 'Platform Lead' } });
+  fireEvent.change(field('Company website'), { target: { value: 'https://192.168.1.1' } });
+  for (const [error, message] of [
+    [{ code: 'company_url_invalid', message: 'SECRET' }, 'Enter a public https address such as https://example.com.'],
+    [{ code: 'company_url_refused', message: 'SECRET' }, 'jobFinder only fetches public websites over HTTPS. Type the company description instead.'],
+    [{ code: 'company_site_unreachable', message: 'SECRET' }, 'The company website could not be reached. Type the company description instead.'],
+    [{ code: 'company_site_unavailable', message: 'SECRET' }, 'The company website did not return a page jobFinder can read. Type the company description instead.'],
+    [{ code: 'company_site_empty', message: 'SECRET' }, 'The page did not contain a company description. Type one instead.'],
+    [{ code: 'conflict', message: 'SECRET' }, 'Other work is running. Wait for it to finish, then look up the website again.'],
+    [new Error('SECRET'), 'The company website could not be reached. Type the company description instead.'],
+  ] as const) {
+    failure = error;
+    fireEvent.click(fetchButton('192.168.1.1'));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(message));
+    await waitFor(() => expect(fetchButton('192.168.1.1').disabled).toBe(false));
+    expect(document.body.textContent).not.toContain('SECRET');
+    expect(field('Company').value).toBe('Contoso');
+    expect(field('Role').value).toBe('Platform Lead');
+    expect(field('What the company does').value).toBe('builds analytics for retailers');
+    expect(field('What the company does').disabled).toBe(false);
+    expect(screen.queryByText(/^From 192/)).toBeNull();
+  }
+  expect(lookups()).toHaveLength(7);
+});
+
+test('a running website lookup keeps the panel busy and can be cancelled', async () => {
+  let reject!: (error: unknown) => void;
+  mockWebsite(contoso, () => new Promise((_, failed) => { reject = failed; }));
+  render(<AuthoringDesk saved />);
+  await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  fireEvent.change(field('Company website'), { target: { value: 'contoso.com' } });
+  fireEvent.click(fetchButton('contoso.com'));
+  expect((await screen.findByRole('status')).textContent).toBe('Requesting the public page at contoso.com...');
+  expect(field('Company').disabled).toBe(true);
+  expect(field('Company website').disabled).toBe(true);
+  expect(fetchButton('contoso.com').disabled).toBe(true);
+  expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Cancel generation' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel website lookup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation'));
+  await act(async () => reject({ code: 'cancelled', message: 'The website lookup was cancelled.' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The website lookup was cancelled.');
+  expect(field('Company').disabled).toBe(false);
+  expect(field('Company').value).toBe('Contoso');
+  expect(screen.queryByRole('button', { name: 'Cancel website lookup' })).toBeNull();
 });

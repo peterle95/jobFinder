@@ -19,7 +19,7 @@ type DirectResult = DirectDocument & { explanation?: unknown };
 type AuthoringRun = { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] };
 type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[]; runs?: AuthoringRun[] };
 type Origin = 'saved' | 'direct';
-type Pending = { contextKey: string; version: number; action: 'generate' | 'save' };
+type Pending = { contextKey: string; version: number; action: 'generate' | 'save' | 'website' };
 type Options = {
   evaluation: AuthoringEvaluation | null;
   posting: string;
@@ -41,11 +41,13 @@ const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover lette
 // Company details the user confirms for one cover letter (ADR 0011). They live
 // only in this hook and in the generation request; native validation is authoritative.
 type CompanyField = 'name' | 'role' | 'focus';
-type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean };
-type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion };
-type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'user' };
+type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean; websiteCandidates: string[] };
+// What one website lookup returned; it is used once, for this authoring context only.
+type WebsiteResult = { focus: string; sourceText: string; sourceUrl: string; host: string };
+type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion; website: string; websiteResult?: WebsiteResult; websiteMessage?: string };
+type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'website' | 'user'; sourceUrl?: string };
 const companyFields: CompanyField[] = ['name', 'role', 'focus'];
-const emptyCompany: CompanyDetails = { values: { name: '', role: '', focus: '' }, edited: [] };
+const emptyCompany: CompanyDetails = { values: { name: '', role: '', focus: '' }, edited: [], website: '' };
 const companyLimits: Record<CompanyField, number> = { name: 120, role: 120, focus: 200 };
 const plainLine = 'in one plain line that starts with a letter or digit, without < > [ ] | * ` _ ~ \\ or character references such as &amp;';
 const companyErrors: Record<CompanyField, string> = {
@@ -57,8 +59,26 @@ const noCompanyDescription = 'No company description was found in the posting. T
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 function parseSuggestion(value: unknown): CompanySuggestion {
   const record: Record<string, unknown> = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true };
+  const candidates = Array.isArray(record.websiteCandidates) ? record.websiteCandidates.map(text).filter(Boolean) : [];
+  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true, websiteCandidates: candidates };
 }
+// The host the lookup button names. Native validation decides whether it may be fetched.
+function websiteHost(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2048) return '';
+  try { return new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`).hostname.replace(/\.$/, ''); }
+  catch { return ''; }
+}
+// Fixed native messages of fetch_company_description (company_site.rs).
+const websiteErrors: Record<string, string> = {
+  company_url_invalid: 'Enter a public https address such as https://example.com.',
+  company_url_refused: 'jobFinder only fetches public websites over HTTPS. Type the company description instead.',
+  company_site_unreachable: 'The company website could not be reached. Type the company description instead.',
+  company_site_unavailable: 'The company website did not return a page jobFinder can read. Type the company description instead.',
+  company_site_empty: 'The page did not contain a company description. Type one instead.',
+  cancelled: 'The website lookup was cancelled.',
+  conflict: 'Other work is running. Wait for it to finish, then look up the website again.',
+};
 // The same normalisation as storage::validate_company_context.
 const normalised = (field: CompanyField, value: string) => {
   const trimmed = value.trim();
@@ -130,14 +150,20 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     if (role) payload.role = role;
     if (companyFocus) {
       payload.focus = companyFocus;
-      payload.source = companyFocus === company.suggestion?.focus ? 'posting' : 'user';
+      const site = company.websiteResult;
+      if (site?.focus && companyFocus === normalised('focus', site.focus)) {
+        payload.source = 'website';
+        payload.sourceUrl = site.sourceUrl;
+      } else payload.source = companyFocus === company.suggestion?.focus ? 'posting' : 'user';
     }
     return Object.keys(payload).length ? payload : undefined;
   };
-  const setCompanyField = (field: CompanyField, value: string) => setCompanies(previous => {
-    const current = previous[contextKey] ?? emptyCompany;
-    return { ...previous, [contextKey]: { ...current, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] } };
-  });
+  const updateCompany = (key: string, update: (current: CompanyDetails) => CompanyDetails) =>
+    setCompanies(previous => ({ ...previous, [key]: update(previous[key] ?? emptyCompany) }));
+  const setCompanyField = (field: CompanyField, value: string) => updateCompany(contextKey, current =>
+    ({ ...current, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] }));
+  const website = company.website;
+  const host = websiteHost(website);
 
   // Prefill from the posting. A suggestion never overwrites a field the user edited,
   // and nothing is requested where native calls are unavailable.
@@ -160,6 +186,38 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const suggestForSavedEvaluation = useEffectEvent(() => void suggestCompany());
   const savedContext = origin === 'saved' ? contextKey : null;
   useEffect(() => { if (savedContext) suggestForSavedEvaluation(); }, [savedContext, version, availability.desktop]);
+
+  // The only way a website is requested: the user presses the button that names its host.
+  // Only the address is sent. The result is an editable suggestion like the posting's.
+  async function lookUpWebsite() {
+    const key = contextKey;
+    const requested = host;
+    if (!availability.desktop || !requested || workBusy) return;
+    const request = begin('website');
+    if (!request) return;
+    updateCompany(key, current => ({ ...current, websiteMessage: undefined }));
+    try {
+      const value: unknown = await invoke('fetch_company_description', { url: website.trim() });
+      if (!isResetVersionCurrent()) return;
+      const record: Record<string, unknown> = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+      const sourceUrl = text(record.sourceUrl);
+      let shownHost = requested;
+      try { shownHost = new URL(sourceUrl).hostname || requested; } catch { /* keep the requested host */ }
+      const result: WebsiteResult = { focus: text(record.focus), sourceText: text(record.sourceText), sourceUrl, host: shownHost };
+      const name = text(record.name);
+      updateCompany(key, current => {
+        const values = { ...current.values };
+        if (!values.name.trim() && name) values.name = name;
+        if (!current.edited.includes('focus') && result.focus) values.focus = result.focus;
+        return { ...current, values, websiteResult: result };
+      });
+    } catch (error) {
+      if (!isResetVersionCurrent()) return;
+      const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+      const message = (typeof code === 'string' ? websiteErrors[code] : undefined) ?? websiteErrors.company_site_unreachable;
+      updateCompany(key, current => ({ ...current, websiteMessage: message }));
+    } finally { finish(request); }
+  }
 
   function begin(action: Pending['action']) {
     if (activeRequest.current || blocked) return null;
@@ -278,10 +336,16 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
 
   async function cancel() {
     const request = activeRequest.current;
-    if (!request || request.action !== 'generate' || request.contextKey !== contextKey || request.version !== version) return;
-    setNotice(origin === 'saved' ? 'Cancelling document generation...' : 'Cancelling document tailoring...');
+    if (!request || request.action === 'save' || request.contextKey !== contextKey || request.version !== version) return;
+    const lookup = request.action === 'website';
+    const failed = 'Cancellation could not be requested. Wait for the current terminal outcome, then retry.';
+    if (!lookup) setNotice(origin === 'saved' ? 'Cancelling document generation...' : 'Cancelling document tailoring...');
     try { await invoke('cancel_active_evaluation'); }
-    catch { if (activeRequest.current === request) setNotice('Cancellation could not be requested. Wait for the current terminal outcome, then retry.'); }
+    catch {
+      if (activeRequest.current !== request) return;
+      if (lookup) updateCompany(request.contextKey, current => ({ ...current, websiteMessage: failed }));
+      else setNotice(failed);
+    }
   }
 
   async function save(document: GeneratedDocument) {
@@ -330,6 +394,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const companyId = origin === 'saved' ? 'company' : 'direct-company';
   const companyInvalid = companyProblems.length > 0;
   const suggestion = company.suggestion;
+  const websiteResult = company.websiteResult;
+  const candidates = suggestion?.websiteCandidates ?? [];
+  const lookingUp = pending?.contextKey === contextKey && pending.version === version && pending.action === 'website';
   const companyFieldset = <fieldset className="company-details">
     <legend>Company details for the cover letter</legend>
     <p className="helper">Suggested from the posting; edit anything that is wrong. Generating a cover letter uses these values for that letter only. They are not saved in your settings.</p>
@@ -350,7 +417,22 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     {!companyFocus && (suggestion?.sourceText
       ? <div className="company-source"><p className="helper">From the posting:</p><blockquote>{suggestion.sourceText}</blockquote></div>
       : suggestion && <p className="helper">{noCompanyDescription}</p>)}
+    {websiteResult?.sourceText && <div className="company-source"><p className="helper">From {websiteResult.host}:</p><blockquote>{websiteResult.sourceText}</blockquote></div>}
     <div className="actions"><button type="button" onClick={() => void suggestCompany(true)} disabled={!availability.desktop || !posting.trim() || workBusy}>Fill from posting</button></div>
+    <div className="company-website">
+      <label>Company website<input value={website} disabled={workBusy} inputMode="url" placeholder="https://example.com"
+        aria-describedby={host ? `${companyId}-website-hint` : undefined} onChange={event => updateCompany(contextKey, current => ({ ...current, website: event.target.value }))} /></label>
+      {candidates.length > 0 && <div className="company-candidates" role="group" aria-label="Links in the posting"><span className="helper">Links in the posting:</span>
+        {candidates.map(candidate => <button type="button" key={candidate} disabled={workBusy}
+          onClick={() => updateCompany(contextKey, current => ({ ...current, website: candidate }))}>{candidate}</button>)}</div>}
+      {host && <p className="helper" id={`${companyId}-website-hint`}>jobFinder requests the public page at {host}. No career text and no posting text is sent.</p>}
+      <div className="actions">
+        <button type="button" onClick={() => void lookUpWebsite()} disabled={!availability.desktop || !host || workBusy}>{host ? `Fetch description from ${host}` : 'Fetch description from the website'}</button>
+        {lookingUp && <button type="button" onClick={() => void cancel()} disabled={!availability.desktop}>Cancel website lookup</button>}
+      </div>
+      {lookingUp && <p className="helper" role="status">Requesting the public page at {host}...</p>}
+      {company.websiteMessage && <p className="field-error" role="alert">{company.websiteMessage}</p>}
+    </div>
   </fieldset>;
   const workspace = <section className={`generated-documents${origin === 'direct' ? ' direct-documents' : ''}`} aria-label={origin === 'saved' ? 'Generated documents' : 'Tailored documents'}>
     <h3>{origin === 'saved' ? 'Generated documents' : 'Tailor a CV / cover letter — no evaluation needed'}</h3>
