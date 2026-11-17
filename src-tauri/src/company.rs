@@ -66,7 +66,7 @@ pub struct Suggestion {
     /// The company section reads as German, which the English-only letter
     /// patterns cannot use.
     pub german_section: bool,
-    /// Filled by the website lookup (plan step 13).
+    /// Hosts of links in the posting that the website lookup may offer.
     pub website_candidates: Vec<String>,
 }
 
@@ -123,7 +123,7 @@ pub fn from_posting(posting: &str) -> Suggestion {
         focus,
         source_text,
         german_section,
-        website_candidates: Vec::new(),
+        website_candidates: crate::company_site::website_candidates(posting),
     }
 }
 
@@ -277,7 +277,22 @@ fn phrase(sentence: &str, name: Option<&str>) -> Option<String> {
     (!first_person && plain_focus(&result)).then_some(result)
 }
 
-fn cap(text: &str, max: usize) -> String {
+/// The phrase for a description read from a company website: the step-7
+/// rules applied to its first sentence. `None` for German text.
+pub(crate) fn website_focus(description: &str, name: Option<&str>) -> Option<String> {
+    if language(description) == Language::German {
+        return None;
+    }
+    let end = description
+        .match_indices(['.', '!', '?'])
+        .map(|(index, _)| index + 1)
+        .find(|end| description[*end..].starts_with(char::is_whitespace))
+        .unwrap_or(description.len());
+    let sentence = description[..end].trim_end_matches(['!', '?']);
+    phrase(sentence, name).or_else(|| phrase(sentence, leading_name(sentence)))
+}
+
+pub(crate) fn cap(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
@@ -578,5 +593,56 @@ mod tests {
                 "germanSection": false, "websiteCandidates": []
             })
         );
+    }
+
+    #[test]
+    fn posting_links_become_website_candidates() {
+        let posting = "Data Engineer at Contoso
+
+About Contoso:
+Contoso builds data platforms for hospitals. See https://www.contoso-health.com/about.
+
+Apply via https://contoso.recruitee.com/o/data-engineer or write to jobs@contoso-health.com.";
+        assert_eq!(
+            suggest(posting).website_candidates,
+            vec!["contoso-health.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn website_focus_uses_the_first_sentence_and_skips_german() {
+        for (description, name, focus) in [
+            (
+                "Acme Robotics builds warehouse robots. Founded in 2009.",
+                Some("Acme Robotics"),
+                Some("builds warehouse robots"),
+            ),
+            (
+                "We build tools for small farms! Join us.",
+                None,
+                Some("builds tools for small farms"),
+            ),
+            (
+                "Northwind Traders is a wholesale company based in Linz.",
+                None,
+                Some("is a wholesale company based in Linz"),
+            ),
+            (
+                "Software for people who love logistics.",
+                Some("Acme"),
+                None,
+            ),
+            (
+                "Acme builds Software für die Logistik und den Handel in der Region, mit dem Ziel, die Arbeit zu vereinfachen.",
+                Some("Acme"),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                website_focus(description, name).as_deref(),
+                focus,
+                "{description}"
+            );
+        }
     }
 }

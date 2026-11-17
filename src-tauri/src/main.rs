@@ -3,6 +3,7 @@
 mod active_operation;
 mod command_store;
 mod company;
+mod company_site;
 mod documents;
 mod evaluation;
 mod evaluation_run;
@@ -564,6 +565,24 @@ fn suggest_company_context(posting: String) -> Result<company::Suggestion, stora
     Ok(company::from_posting(&posting))
 }
 
+/// Reads a short company description from the public website the user named
+/// and confirmed with a button. It takes the operation slot, so Cancel ends
+/// it like any other run; nothing is stored or cached.
+#[tauri::command]
+async fn fetch_company_description(
+    url: String,
+    active_runs: tauri::State<'_, ActiveOperations>,
+) -> Result<company_site::Found, storage::StorageError> {
+    let operation = active_runs.begin()?;
+    company_site::fetch_until_cancelled(
+        &company_site::Policy::production(),
+        &url,
+        operation.cancellation(),
+    )
+    .await
+    .map_err(Into::into)
+}
+
 fn main() {
     // Fail closed before any window/WebView2 starts: a custom profile location
     // would bypass Store persistence-boundary validation. Value withheld.
@@ -608,7 +627,8 @@ fn main() {
             remember_qualification,
             list_remembered_qualifications,
             delete_remembered_qualification,
-            suggest_company_context
+            suggest_company_context,
+            fetch_company_description
         ])
         .run(tauri::generate_context!())
         .expect("Unable to start jobFinder desktop runtime");
@@ -725,6 +745,41 @@ mod tests {
             .unwrap_err();
             assert_eq!(error["code"], "invalid");
         }
+    }
+
+    #[test]
+    fn fetch_company_description_refuses_before_any_request_and_needs_the_slot() {
+        // Every case here fails before resolving a name, so no test touches
+        // the network.
+        let app = tauri::test::mock_builder()
+            .manage(ActiveOperations::default())
+            .invoke_handler(tauri::generate_handler![fetch_company_description])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        for (url, code) in [
+            ("https://localhost", "company_url_refused"),
+            ("https://192.168.1.1", "company_url_refused"),
+            ("https://intranet", "company_url_refused"),
+            ("http://acme.com:8080/", "company_url_refused"),
+            ("", "company_url_invalid"),
+        ] {
+            let error =
+                session_tests::call(&window, "fetch_company_description", json!({ "url": url }))
+                    .unwrap_err();
+            assert_eq!(error["code"], code, "{url}");
+        }
+        let active = app.state::<ActiveOperations>();
+        let _running = active.begin().unwrap();
+        let error = session_tests::call(
+            &window,
+            "fetch_company_description",
+            json!({ "url": "https://localhost" }),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "conflict");
     }
 
     #[test]

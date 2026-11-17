@@ -4,6 +4,7 @@
 mod active_operation;
 mod command_store;
 mod company;
+mod company_site;
 mod documents;
 mod evaluation;
 mod frozen_documents;

@@ -15,7 +15,7 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "json"] }
-tokio = { version = "1", features = ["process", "time", "macros", "rt-multi-thread", "io-util", "sync"] }
+tokio = { version = "1", features = ["process", "time", "macros", "rt-multi-thread", "io-util", "sync", "net"] }
 tempfile = "3"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -23,6 +23,7 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "sync-s
 rusqlite = { version = "0.32", features = ["bundled"] }
 getrandom = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+html5gum = "0.9.1"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
