@@ -27,7 +27,9 @@ def budget_letter():
     def paragraphs(cv_lines):
         return [
             "Dear Hiring Team,",
-            f"I am applying for the {role} position at {company}.",
+            # The tail is TECHNOLOGY_CLAIM in documents.rs; three long Matched Technologies.
+            f"I am applying for the {role} position at {company}. "
+            "Your focus on Spring Boot, GitHub Actions and Elasticsearch matches my experience.",
             f"{company} {focus}. That is close to work I have already done:",
             f"- {cv_lines[0]}",
             "The requirements in the posting also match my experience:",

@@ -24,6 +24,10 @@ _Avoid_: Engine, writer, model
 A short third-person phrase, seen and confirmed by the user, that completes "{Company} …" in a cover letter. It is taken from the posting's company section or the company website, or typed by the user; it is used for one generation only and never saved as a setting.
 _Avoid_: Company profile, about text, summary
 
+**Matched Technology**:
+A technology from jobFinder's built-in list that both the posting's requirements and the Primary CV name. The built-in cover letter names up to three in its opening.
+_Avoid_: Skill, keyword, tag
+
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.
 _Avoid_: Signal, factor
