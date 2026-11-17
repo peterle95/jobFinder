@@ -113,6 +113,9 @@ pub fn from_posting(posting: &str) -> Suggestion {
             title.role.filter(|role| plain_value(role, ROLE_MAX)),
         ),
     };
+    let role = role
+        .map(|role| strip_gender(&role))
+        .filter(|role| !role.is_empty());
     let german_section = !section.is_empty()
         && language(
             &section
@@ -214,6 +217,63 @@ pub(crate) fn plain_focus(focus: &str) -> bool {
 struct Title {
     role: Option<String>,
     name: Option<String>,
+}
+
+/// The role without gender markers: "(m/w/d)", "(f/m/x)", "(all genders)",
+/// "(gn*)" and the like, and a trailing " - m/w/d". A role with no marker is
+/// returned unchanged; otherwise the spaces left behind are collapsed.
+fn strip_gender(role: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = role;
+    while let Some(open) = rest.find('(') {
+        let Some(close) = rest[open..].find(')').map(|close| open + close) else {
+            break;
+        };
+        kept.push_str(&rest[..open]);
+        if !gender_marker(&rest[open + 1..close]) {
+            kept.push_str(&rest[open..=close]);
+        }
+        rest = &rest[close + 1..];
+    }
+    kept.push_str(rest);
+    for dash in [" - ", " – "] {
+        if let Some(index) = kept.rfind(dash) {
+            if gender_parts(&compact(&kept[index + dash.len()..])) {
+                kept.truncate(index);
+            }
+        }
+    }
+    if kept == role {
+        return kept;
+    }
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Lower case, without spaces.
+fn compact(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// The content of a parenthesised gender marker.
+fn gender_marker(content: &str) -> bool {
+    let content = compact(content);
+    gender_parts(&content)
+        || matches!(
+            content.as_str(),
+            "allgenders" | "allegeschlechter" | "gn" | "gn*" | "*" | "x"
+        )
+}
+
+/// Two to four of m, w, f, d, x, div, divers joined by '/'.
+fn gender_parts(compact: &str) -> bool {
+    let parts: Vec<&str> = compact.split('/').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| matches!(*part, "m" | "w" | "f" | "d" | "x" | "div" | "divers"))
 }
 
 /// A line without Markdown heading or emphasis marks around it.
@@ -374,12 +434,67 @@ mod tests {
         assert_eq!(suggestion.name.as_deref(), Some("InnoSolv GmbH"));
         assert_eq!(
             suggestion.role.as_deref(),
-            Some("Softwareentwickler (m/w/d) – KI / Automationen / interne Tools")
+            Some("Softwareentwickler – KI / Automationen / interne Tools")
         );
         // "About the job" names no company, so there is no company section.
         assert_eq!(suggestion.focus, None);
         assert_eq!(suggestion.source_text, None);
         assert!(!suggestion.german_section);
+    }
+
+    #[test]
+    fn gender_markers_are_stripped_from_the_role() {
+        for (role, stripped) in [
+            ("Softwareentwickler (m/w/d)", "Softwareentwickler"),
+            ("Data Engineer (f/m/x)", "Data Engineer"),
+            ("Data Engineer (all genders)", "Data Engineer"),
+            ("Data Engineer (Alle Geschlechter)", "Data Engineer"),
+            ("Data Engineer (m/w/div)", "Data Engineer"),
+            ("Data Engineer (w/m/d)", "Data Engineer"),
+            ("Data Engineer (M/W/D)", "Data Engineer"),
+            ("Data Engineer (m / w / d)", "Data Engineer"),
+            ("Data Engineer (m/f/d/x)", "Data Engineer"),
+            ("Data Engineer (gn*)", "Data Engineer"),
+            ("Data Engineer (gn)", "Data Engineer"),
+            ("Data Engineer (*)", "Data Engineer"),
+            ("Data Engineer (x)", "Data Engineer"),
+            ("Data Engineer - m/w/d", "Data Engineer"),
+            ("Data Engineer – m/w/d", "Data Engineer"),
+            ("Engineer (Remote)", "Engineer (Remote)"),
+            ("Engineer (m)", "Engineer (m)"),
+            ("Engineer (m/w/d/x/div)", "Engineer (m/w/d/x/div)"),
+            ("Engineer - x", "Engineer - x"),
+            ("Engineer  (Remote)", "Engineer  (Remote)"),
+            (
+                "C++ Developer (f/m/x) – Embedded",
+                "C++ Developer – Embedded",
+            ),
+            (
+                "Softwareentwickler (m/w/d) – KI / Automationen / interne Tools",
+                "Softwareentwickler – KI / Automationen / interne Tools",
+            ),
+            ("(m/w/d)", ""),
+        ] {
+            assert_eq!(strip_gender(role), stripped, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn a_role_that_is_only_a_gender_marker_is_left_empty() {
+        for posting in ["(m/w/d)\n\nWe build tools.", "Contoso GmbH\n(m/w/d)"] {
+            assert_eq!(suggest(posting).role, None, "{posting:?}");
+        }
+        assert_eq!(
+            suggest("Contoso GmbH\n(m/w/d)").name.as_deref(),
+            Some("Contoso GmbH"),
+            "the company name is never altered"
+        );
+        let at = suggest("Data Engineer (m/w/d) at Contoso");
+        assert_eq!(
+            (at.name.as_deref(), at.role.as_deref()),
+            (Some("Contoso"), Some("Data Engineer")),
+            "the \"at\" rule strips the role too"
+        );
     }
 
     #[test]
@@ -610,10 +725,7 @@ mod tests {
         assert!(suggestion.german_section);
         assert_eq!(suggestion.focus, None);
         assert_eq!(suggestion.name, None);
-        assert_eq!(
-            suggestion.role.as_deref(),
-            Some("Softwareentwickler (m/w/d)")
-        );
+        assert_eq!(suggestion.role.as_deref(), Some("Softwareentwickler"));
         assert!(suggestion
             .source_text
             .as_deref()
