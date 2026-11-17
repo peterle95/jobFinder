@@ -56,6 +56,28 @@ test('a neutral letter says no company description was used', () => {
   expect(text).not.toContain('left out');
 });
 
+test('a letter lists the technologies its opening names above the CV lines', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter: { ...letter('neutral', [requirementLine]), technologies: ['Python', 'TypeScript', 'Claude Code'] } })} />);
+  const text = panel().textContent;
+  expect(text).toContain('Technologies in the opening (named in the posting and in your CV): Python, TypeScript, Claude Code');
+  expect(text.indexOf('Technologies in the opening')).toBeLessThan(text.indexOf('Lines from your CV'));
+});
+
+test.each([
+  ['recorded before technologies were named', undefined],
+  ['an empty list', []],
+  ['a string', 'Python'],
+  ['a number', [1]],
+  ['an empty name', ['']],
+])('a letter whose technologies are %s shows no technology line and the rest as before', (_, technologies) => {
+  const coverLetter = technologies === undefined ? letter('neutral', [requirementLine]) : { ...letter('neutral', [requirementLine]), technologies };
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter })} />);
+  const text = panel().textContent;
+  expect(text).not.toContain('Technologies in the opening');
+  expect(text).toContain('No company description was used.');
+  expect(text).toContain('Built Rust services for 2M users. From: Senior Engineer, Beta GmbH. Matches: Rust systems experience.');
+});
+
 test('a CV lists each requirement with its status and evidence, and requirements without evidence as not covered', () => {
   const cv = { requirements: [
     { title: 'Rust systems experience', weight: 50, status: 'partially_meets', eligible: true, evidence: [{ job: 'Senior Engineer, Beta GmbH', text: 'Built Rust services for 2M users.' }] },

@@ -2,7 +2,7 @@
 // a generation Run recorded. Anything missing or malformed shows nothing.
 type Company = { name: string | null; role: string | null; focus: string | null; source: string | null; sourceUrl: string | null };
 type LetterLine = { text: string; job: string | null; matched: string; requirement: string | null };
-type CoverLetter = { form: string; lines: LetterLine[]; dropped: number };
+type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[] };
 type Requirement = { title: string; status: string; evidence: { job: string | null; text: string }[] };
 type Explanation = { generator: 'algorithm' | 'opencode'; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
 
@@ -24,7 +24,9 @@ function parseCoverLetter(value: unknown): CoverLetter | null {
   if (!fields || typeof fields.form !== 'string' || typeof fields.dropped !== 'number') return null;
   const lines = list(fields.lines, line => typeof line.text === 'string' && typeof line.matched === 'string'
     ? { text: line.text, job: optionalText(line.job), matched: line.matched, requirement: optionalText(line.requirement) } : null);
-  return lines && { form: fields.form, lines, dropped: fields.dropped };
+  // Recorded since documents.algorithm.v3; older Runs and malformed values show none.
+  const technologies = Array.isArray(fields.technologies) && fields.technologies.every(name => typeof name === 'string' && name) ? fields.technologies as string[] : [];
+  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies };
 }
 
 function parseCv(value: unknown): Explanation['cv'] {
@@ -84,6 +86,7 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
       {parsed.company && <CompanyFacts company={parsed.company} />}
       {letter.form === 'neutral' && <p className="helper">No company description was used.</p>}
       {letter.form === 'company' && <p className="helper">No CV line matched the company description.</p>}
+      {letter.technologies.length > 0 && <p>Technologies in the opening (named in the posting and in your CV): {letter.technologies.join(', ')}</p>}
       <h5>Lines from your CV</h5>
       {letter.lines.length ? <ul>{letter.lines.map((line, index) => <li key={index}>
         <span>{line.text}</span>
