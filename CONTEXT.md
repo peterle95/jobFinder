@@ -40,6 +40,14 @@ _Avoid_: Locale, output language
 A short passage the user writes once in their own words and tags with the situations and Document Language it fits. The built-in cover letter may use it word for word, never altered.
 _Avoid_: Snippet, template, boilerplate
 
+**Example Set**:
+The fixed collection of postings, fictional Primary CVs, Evaluations and hand-written expected answers that every built-in Document Generator version is judged against. It never contains the user's real Career Materials.
+_Avoid_: Test data, samples, corpus
+
+**Scorecard**:
+The named checks, each with a threshold, that every Generated Document produced from the Example Set must pass.
+_Avoid_: Metrics, benchmark, rubric
+
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.
 _Avoid_: Signal, factor
