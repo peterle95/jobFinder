@@ -28,6 +28,18 @@ _Avoid_: Company profile, about text, summary
 A technology from jobFinder's built-in list that both the posting's requirements and the Primary CV name. The built-in cover letter names up to three in its opening.
 _Avoid_: Skill, keyword, tag
 
+**Primary CV**:
+The Career Materials file whose lines are the only wording about the applicant in built-in Generated Documents of its Document Language. There is at most one Primary CV per Document Language; other Career Materials stay Evidence only.
+_Avoid_: Main CV, base CV, resume
+
+**Document Language**:
+The language a Generated Document is written in: English or German. It follows the posting's language unless the user changes it before generating; a document is never written in a language that has no Primary CV.
+_Avoid_: Locale, output language
+
+**Prepared Paragraph**:
+A short passage the user writes once in their own words and tags with the situations and Document Language it fits. The built-in cover letter may use it word for word, never altered.
+_Avoid_: Snippet, template, boilerplate
+
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.
 _Avoid_: Signal, factor
