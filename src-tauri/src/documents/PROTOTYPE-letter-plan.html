@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE – letter plan</title>
+<!--
+  PROTOTYPE, throwaway. Wayfinder ticket #77 "What paragraph plan should the
+  built-in cover letter follow?". Lives only on branch prototype/letter-plan.
+  Every letter is hand-built: the CV is FICTIONAL (Alex Example, shaped like the
+  Example Set's cv-en.md / cv-de.md), Prepared Paragraphs and CV-fact sentences
+  are placeholders for tickets #79 and #78. Nothing here is the real algorithm.
+-->
+<style>
+  :root { --bg:#fafaf7; --fg:#1d1d1b; --mute:#6b6b66; --line:#d9d8d2; --paper:#fff;
+    --tpl:#e8e8e8; --fact:#ffe7b3; --cv:#cfe8ff; --pp:#d9f2d0; --cd:#f6d4f0; --mt:#ffd6cc; --concept:#e3dcff; --hdr:#f0efe9; }
+  * { box-sizing:border-box }
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:var(--bg); color:var(--fg) }
+  header.top { padding:12px 16px; border-bottom:1px solid var(--line); background:#fff8e1 }
+  header.top b { color:#8a5a00 }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:20px; padding:16px; max-width:1300px; margin:auto }
+  @media (max-width:900px){ main { grid-template-columns:1fr } }
+  .controls { display:flex; flex-wrap:wrap; gap:14px; margin-bottom:12px }
+  .controls fieldset { border:1px solid var(--line); border-radius:6px; padding:4px 10px; margin:0 }
+  .controls legend { font-size:12px; color:var(--mute) }
+  .paper { background:var(--paper); border:1px solid var(--line); box-shadow:0 1px 4px #0001; padding:40px 48px; font:15px/1.55 Georgia, serif; max-width:760px }
+  .paper p { margin:0 0 1em }
+  .paper ul { margin:-.4em 0 1em 1.2em; padding:0 }
+  .slot { position:relative; border-left:3px solid transparent; padding-left:8px; margin-left:-11px }
+  .slot:hover { border-left-color:#bbb }
+  .slot .tag { position:absolute; left:-150px; width:130px; text-align:right; font:11px system-ui; color:var(--mute) }
+  @media (max-width:1100px){ .slot .tag { position:static; display:block; text-align:left; width:auto } }
+  .src-on .s-tpl{background:var(--tpl)} .src-on .s-fact{background:var(--fact)} .src-on .s-cv{background:var(--cv)}
+  .src-on .s-pp{background:var(--pp)} .src-on .s-cd{background:var(--cd)} .src-on .s-mt{background:var(--mt)}
+  .src-on .s-concept{background:var(--concept)} .src-on .s-hdr{background:var(--hdr)}
+  .missing { font:12px system-ui; color:#a33; font-style:italic }
+  aside h3 { margin:16px 0 6px; font-size:14px }
+  table { border-collapse:collapse; width:100%; font-size:13px }
+  td, th { border-bottom:1px solid var(--line); padding:3px 4px; text-align:left; vertical-align:top }
+  .ok{color:#17702a;font-weight:600} .bad{color:#b3261e;font-weight:600}
+  .legend span { display:inline-block; padding:0 6px; margin:2px; border-radius:3px; font-size:12px }
+  .plan td:first-child { white-space:nowrap; font-weight:600 }
+  .q { background:#fff; border:1px solid var(--line); border-radius:6px; padding:8px 10px; font-size:13px; margin:6px 0 }
+</style>
+</head>
+<body>
+<header class="top"><b>PROTOTYPE · throwaway.</b> Ticket #77: rough built-in cover letters for the CLAR AI posting. Fictional CV (Alex Example). Prepared Paragraphs and CV-fact sentences are placeholders for #79 and #78. Hover a paragraph to see its slot.</header>
+<main>
+<section>
+  <div class="controls">
+    <fieldset><legend>Document Language</legend>
+      <label><input type="radio" name="lang" value="en" checked> English</label>
+      <label><input type="radio" name="lang" value="de"> German</label></fieldset>
+    <fieldset><legend>Inputs</legend>
+      <label><input type="radio" name="inputs" value="full" checked> full (Company Description + Prepared Paragraphs)</label>
+      <label><input type="radio" name="inputs" value="bare"> bare (CV + posting only)</label></fieldset>
+    <fieldset><legend>Evidence style</legend>
+      <label><input type="radio" name="style" value="list" checked> lead-in + bullet list</label>
+      <label><input type="radio" name="style" value="inline"> inline prose</label></fieldset>
+    <fieldset><legend>Evidence paragraphs</legend>
+      <label><input type="radio" name="n" value="2"> 2</label>
+      <label><input type="radio" name="n" value="3" checked> 3</label>
+      <label><input type="radio" name="n" value="4"> 4</label></fieldset>
+    <fieldset><legend>Sources</legend>
+      <label><input type="checkbox" id="src" checked> colour by source</label></fieldset>
+  </div>
+  <div class="paper src-on" id="paper"></div>
+</section>
+<aside>
+  <div class="legend">
+    <span style="background:var(--tpl)">fixed template</span>
+    <span style="background:var(--fact)">template + CV fact (#78)</span>
+    <span style="background:var(--cv)">verbatim CV line</span>
+    <span style="background:var(--pp)">Prepared Paragraph (#79)</span>
+    <span style="background:var(--cd)">Company Description</span>
+    <span style="background:var(--mt)">Matched Technologies</span>
+    <span style="background:var(--concept)">concept label (#83 table)</span>
+    <span style="background:var(--hdr)">header data (Settings / posting)</span>
+  </div>
+  <h3>State</h3>
+  <table id="stats"></table>
+  <h3>Proposed plan (react to this)</h3>
+  <table class="plan">
+    <tr><th>Slot</th><th>Sources, in order</th><th>When a source is missing</th></tr>
+    <tr><td>Header</td><td>sender (Settings), recipient = company + posting location, date, <i>Application for / Bewerbung als {Role}</i>, salutation</td><td>no sender → omit block; no contact → "Dear Hiring Manager," / "Sehr geehrte Damen und Herren,"</td></tr>
+    <tr><td>1 Opening<br><small>40–70 w</small></td><td>role+company template → Company Description → current role/degree fact → Matched Technologies</td><td>each sentence is dropped on its own; the role sentence always stays</td></tr>
+    <tr><td>2–4 Evidence<br><small>35–70 w each</small></td><td>one top requirement each, by weight: concept-label topic sentence → job lead-in (title, employer, since) → 1–2 CV lines from that requirement's best job(s)</td><td>requirement without a quotable CV line → no paragraph; no concept label → no topic sentence; a CV line is never quoted twice</td></tr>
+    <tr><td>5 Motivation<br><small>25–60 w</small></td><td>Prepared Paragraph tagged <i>motivation</i></td><td>one fixed template sentence naming the company</td></tr>
+    <tr><td>6 Closing<br><small>20–45 w</small></td><td>Prepared Paragraph tagged <i>closing</i> (availability) → interview template (→ thanks template, EN)</td><td>templates only</td></tr>
+    <tr><td>Sign-off</td><td>Yours faithfully / sincerely · Mit freundlichen Grüßen · name from CV · Enclosure / Anlagen</td><td>—</td></tr>
+  </table>
+  <h3>Things to react to</h3>
+  <div class="q">Switch to <b>bare</b>: does it still reach 250 words with 3 evidence paragraphs?</div>
+  <div class="q">List vs <b>inline</b>: inline lower-cases the first letter and drops the full stop of each CV line. Is that still "verbatim"? German nominal bullets only join with semicolons.</div>
+  <div class="q">The 4th paragraph (customer work, from a non-technical job) is the most FDE-specific evidence but has the lowest weight. Fixed 3, or "up to 4"?</div>
+  <div class="q">German article problem: "bei Brightloop GmbH" / "an der TU Berlin" need an article the CV doesn't give. "im Bereich {Label}" sidesteps it for topics.</div>
+</aside>
+</main>
+<script>
+// ---------- fictional CV lines (what the algorithm would quote verbatim) ----------
+const CV = {
+  en: {
+    b1:"Built a customer portal in React and TypeScript used by 40 logistics clients.",
+    b2:"Designed and documented REST APIs in Node.js for order tracking and invoicing.",
+    b3:"Set up GitHub Actions pipelines with automated tests and staged deployments.",
+    b4:"Built an internal support assistant on the OpenAI API with retrieval over 2,000 help articles.",
+    n2:"Added monitoring and alerting for nightly jobs with Grafana.",
+    l1:"Onboarded 60 business customers and ran product training sessions in German and English.",
+    l2:"Mapped customer workflows to prioritise feature requests with the product team.",
+  },
+  de: {
+    b1:"Entwicklung eines Kundenportals in React und TypeScript für 40 Logistikkunden",
+    b2:"Entwurf und Dokumentation von REST-APIs in Node.js für Auftragsverfolgung und Rechnungsstellung",
+    b3:"Einrichtung von GitHub-Actions-Pipelines mit automatisierten Tests und gestuften Deployments",
+    b4:"Aufbau eines internen Support-Assistenten auf Basis der OpenAI API mit Retrieval über 2.000 Hilfeartikel",
+    n2:"Einführung von Monitoring und Alerting für nächtliche Jobs mit Grafana",
+    l1:"Onboarding von 60 Geschäftskunden und Produktschulungen auf Deutsch und Englisch",
+    l2:"Erfassung von Kundenabläufen zur Priorisierung von Feature-Wünschen mit dem Produktteam",
+  }
+};
+const S = (t, s) => ({ t, s });
+
+// ---------- slot content per Document Language ----------
+const L = {
+  en: {
+    header: [
+      [S("Alex Example\nExamplestraße 1, 10115 Berlin\n+49 151 2345678 · alex@example.com","hdr")],
+      [S("CLAR AI\nMunich","hdr")],
+      [S("22 November 2026","tpl")],
+      [S("**Application for ","tpl"), S("Forward Deployed Engineer (FDE) - Praktikum","hdr"), S("**","tpl")],
+    ],
+    salutation: "Dear Hiring Manager,",
+    opening: { full: [S("I am applying for the Forward Deployed Engineer (FDE) - Praktikum position at CLAR AI.","tpl"),
+                      S("CLAR AI deploys agentic AI systems into real businesses in logistics, operations and healthcare.","cd"),
+                      S("I am currently a Working Student Software Engineer at Brightloop GmbH and study Computer Science (B.Sc.) at TU Berlin.","fact"),
+                      S("Your focus on React, TypeScript and Node.js matches my experience.","mt")],
+               bareDrop: ["cd"] },
+    evidence: [
+      { req:"full-stack web apps (React, TypeScript, Node.js/Python)", concept:"My strongest match is in full-stack development.",
+        groups:[{ list:"At Brightloop GmbH, where I have worked as a Working Student Software Engineer since March 2024, my work includes:",
+                  inline:"At Brightloop GmbH, where I have worked as a Working Student Software Engineer since March 2024, I", lines:["b1","b2"] }] },
+      { req:"AI native: foundation models, retrieval, agents", concept:"My experience also fits AI engineering.",
+        groups:[{ list:"In the same role, my work includes:", inline:"In the same role, I", lines:["b4"] }],
+        tail: S("I work with the OpenAI API, LangChain and retrieval-augmented generation.","fact") },
+      { req:"go-live: CI/CD pipelines to runtime monitoring", concept:"A third match is deployment and monitoring.",
+        groups:[{ list:"At Brightloop GmbH:", inline:"At Brightloop GmbH, I", lines:["b3"] },
+                { list:"Before that, as a Software Engineering Intern at Nordwerk Analytics:", inline:"Before that, as a Software Engineering Intern at Nordwerk Analytics, I", lines:["n2"] }] },
+      { req:"customer obsession: map workflows, communicate DE & EN", concept:"Finally, my experience fits customer work.",
+        groups:[{ list:"As a Customer Success Associate at Lumen Retail from 2021 to 2023, my work included:",
+                  inline:"As a Customer Success Associate at Lumen Retail from 2021 to 2023, I", lines:["l1","l2"] }] },
+    ],
+    motivation: { full:[S("I want to work where software meets real operations. Two years in customer success taught me how much depends on understanding a customer's workflow before writing any code, and I would like to bring that to customer deployments.","pp")],
+                  bare:[S("I would like to bring this experience to CLAR AI.","tpl")] },
+    closing: { full:[S("I am available for an internship of up to six months from March 2027 and am happy to relocate.","pp"),
+                     S("I would welcome the chance to discuss how I can contribute at CLAR AI.","tpl"), S("Thank you for considering my application.","tpl")],
+               bare:[S("I would welcome the chance to discuss how I can contribute at CLAR AI.","tpl"), S("Thank you for considering my application.","tpl")] },
+    signoff: [[S("Yours faithfully","tpl")], [S("Alex Example","cv")], [S("Enclosure: CV","tpl")]],
+  },
+  de: {
+    header: [
+      [S("Alex Beispiel\nMusterstraße 1, 10115 Berlin\n0151 2345678 · alex@example.com","hdr")],
+      [S("CLAR AI\nMünchen","hdr")],
+      [S("Berlin, 22. November 2026","tpl")],
+      [S("**Bewerbung als ","tpl"), S("Forward Deployed Engineer (FDE) - Praktikum","hdr"), S("**","tpl")],
+    ],
+    salutation: "Sehr geehrte Damen und Herren,",
+    opening: { full: [S("hiermit bewerbe ich mich um die Stelle als Forward Deployed Engineer (FDE) - Praktikum bei CLAR AI.","tpl"),
+                      S("CLAR AI bringt agentenbasierte KI-Systeme in Unternehmen aus Logistik, Betrieb und Gesundheitswesen.","cd"),
+                      S("Derzeit arbeite ich als Werkstudent Softwareentwicklung bei Brightloop GmbH und studiere Informatik (B.Sc.) an der TU Berlin.","fact"),
+                      S("Ihr Schwerpunkt auf React, TypeScript und Node.js passt zu meiner Erfahrung.","mt")],
+               bareDrop: ["cd"] },
+    evidence: [
+      { req:"Full-Stack-Webanwendungen", concept:"Am deutlichsten passt meine Erfahrung im Bereich Full-Stack-Entwicklung.",
+        groups:[{ list:"Als Werkstudent Softwareentwicklung bei Brightloop GmbH (seit 03/2024) gehören dazu:", lines:["b1","b2"] }] },
+      { req:"KI: Foundation Models, Retrieval, Agenten", concept:"Ebenso passt meine Erfahrung im Bereich KI-Engineering.",
+        groups:[{ list:"In derselben Rolle gehört dazu:", lines:["b4"] }],
+        tail: S("Ich arbeite mit der OpenAI API, LangChain und Retrieval-Augmented Generation.","fact") },
+      { req:"Go-live: CI/CD bis Monitoring", concept:"Außerdem passt meine Erfahrung im Bereich Deployment und Monitoring.",
+        groups:[{ list:"Bei Brightloop GmbH:", lines:["b3"] },
+                { list:"Zuvor als Praktikant Softwareentwicklung bei Nordwerk Analytics:", lines:["n2"] }] },
+      { req:"Kundennähe, Deutsch & Englisch", concept:"Schließlich passt meine Erfahrung im Bereich Kundenarbeit.",
+        groups:[{ list:"Als Customer Success Associate bei Lumen Retail (2021–2023) gehörten dazu:", lines:["l1","l2"] }] },
+    ],
+    motivation: { full:[S("Mich reizt die Arbeit an der Schnittstelle zwischen Software und echtem Betrieb. Zwei Jahre im Customer Success haben mir gezeigt, wie viel davon abhängt, die Abläufe von Kundinnen und Kunden zu verstehen, bevor die erste Zeile Code entsteht. Genau das möchte ich in Kundenprojekte einbringen.","pp")],
+                  bare:[S("Diese Erfahrung möchte ich gern bei CLAR AI einbringen.","tpl")] },
+    closing: { full:[S("Ich stehe ab März 2027 für ein Praktikum von bis zu sechs Monaten zur Verfügung und bin bereit umzuziehen.","pp"),
+                     S("Über die Einladung zu einem persönlichen Gespräch freue ich mich.","tpl")],
+               bare:[S("Über die Einladung zu einem persönlichen Gespräch freue ich mich.","tpl")] },
+    signoff: [[S("Mit freundlichen Grüßen","tpl")], [S("Alex Beispiel","cv")], [S("Anlagen","tpl")]],
+  }
+};
+
+// ---------- rendering ----------
+const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+const span = seg => `<span class="s-${seg.s}">${esc(seg.t).replace(/\*\*(.*?)\*\*/g,"<b>$1</b>").replace(/\n/g,"<br>")}</span>`;
+const sentences = segs => segs.map(span).join(" ");
+const lc = s => s.charAt(0).toLowerCase() + s.slice(1);
+const strip = s => s.replace(/\.$/,"");
+function joinEn(items){ return items.length < 2 ? items[0] : items.slice(0,-1).join(", ") + " and " + items.at(-1); }
+
+function evidenceHtml(lang, ev, style){
+  const cv = CV[lang];
+  let html = span(S(ev.concept,"concept")) + " ";
+  let words = [ev.concept];
+  if (style === "list") {
+    const parts = ev.groups.map(g => {
+      words.push(g.list, ...g.lines.map(k => cv[k]));
+      return `${span(S(g.list,"fact"))}</p><ul>${g.lines.map(k=>`<li>${span(S(cv[k],"cv"))}</li>`).join("")}</ul><p>`;
+    });
+    html += parts.join("");
+    if (ev.tail) { html += span(ev.tail); words.push(ev.tail.t); }
+    return { html, words: words.join(" ") };
+  }
+  const parts = ev.groups.map(g => {
+    if (lang === "en") {
+      const lines = g.lines.map(k => `<span class="s-cv">${esc(lc(strip(cv[k])))}</span>`);
+      words.push(g.inline, ...g.lines.map(k => cv[k]));
+      return `${span(S(g.inline,"fact"))} ${joinEn(lines)}.`;
+    }
+    const lines = g.lines.map(k => `<span class="s-cv">${esc(cv[k])}</span>`);
+    words.push(g.list, ...g.lines.map(k => cv[k]));
+    return `${span(S(g.list,"fact"))} ${lines.join("; ")}.`;
+  });
+  html += parts.join(" ");
+  if (ev.tail) { html += " " + span(ev.tail); words.push(ev.tail.t); }
+  return { html, words: words.join(" ") };
+}
+
+const count = t => (t.replace(/\*\*/g,"").match(/[\p{L}\p{N}][\p{L}\p{N}'’.,\-\/()&]*/gu) || []).length;
+
+function render(){
+  const lang = document.querySelector("[name=lang]:checked").value;
+  const inputs = document.querySelector("[name=inputs]:checked").value;
+  const style = document.querySelector("[name=style]:checked").value;
+  const n = +document.querySelector("[name=n]:checked").value;
+  const D = L[lang];
+  const out = []; const stats = [];
+  const slot = (tag, inner, words) => { out.push(`<div class="slot"><span class="tag">${tag}</span><p>${inner}</p></div>`); if (words !== undefined) stats.push([tag, count(words)]); };
+
+  D.header.forEach(segs => out.push(`<p>${segs.map(span).join("")}</p>`));
+  out.push(`<p>${span(S(D.salutation,"tpl"))}</p>`);
+
+  const open = D.opening.full.filter(s => !(inputs === "bare" && D.opening.bareDrop.includes(s.s)));
+  slot("1 opening", sentences(open) + (inputs==="bare" ? ` <span class="missing">[no Company Description → sentence dropped]</span>` : ""), open.map(s=>s.t).join(" "));
+
+  D.evidence.slice(0, n).forEach((ev, i) => {
+    const r = evidenceHtml(lang, ev, style);
+    slot(`${i+2} evidence: ${ev.req}`, r.html, r.words);
+  });
+
+  const mot = D.motivation[inputs];
+  slot(`${n+2} motivation`, sentences(mot) + (inputs==="bare" ? ` <span class="missing">[no Prepared Paragraph → template]</span>` : ""), mot.map(s=>s.t).join(" "));
+  const clo = D.closing[inputs];
+  slot(`${n+3} closing`, sentences(clo), clo.map(s=>s.t).join(" "));
+
+  D.signoff.forEach(segs => out.push(`<p>${segs.map(span).join("")}</p>`));
+  document.getElementById("paper").innerHTML = out.join("").replace(/<p>\s*<\/p>/g,"");
+
+  const total = stats.reduce((a, [,w]) => a + w, 0);
+  const quoted = D.evidence.slice(0,n).flatMap(e => e.groups.flatMap(g => g.lines)).length;
+  const okTotal = total >= 250 && total <= 400;
+  document.getElementById("stats").innerHTML =
+    stats.map(([t,w]) => `<tr><td>${t}</td><td>${w} w</td></tr>`).join("") +
+    `<tr><th>body words (Scorecard: 250–400)</th><th class="${okTotal?"ok":"bad"}">${total}</th></tr>` +
+    `<tr><td>CV lines quoted (each once)</td><td>${quoted}</td></tr>` +
+    `<tr><td>top requirements covered</td><td>${n} of 5 labelled</td></tr>`;
+}
+document.querySelectorAll("input").forEach(i => i.addEventListener("change", render));
+document.getElementById("src").addEventListener("change", e => document.getElementById("paper").classList.toggle("src-on", e.target.checked));
+render();
+</script>
+</body>
+</html>
