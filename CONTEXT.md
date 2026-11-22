@@ -16,6 +16,14 @@ _Avoid_: Evaluation attempt, execution
 An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
 
+**Tailored CV**:
+The CV Generated Document. It keeps all Primary CV content and only reorders it within sections so evidence for the posting comes first; it never adds or rewords a claim.
+_Avoid_: Filtered CV, resume
+
+**Short form**:
+The opt-in variant of a Tailored CV, chosen for one generation, that drops unmatched content while keeping at least one line for every job.
+_Avoid_: Compact CV, summary CV
+
 **Document Generator**:
 The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
 _Avoid_: Engine, writer, model
