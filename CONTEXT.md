@@ -16,9 +16,25 @@ _Avoid_: Evaluation attempt, execution
 An editable, single-column Markdown CV or cover letter produced for an Evaluation from its accepted report and frozen snapshots, foregrounding evidence for high-weight criteria without inventing facts.
 _Avoid_: File, attachment
 
+**Tailored CV**:
+The CV Generated Document. It keeps all Primary CV content and only reorders it within sections so evidence for the posting comes first; it never adds or rewords a claim.
+_Avoid_: Filtered CV, resume
+
+**Short form**:
+The opt-in variant of a Tailored CV, chosen for one generation, that drops unmatched content while keeping at least one line for every job.
+_Avoid_: Compact CV, summary CV
+
 **Document Generator**:
 The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
 _Avoid_: Engine, writer, model
+
+**Primary CV**:
+The Career Materials file the user designates in Settings as the wording source of Generated Documents in one Document Language. There is at most one Primary CV per Document Language.
+_Avoid_: Main CV, master CV, first file
+
+**Document Language**:
+The language, English or German, that a Generated Document is written in. It follows the posting's language unless the user overrides it for one generation. It is never silently swapped: without a Primary CV in that language, generation is blocked.
+_Avoid_: Locale, output language, translation
 
 **Company Description**:
 A short third-person phrase, seen and confirmed by the user, that completes "{Company} …" in a cover letter. It is taken from the posting's company section or the company website, or typed by the user; it is used for one generation only and never saved as a setting.
@@ -27,6 +43,18 @@ _Avoid_: Company profile, about text, summary
 **Matched Technology**:
 A technology from jobFinder's built-in list that both the posting's requirements and the Primary CV name. The built-in cover letter names up to three in its opening.
 _Avoid_: Skill, keyword, tag
+
+**Prepared Paragraph**:
+A short passage the user writes once in their own words and tags with the situations and Document Language it fits. The built-in cover letter may use it word for word, never altered.
+_Avoid_: Snippet, template, boilerplate
+
+**Example Set**:
+The fixed collection of postings, fictional Primary CVs, Evaluations and hand-written expected answers that every built-in Document Generator version is judged against. It never contains the user's real Career Materials.
+_Avoid_: Test data, samples, corpus
+
+**Scorecard**:
+The named checks, each with a threshold, that every Generated Document produced from the Example Set must pass.
+_Avoid_: Metrics, benchmark, rubric
 
 **Criterion**:
 A visible, weighted part of an Evaluation score that records whether the available evidence meets, partially meets, misses, leaves unknown, or conflicts with a job requirement.
