@@ -20,6 +20,14 @@ _Avoid_: File, attachment
 The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
 _Avoid_: Engine, writer, model
 
+**Primary CV**:
+The Career Materials file the user designates in Settings as the wording source of Generated Documents in one Document Language. There is at most one Primary CV per Document Language.
+_Avoid_: Main CV, master CV, first file
+
+**Document Language**:
+The language, English or German, that a Generated Document is written in. It follows the posting's language unless the user overrides it for one generation. It is never silently swapped: without a Primary CV in that language, generation is blocked.
+_Avoid_: Locale, output language, translation
+
 **Company Description**:
 A short third-person phrase, seen and confirmed by the user, that completes "{Company} …" in a cover letter. It is taken from the posting's company section or the company website, or typed by the user; it is used for one generation only and never saved as a setting.
 _Avoid_: Company profile, about text, summary
