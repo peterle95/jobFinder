@@ -55,12 +55,12 @@
       <label><input type="radio" name="inputs" value="full" checked> full (Company Description + Prepared Paragraphs)</label>
       <label><input type="radio" name="inputs" value="bare"> bare (CV + posting only)</label></fieldset>
     <fieldset><legend>Evidence style</legend>
-      <label><input type="radio" name="style" value="list" checked> lead-in + bullet list</label>
-      <label><input type="radio" name="style" value="inline"> inline prose</label></fieldset>
+      <label><input type="radio" name="style" value="list"> lead-in + bullet list</label>
+      <label><input type="radio" name="style" value="inline" checked> inline prose</label></fieldset>
     <fieldset><legend>Evidence paragraphs</legend>
       <label><input type="radio" name="n" value="2"> 2</label>
-      <label><input type="radio" name="n" value="3" checked> 3</label>
-      <label><input type="radio" name="n" value="4"> 4</label></fieldset>
+      <label><input type="radio" name="n" value="3"> 3</label>
+      <label><input type="radio" name="n" value="4" checked> 4</label></fieldset>
     <fieldset><legend>Sources</legend>
       <label><input type="checkbox" id="src" checked> colour by source</label></fieldset>
   </div>
@@ -79,21 +79,16 @@
   </div>
   <h3>State</h3>
   <table id="stats"></table>
-  <h3>Proposed plan (react to this)</h3>
+  <h3>Plan as decided (2026-11-22)</h3>
   <table class="plan">
     <tr><th>Slot</th><th>Sources, in order</th><th>When a source is missing</th></tr>
-    <tr><td>Header</td><td>sender (Settings), recipient = company + posting location, date, <i>Application for / Bewerbung als {Role}</i>, salutation</td><td>no sender → omit block; no contact → "Dear Hiring Manager," / "Sehr geehrte Damen und Herren,"</td></tr>
-    <tr><td>1 Opening<br><small>40–70 w</small></td><td>role+company template → Company Description → current role/degree fact → Matched Technologies</td><td>each sentence is dropped on its own; the role sentence always stays</td></tr>
-    <tr><td>2–4 Evidence<br><small>35–70 w each</small></td><td>one top requirement each, by weight: concept-label topic sentence → job lead-in (title, employer, since) → 1–2 CV lines from that requirement's best job(s)</td><td>requirement without a quotable CV line → no paragraph; no concept label → no topic sentence; a CV line is never quoted twice</td></tr>
-    <tr><td>5 Motivation<br><small>25–60 w</small></td><td>Prepared Paragraph tagged <i>motivation</i></td><td>one fixed template sentence naming the company</td></tr>
-    <tr><td>6 Closing<br><small>20–45 w</small></td><td>Prepared Paragraph tagged <i>closing</i> (availability) → interview template (→ thanks template, EN)</td><td>templates only</td></tr>
-    <tr><td>Sign-off</td><td>Yours faithfully / sincerely · Mit freundlichen Grüßen · name from CV · Enclosure / Anlagen</td><td>—</td></tr>
+    <tr><td>Header</td><td>sender, recipient, date, <i>Application for / Bewerbung als {Role}</i>, salutation</td><td>see the DIN 5008 research; not counted in body words</td></tr>
+    <tr><td>1 Opening</td><td>role+company template → Company Description → current role/degree fact → Matched Technologies</td><td>each sentence dropped on its own; the role sentence always stays</td></tr>
+    <tr><td>2–5 Evidence (up to 4)</td><td>one top requirement each, by weight: concept-label topic sentence → job lead-in (title, employer, period) → up to 3 CV lines, joined inline (EN: lower-case first letter, no full stop, "a, b and c"; DE: after the colon lead-in, joined with semicolons)</td><td>no quotable CV line → no paragraph; no concept label → no topic sentence; a CV line is never quoted twice</td></tr>
+    <tr><td>Motivation</td><td>Prepared Paragraph tagged <i>motivation</i></td><td>CV Profile verbatim + one template sentence naming the company</td></tr>
+    <tr><td>Closing</td><td>Prepared Paragraph tagged <i>closing</i> → interview template (→ thanks template, EN)</td><td>templates only</td></tr>
+    <tr><td>Length</td><td>body 250–400 words</td><td>over 400: drop 3rd, then 2nd CV lines, last paragraph first. Under 250 because evidence ran out: a shorter letter, never padded</td></tr>
   </table>
-  <h3>Things to react to</h3>
-  <div class="q">Switch to <b>bare</b>: does it still reach 250 words with 3 evidence paragraphs?</div>
-  <div class="q">List vs <b>inline</b>: inline lower-cases the first letter and drops the full stop of each CV line. Is that still "verbatim"? German nominal bullets only join with semicolons.</div>
-  <div class="q">The 4th paragraph (customer work, from a non-technical job) is the most FDE-specific evidence but has the lowest weight. Fixed 3, or "up to 4"?</div>
-  <div class="q">German article problem: "bei Brightloop GmbH" / "an der TU Berlin" need an article the CV doesn't give. "im Bereich {Label}" sidesteps it for topics.</div>
 </aside>
 </main>
 <script>
@@ -107,6 +102,11 @@ const CV = {
     n2:"Added monitoring and alerting for nightly jobs with Grafana.",
     l1:"Onboarded 60 business customers and ran product training sessions in German and English.",
     l2:"Mapped customer workflows to prioritise feature requests with the product team.",
+    b5:"Migrated the reporting frontend from jQuery to Next.js and cut page load times by 60%.",
+    b6:"Wrote Python evaluation scripts that compared prompt versions on 300 real support tickets.",
+    n1:"Built a Python data pipeline that cleaned messy warehouse exports for dashboards.",
+    l3:"Handled escalations from key accounts and fed recurring issues back to engineering.",
+    profile:"Full-stack developer and computer science student who ships production web applications and AI-assisted tooling for small product teams.",
   },
   de: {
     b1:"Entwicklung eines Kundenportals in React und TypeScript für 40 Logistikkunden",
@@ -116,6 +116,11 @@ const CV = {
     n2:"Einführung von Monitoring und Alerting für nächtliche Jobs mit Grafana",
     l1:"Onboarding von 60 Geschäftskunden und Produktschulungen auf Deutsch und Englisch",
     l2:"Erfassung von Kundenabläufen zur Priorisierung von Feature-Wünschen mit dem Produktteam",
+    b5:"Migration des Reporting-Frontends von jQuery auf Next.js mit 60 % kürzeren Ladezeiten",
+    b6:"Python-Skripte zur Bewertung von Prompt-Versionen anhand von 300 echten Support-Tickets",
+    n1:"Aufbau einer Python-Datenpipeline zur Bereinigung unstrukturierter Lagerexporte für Dashboards",
+    l3:"Bearbeitung von Eskalationen wichtiger Kunden und Rückmeldung wiederkehrender Probleme an die Entwicklung",
+    profile:"Full-Stack-Entwickler und Informatikstudent, der Webanwendungen und KI-gestützte Werkzeuge für kleine Produktteams in Produktion bringt.",
   }
 };
 const S = (t, s) => ({ t, s });
@@ -138,19 +143,19 @@ const L = {
     evidence: [
       { req:"full-stack web apps (React, TypeScript, Node.js/Python)", concept:"My strongest match is in full-stack development.",
         groups:[{ list:"At Brightloop GmbH, where I have worked as a Working Student Software Engineer since March 2024, my work includes:",
-                  inline:"At Brightloop GmbH, where I have worked as a Working Student Software Engineer since March 2024, I", lines:["b1","b2"] }] },
+                  inline:"At Brightloop GmbH, where I have worked as a Working Student Software Engineer since March 2024, I", lines:["b1","b2","b5"] }] },
       { req:"AI native: foundation models, retrieval, agents", concept:"My experience also fits AI engineering.",
-        groups:[{ list:"In the same role, my work includes:", inline:"In the same role, I", lines:["b4"] }],
+        groups:[{ list:"In the same role, my work includes:", inline:"In the same role, I", lines:["b4","b6"] }],
         tail: S("I work with the OpenAI API, LangChain and retrieval-augmented generation.","fact") },
       { req:"go-live: CI/CD pipelines to runtime monitoring", concept:"A third match is deployment and monitoring.",
         groups:[{ list:"At Brightloop GmbH:", inline:"At Brightloop GmbH, I", lines:["b3"] },
-                { list:"Before that, as a Software Engineering Intern at Nordwerk Analytics:", inline:"Before that, as a Software Engineering Intern at Nordwerk Analytics, I", lines:["n2"] }] },
+                { list:"Before that, as a Software Engineering Intern at Nordwerk Analytics:", inline:"Before that, as a Software Engineering Intern at Nordwerk Analytics, I", lines:["n2","n1"] }] },
       { req:"customer obsession: map workflows, communicate DE & EN", concept:"Finally, my experience fits customer work.",
         groups:[{ list:"As a Customer Success Associate at Lumen Retail from 2021 to 2023, my work included:",
-                  inline:"As a Customer Success Associate at Lumen Retail from 2021 to 2023, I", lines:["l1","l2"] }] },
+                  inline:"As a Customer Success Associate at Lumen Retail from 2021 to 2023, I", lines:["l1","l2","l3"] }] },
     ],
     motivation: { full:[S("I want to work where software meets real operations. Two years in customer success taught me how much depends on understanding a customer's workflow before writing any code, and I would like to bring that to customer deployments.","pp")],
-                  bare:[S("I would like to bring this experience to CLAR AI.","tpl")] },
+                  bare:[S("PROFILE","cv"), S("I would like to bring this experience to CLAR AI.","tpl")] },
     closing: { full:[S("I am available for an internship of up to six months from March 2027 and am happy to relocate.","pp"),
                      S("I would welcome the chance to discuss how I can contribute at CLAR AI.","tpl"), S("Thank you for considering my application.","tpl")],
                bare:[S("I would welcome the chance to discuss how I can contribute at CLAR AI.","tpl"), S("Thank you for considering my application.","tpl")] },
@@ -171,18 +176,18 @@ const L = {
                bareDrop: ["cd"] },
     evidence: [
       { req:"Full-Stack-Webanwendungen", concept:"Am deutlichsten passt meine Erfahrung im Bereich Full-Stack-Entwicklung.",
-        groups:[{ list:"Als Werkstudent Softwareentwicklung bei Brightloop GmbH (seit 03/2024) gehören dazu:", lines:["b1","b2"] }] },
+        groups:[{ list:"Als Werkstudent Softwareentwicklung bei Brightloop GmbH (seit 03/2024) gehören dazu:", lines:["b1","b2","b5"] }] },
       { req:"KI: Foundation Models, Retrieval, Agenten", concept:"Ebenso passt meine Erfahrung im Bereich KI-Engineering.",
-        groups:[{ list:"In derselben Rolle gehört dazu:", lines:["b4"] }],
+        groups:[{ list:"In derselben Rolle gehören dazu:", lines:["b4","b6"] }],
         tail: S("Ich arbeite mit der OpenAI API, LangChain und Retrieval-Augmented Generation.","fact") },
       { req:"Go-live: CI/CD bis Monitoring", concept:"Außerdem passt meine Erfahrung im Bereich Deployment und Monitoring.",
         groups:[{ list:"Bei Brightloop GmbH:", lines:["b3"] },
-                { list:"Zuvor als Praktikant Softwareentwicklung bei Nordwerk Analytics:", lines:["n2"] }] },
+                { list:"Zuvor als Praktikant Softwareentwicklung bei Nordwerk Analytics:", lines:["n2","n1"] }] },
       { req:"Kundennähe, Deutsch & Englisch", concept:"Schließlich passt meine Erfahrung im Bereich Kundenarbeit.",
-        groups:[{ list:"Als Customer Success Associate bei Lumen Retail (2021–2023) gehörten dazu:", lines:["l1","l2"] }] },
+        groups:[{ list:"Als Customer Success Associate bei Lumen Retail (2021–2023) gehörten dazu:", lines:["l1","l2","l3"] }] },
     ],
     motivation: { full:[S("Mich reizt die Arbeit an der Schnittstelle zwischen Software und echtem Betrieb. Zwei Jahre im Customer Success haben mir gezeigt, wie viel davon abhängt, die Abläufe von Kundinnen und Kunden zu verstehen, bevor die erste Zeile Code entsteht. Genau das möchte ich in Kundenprojekte einbringen.","pp")],
-                  bare:[S("Diese Erfahrung möchte ich gern bei CLAR AI einbringen.","tpl")] },
+                  bare:[S("PROFILE","cv"), S("Diese Erfahrung möchte ich gern bei CLAR AI einbringen.","tpl")] },
     closing: { full:[S("Ich stehe ab März 2027 für ein Praktikum von bis zu sechs Monaten zur Verfügung und bin bereit umzuziehen.","pp"),
                      S("Über die Einladung zu einem persönlichen Gespräch freue ich mich.","tpl")],
                bare:[S("Über die Einladung zu einem persönlichen Gespräch freue ich mich.","tpl")] },
@@ -243,12 +248,24 @@ function render(){
   const open = D.opening.full.filter(s => !(inputs === "bare" && D.opening.bareDrop.includes(s.s)));
   slot("1 opening", sentences(open) + (inputs==="bare" ? ` <span class="missing">[no Company Description → sentence dropped]</span>` : ""), open.map(s=>s.t).join(" "));
 
-  D.evidence.slice(0, n).forEach((ev, i) => {
+  // Trim rule: while the body is over 400 words, drop the lowest-ranked extra
+  // CV line (3rd, then 2nd line of a group), last paragraph first.
+  let evs = JSON.parse(JSON.stringify(D.evidence.slice(0, n)));
+  const mot = D.motivation[inputs].map(x => x.t === "PROFILE" ? S(CV[lang].profile, "cv") : x);
+  const clo0 = D.closing[inputs];
+  const fixed = count(open.map(s=>s.t).concat(mot.map(s=>s.t), clo0.map(s=>s.t)).join(" "));
+  const evWords = () => evs.reduce((a, ev) => a + count(evidenceHtml(lang, ev, style).words), 0);
+  let dropped = 0;
+  outer: while (fixed + evWords() > 400) {
+    for (let k = 3; k >= 2; k--) for (let i = evs.length - 1; i >= 0; i--) for (const g of evs[i].groups)
+      if (g.lines.length >= k) { g.lines.pop(); dropped++; continue outer; }
+    break;
+  }
+  evs.forEach((ev, i) => {
     const r = evidenceHtml(lang, ev, style);
     slot(`${i+2} evidence: ${ev.req}`, r.html, r.words);
   });
 
-  const mot = D.motivation[inputs];
   slot(`${n+2} motivation`, sentences(mot) + (inputs==="bare" ? ` <span class="missing">[no Prepared Paragraph → template]</span>` : ""), mot.map(s=>s.t).join(" "));
   const clo = D.closing[inputs];
   slot(`${n+3} closing`, sentences(clo), clo.map(s=>s.t).join(" "));
@@ -257,12 +274,13 @@ function render(){
   document.getElementById("paper").innerHTML = out.join("").replace(/<p>\s*<\/p>/g,"");
 
   const total = stats.reduce((a, [,w]) => a + w, 0);
-  const quoted = D.evidence.slice(0,n).flatMap(e => e.groups.flatMap(g => g.lines)).length;
+  const quoted = evs.flatMap(e => e.groups.flatMap(g => g.lines)).length + (inputs==="bare" ? 1 : 0);
   const okTotal = total >= 250 && total <= 400;
   document.getElementById("stats").innerHTML =
     stats.map(([t,w]) => `<tr><td>${t}</td><td>${w} w</td></tr>`).join("") +
     `<tr><th>body words (Scorecard: 250–400)</th><th class="${okTotal?"ok":"bad"}">${total}</th></tr>` +
     `<tr><td>CV lines quoted (each once)</td><td>${quoted}</td></tr>` +
+    `<tr><td>CV lines dropped by the 400-word trim</td><td>${dropped}</td></tr>` +
     `<tr><td>top requirements covered</td><td>${n} of 5 labelled</td></tr>`;
 }
 document.querySelectorAll("input").forEach(i => i.addEventListener("change", render));
