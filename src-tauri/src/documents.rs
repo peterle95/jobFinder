@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod scorecard;
 mod technologies;
 
 pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";

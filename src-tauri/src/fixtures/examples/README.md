@@ -25,3 +25,17 @@ These are scenarios for the Scorecard in [#98](https://github.com/peterle95/jobF
 - `fittingPreparedParagraphs` uses the exact `##` title (without the marker) as its fixture ID. It names the expected match or untagged fallback for each slot, not everything written in that language.
 
 The labels are a human review reference, not generator output.
+
+## Run the Scorecard
+
+From the repository root, after generating the Tauri icons (`npm run desktop:icons`):
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml documents::scorecard -- --nocapture --test-threads=1
+```
+
+Use `scorecard_clar_ai` in place of `documents::scorecard` to run just one pair. Each test runs all four combinations even if one fails. It lists each failed check with details, then flags **new** failures and expectations that are **now passing**. The same tests run in CI through `cargo test`.
+
+`scorecard-expected.txt` records the v3 starting point. German CV runs stop at `primary_cv_not_english`, so their checks are marked blocked. The English CV runs can check rendered documents, requirement extraction, and the CV lines explicitly recorded in the letter. v3 has no per-sentence language or source records, no slot provenance for checking reused CV lines, and no input for Prepared Paragraphs or the fixed date. `cv-slot-reuse` is tracked separately so the missing provenance doesn't hide failures in the rest of `cv-integrity`. Replace those limitations with the actual checks as v4 adds the needed inputs and records; remove an expectation when its check passes, not just to make CI green.
+
+Rendered drafts are written to `src-tauri/target/scorecard/<pair>-<source>-<variant>/`. Blocked runs write `composition-error.txt` instead.
