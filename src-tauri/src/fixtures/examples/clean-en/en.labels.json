@@ -1,0 +1,60 @@
+{
+  "topRequirements": [
+    {
+      "postingLine": "You must make frontend dashboards accessible, including keyboard navigation.",
+      "acceptedCvLines": [
+        "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily.",
+        "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."
+      ]
+    },
+    {
+      "postingLine": "Build and ship full-stack web applications with React, TypeScript and Node.js.",
+      "acceptedCvLines": [
+        "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools."
+      ]
+    },
+    {
+      "postingLine": "Design REST APIs with PostgreSQL and enforce access controls.",
+      "acceptedCvLines": [
+        "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts."
+      ]
+    },
+    {
+      "postingLine": "Set up CI/CD pipelines with GitHub Actions and runtime monitoring.",
+      "acceptedCvLines": [
+        "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release.",
+        "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release."
+      ]
+    },
+    {
+      "postingLine": "Run customer interviews to map workflows and validate changes with users.",
+      "acceptedCvLines": [
+        "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them.",
+        "Ran customer demos of a booking workflow, wrote down the points where users hesitated, and confirmed the revised steps with the same group the following week."
+      ]
+    }
+  ],
+  "relevantBulletsByJob": {
+    "Working Student Software Developer – Lattice Orchard": [
+      "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them.",
+      "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools.",
+      "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts.",
+      "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release.",
+      "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."
+    ],
+    "Software Development Intern – Harbour Kite": [
+      "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily.",
+      "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release.",
+      "Ran customer demos of a booking workflow, wrote down the points where users hesitated, and confirmed the revised steps with the same group the following week."
+    ],
+    "Event Assistant – Lantern Hall": [],
+    "Library Assistant – Willow Reading Room": []
+  },
+  "relevantSkills": {
+    "Web": ["React", "TypeScript", "Node.js", "accessibility"],
+    "APIs and data": ["REST APIs", "PostgreSQL"],
+    "Cloud and delivery": ["CI/CD", "runtime monitoring", "GitHub Actions"],
+    "Collaboration": ["customer interviews", "workflow mapping"]
+  },
+  "fittingPreparedParagraphs": ["Making interfaces easier to use", "Start date and demo"]
+}

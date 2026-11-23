@@ -1,0 +1,61 @@
+{
+  "topRequirements": [
+    {
+      "postingLine": "Du programmierst sicher, idealerweise in Python oder TypeScript, und kennst dich mit APIs und Datenbanken aus.",
+      "acceptedCvLines": [
+        "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten.",
+        "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte."
+      ]
+    },
+    {
+      "postingLine": "Du baust Dashboards, Automationen und Schnittstellen (CRM, Buchhaltung, Kalender, Werbekonten).",
+      "acceptedCvLines": [
+        "Entwickelte ein Dashboard mit React und TypeScript für den Support, verbesserte anschließend die Tastaturnavigation und testete die wichtigsten Abläufe mit den täglichen Nutzern.",
+        "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte.",
+        "Ergänzte einen Python-Job, der Kalendereinträge mit CRM-Datensätzen abglich, Termine ohne Verantwortliche markierte und dem Supportteam täglich einen Bericht zur Bearbeitung bereitstellte."
+      ]
+    },
+    {
+      "postingLine": "Du baust sicher mit KI, idealerweise mit Claude, Claude Code oder MCP.",
+      "acceptedCvLines": [
+        "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer."
+      ]
+    },
+    {
+      "postingLine": "Du entwickelst unser Kundenportal und unsere internen Tools weiter.",
+      "acceptedCvLines": [
+        "Entwickelte und veröffentlichte ein Full-Stack-Kundenportal mit React, TypeScript und Node.js, damit das Versandteam offene Anfragen sehen und ihren Status ohne Werkzeugwechsel aktualisieren konnte.",
+        "Überarbeitete das Anfrageformular im React-Portal, damit Nutzer mit der Tastatur Validierungsmeldungen erreichen, ohne Maus weiterarbeiten und nach einem Übermittlungsfehler ihren Entwurf wiederherstellen konnten."
+      ]
+    },
+    {
+      "postingLine": "Sehr gute Deutschkenntnisse (C1 oder höher).",
+      "acceptedCvLines": ["Deutsch: C1"]
+    }
+  ],
+  "relevantBulletsByJob": {
+    "Werkstudentin Softwareentwicklung – Lattice Orchard": [
+      "Entwickelte und veröffentlichte ein Full-Stack-Kundenportal mit React, TypeScript und Node.js, damit das Versandteam offene Anfragen sehen und ihren Status ohne Werkzeugwechsel aktualisieren konnte.",
+      "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten.",
+      "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer.",
+      "Richtete CI/CD mit GitHub Actions und eine Laufzeitüberwachung ein, damit das Team fehlgeschlagene Bereitstellungen erkennen und einer Veröffentlichung zuordnen konnte.",
+      "Schrieb die technische Dokumentation zu Zugriffskontrollen und Aufbewahrungsregeln im Portal und zeigte dem Betriebsteam anhand eines Beispiels, wie es Kundendaten korrigieren konnte.",
+      "Überarbeitete das Anfrageformular im React-Portal, damit Nutzer mit der Tastatur Validierungsmeldungen erreichen, ohne Maus weiterarbeiten und nach einem Übermittlungsfehler ihren Entwurf wiederherstellen konnten."
+    ],
+    "Praktikantin Softwareentwicklung – Harbour Kite": [
+      "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte.",
+      "Entwickelte ein Dashboard mit React und TypeScript für den Support, verbesserte anschließend die Tastaturnavigation und testete die wichtigsten Abläufe mit den täglichen Nutzern.",
+      "Dokumentierte, welche CRM-Felder der Kalenderimport lesen durfte und wann seine zwischengespeicherten Kopien gelöscht wurden, und prüfte diese Regeln vor der Einführung mit dem Supportteam.",
+      "Ergänzte einen Python-Job, der Kalendereinträge mit CRM-Datensätzen abglich, Termine ohne Verantwortliche markierte und dem Supportteam täglich einen Bericht zur Bearbeitung bereitstellte."
+    ],
+    "Veranstaltungsassistenz – Lantern Hall": [],
+    "Bibliotheksassistenz – Willow Reading Room": []
+  },
+  "relevantSkills": {
+    "Web": ["TypeScript"],
+    "Schnittstellen und Daten": ["Python", "REST-APIs", "SQL", "PostgreSQL"],
+    "KI": ["Claude"],
+    "Zusammenarbeit": ["technische Dokumentation"]
+  },
+  "fittingPreparedParagraphs": ["Werkzeuge für den Arbeitsalltag", "Eintrittstermin und Projektbeispiel"]
+}

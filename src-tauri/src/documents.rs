@@ -2663,7 +2663,7 @@ Frontend developer with experience building React and TypeScript applications.
         }
     }
 
-    const INNOSOLV: &str = include_str!("fixtures/innosolv-linkedin-posting.txt");
+    const INNOSOLV: &str = include_str!("fixtures/examples/innosolv/posting.txt");
 
     const TECHNOLOGY_CV: &str = "# Alex Example
 

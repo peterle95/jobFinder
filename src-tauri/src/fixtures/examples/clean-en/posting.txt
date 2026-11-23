@@ -1,0 +1,19 @@
+Frontend Software Developer at Fieldnote Transit
+Leeds, United Kingdom · Hybrid
+
+About Us
+Fieldnote Transit makes planning software for regional transport operators.
+
+Responsibilities
+Build and ship full-stack web applications with React, TypeScript and Node.js.
+Design REST APIs with PostgreSQL and enforce access controls.
+Set up CI/CD pipelines with GitHub Actions and runtime monitoring.
+Run customer interviews to map workflows and validate changes with users.
+
+Qualifications
+You must make frontend dashboards accessible, including keyboard navigation.
+Experience with Kubernetes is preferred.
+
+Benefits
+£42,000 to £48,000 a year
+We offer a travel allowance and a training budget.

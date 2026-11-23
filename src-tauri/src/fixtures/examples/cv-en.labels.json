@@ -1,0 +1,10 @@
+{
+  "applicantName": "Nora Linden",
+  "skills": {
+    "Web": ["React", "TypeScript", "Node.js", "HTML", "CSS", "accessibility"],
+    "APIs and data": ["Python", "REST APIs", "SQL", "PostgreSQL", "data validation"],
+    "Cloud and delivery": ["Docker", "CI/CD", "runtime monitoring", "GitHub Actions"],
+    "AI": ["Claude", "retrieval", "evaluation datasets", "prompt design"],
+    "Collaboration": ["customer interviews", "workflow mapping", "technical documentation", "demos"]
+  }
+}

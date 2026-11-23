@@ -1,0 +1,61 @@
+{
+  "topRequirements": [
+    {
+      "postingLine": "Software Engineering: You write clean code fast and can spin up full-stack web applications from scratch (e.g. in React, Typescript and NodeJS or Python). You've already built and shipped things, not just followed tutorials.",
+      "acceptedCvLines": [
+        "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools."
+      ]
+    },
+    {
+      "postingLine": "Architect & Build the Solution: Translate unstructured business problems into robust, scalable AI agents. You'll design architectures, define APIs, and implement full-stack solutions that combine frontend interactivity with backend intelligence.",
+      "acceptedCvLines": [
+        "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts."
+      ]
+    },
+    {
+      "postingLine": "Drive Real-World Impact: Own the go-live process from CI/CD pipelines to runtime monitoring. You ship fast, iterate on user feedback and telemetry, and make sure your agentic system delivers measurable value in live environments.",
+      "acceptedCvLines": [
+        "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release.",
+        "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release."
+      ]
+    },
+    {
+      "postingLine": "AI Native: You think like an AI engineer, build on top of foundation models and understand combining model capabilities with retrieval, voice AI, multi-agent architectures, external tools etc. You're excited about designing new abstractions for reasoning, memory, and interaction - the emerging blocks of agentic software.",
+      "acceptedCvLines": [
+        "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used."
+      ]
+    },
+    {
+      "postingLine": "Deconstruct the Challenge: Immerse yourself in our customers' operations, collaborating with everyone from operators to executives to map messy workflows and high-impact opportunities.",
+      "acceptedCvLines": [
+        "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them.",
+        "Ran customer demos of a booking workflow, wrote down the points where users hesitated, and confirmed the revised steps with the same group the following week."
+      ]
+    }
+  ],
+  "relevantBulletsByJob": {
+    "Working Student Software Developer – Lattice Orchard": [
+      "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them.",
+      "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools.",
+      "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts.",
+      "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used.",
+      "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release.",
+      "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."
+    ],
+    "Software Development Intern – Harbour Kite": [
+      "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily.",
+      "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release.",
+      "Ran customer demos of a booking workflow, wrote down the points where users hesitated, and confirmed the revised steps with the same group the following week."
+    ],
+    "Event Assistant – Lantern Hall": [],
+    "Library Assistant – Willow Reading Room": []
+  },
+  "relevantSkills": {
+    "Web": ["React", "TypeScript", "Node.js"],
+    "APIs and data": ["Python", "REST APIs"],
+    "Cloud and delivery": ["CI/CD", "runtime monitoring", "GitHub Actions"],
+    "AI": ["retrieval"],
+    "Collaboration": ["customer interviews", "workflow mapping"]
+  },
+  "fittingPreparedParagraphs": ["Learning through deployments", "Start date and demo"]
+}

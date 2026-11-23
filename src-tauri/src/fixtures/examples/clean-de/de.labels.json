@@ -1,0 +1,54 @@
+{
+  "topRequirements": [
+    {
+      "postingLine": "Du automatisierst Kalender- und CRM-Importe mit Python und SQL.",
+      "acceptedCvLines": [
+        "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte.",
+        "Ergänzte einen Python-Job, der Kalendereinträge mit CRM-Datensätzen abglich, Termine ohne Verantwortliche markierte und dem Supportteam täglich einen Bericht zur Bearbeitung bereitstellte."
+      ]
+    },
+    {
+      "postingLine": "Du entwickelst REST-APIs mit PostgreSQL und prüfst die Zugriffsrechte.",
+      "acceptedCvLines": [
+        "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten."
+      ]
+    },
+    {
+      "postingLine": "Du entwickelst interne KI-Assistenten mit Claude und Dokumentenabruf.",
+      "acceptedCvLines": [
+        "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer."
+      ]
+    },
+    {
+      "postingLine": "Du dokumentierst Zugriffskontrollen und Regeln für die Aufbewahrung von Kundendaten.",
+      "acceptedCvLines": [
+        "Schrieb die technische Dokumentation zu Zugriffskontrollen und Aufbewahrungsregeln im Portal und zeigte dem Betriebsteam anhand eines Beispiels, wie es Kundendaten korrigieren konnte.",
+        "Dokumentierte, welche CRM-Felder der Kalenderimport lesen durfte und wann seine zwischengespeicherten Kopien gelöscht wurden, und prüfte diese Regeln vor der Einführung mit dem Supportteam."
+      ]
+    },
+    {
+      "postingLine": "Du hast sehr gute Deutschkenntnisse (C1 oder höher).",
+      "acceptedCvLines": ["Deutsch: C1"]
+    }
+  ],
+  "relevantBulletsByJob": {
+    "Werkstudentin Softwareentwicklung – Lattice Orchard": [
+      "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten.",
+      "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer.",
+      "Schrieb die technische Dokumentation zu Zugriffskontrollen und Aufbewahrungsregeln im Portal und zeigte dem Betriebsteam anhand eines Beispiels, wie es Kundendaten korrigieren konnte."
+    ],
+    "Praktikantin Softwareentwicklung – Harbour Kite": [
+      "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte.",
+      "Dokumentierte, welche CRM-Felder der Kalenderimport lesen durfte und wann seine zwischengespeicherten Kopien gelöscht wurden, und prüfte diese Regeln vor der Einführung mit dem Supportteam.",
+      "Ergänzte einen Python-Job, der Kalendereinträge mit CRM-Datensätzen abglich, Termine ohne Verantwortliche markierte und dem Supportteam täglich einen Bericht zur Bearbeitung bereitstellte."
+    ],
+    "Veranstaltungsassistenz – Lantern Hall": [],
+    "Bibliotheksassistenz – Willow Reading Room": []
+  },
+  "relevantSkills": {
+    "Schnittstellen und Daten": ["Python", "REST-APIs", "SQL", "PostgreSQL"],
+    "KI": ["Claude", "Dokumentenabruf"],
+    "Zusammenarbeit": ["technische Dokumentation"]
+  },
+  "fittingPreparedParagraphs": ["Werkzeuge für den Arbeitsalltag", "Eintrittstermin und Projektbeispiel"]
+}
