@@ -5,6 +5,8 @@
 //! list can ever be reported, so generic words ("APIs", "Datenbanken", "KI")
 //! never become a match.
 
+use std::{ops::Range, sync::OnceLock};
+
 /// One technology: the display name used in the letter and the spellings that
 /// count as naming it. An alias written in lower case matches in any ASCII
 /// case; an alias with a capital letter matches only as written, for names
@@ -104,25 +106,40 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
 /// "Spring". A match needs a boundary on both sides: the text's start or end,
 /// or a character that is neither alphanumeric nor `+` or `#`.
 pub(crate) fn mentioned(text: &str) -> Vec<&'static str> {
-    let mut aliases: Vec<(&str, &str)> = TECHNOLOGIES
-        .iter()
-        .flat_map(|technology| {
-            technology
-                .aliases
-                .iter()
-                .map(move |alias| (*alias, technology.name))
-        })
-        .collect();
-    aliases.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+    let mut found = Vec::new();
+    for (_, name) in mentions(text) {
+        if !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Same aliases and boundaries as `mentioned`, retaining spans so Evidence
+/// matching can consume each technology before splitting ordinary words.
+pub(super) fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, &'static str)> + '_ {
+    static ALIASES: OnceLock<Vec<(&str, &str)>> = OnceLock::new();
+    let aliases = ALIASES.get_or_init(|| {
+        let mut aliases: Vec<_> = TECHNOLOGIES
+            .iter()
+            .flat_map(|technology| {
+                technology
+                    .aliases
+                    .iter()
+                    .map(move |alias| (*alias, technology.name))
+            })
+            .collect();
+        aliases.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+        aliases
+    });
     // ASCII lowercasing keeps every byte offset, so a span found in `lower`
     // is the same span in `text`.
     let lower = text.to_ascii_lowercase();
-    let mut found = Vec::new();
     let mut index = 0;
-    while let Some(character) = text[index..].chars().next() {
-        let hit = boundary(text[..index].chars().next_back())
-            .then(|| {
-                aliases.iter().find(|(alias, _)| {
+    std::iter::from_fn(move || {
+        while let Some(character) = text[index..].chars().next() {
+            if boundary(text[..index].chars().next_back()) {
+                if let Some(&(alias, name)) = aliases.iter().find(|(alias, _)| {
                     let haystack = if alias.chars().any(|c| c.is_ascii_uppercase()) {
                         text
                     } else {
@@ -130,20 +147,16 @@ pub(crate) fn mentioned(text: &str) -> Vec<&'static str> {
                     };
                     haystack[index..].starts_with(alias)
                         && boundary(text[index + alias.len()..].chars().next())
-                })
-            })
-            .flatten();
-        match hit {
-            Some((alias, name)) => {
-                if !found.contains(name) {
-                    found.push(*name);
+                }) {
+                    let start = index;
+                    index += alias.len();
+                    return Some((start..index, name));
                 }
-                index += alias.len();
             }
-            None => index += character.len_utf8(),
+            index += character.len_utf8();
         }
-    }
-    found
+        None
+    })
 }
 
 /// Up to `limit` technologies the posting names that the CV also names, in
