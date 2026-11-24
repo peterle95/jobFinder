@@ -138,10 +138,19 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     }
     let matcher = Matcher::new(&cv);
     let (cv_content, coverage) = compose_cv(&cv, &requirements, &matcher);
-    // Read from the posting's requirement sentences on both paths; the saved
-    // report's criteria never name technologies.
+    // Read from the posting on both paths, using the same extraction as the
+    // direct requirements or, for saved generation, the Evaluation filter.
     let technologies = if request.kinds.iter().any(|kind| kind == "cover_letter") {
-        technologies::matched(&selected_text(request.posting), &text, LETTER_TECHNOLOGIES)
+        let selected = if request.report.is_some() {
+            selected_text(request.posting)
+        } else {
+            requirements
+                .iter()
+                .map(|r| r.title.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        technologies::matched(&selected, &text, LETTER_TECHNOLOGIES)
     } else {
         Vec::new()
     };
@@ -643,10 +652,17 @@ fn parse_skill_group(text: &str) -> SkillGroup {
         *index <= 80 && !text[..*index].contains(',') && !text[..*index].contains("http")
     });
     let (prefix, rest) = match colon {
-        Some(index) => (
-            Some(text[..=index].trim().to_owned()),
-            text[index + 1..].trim(),
-        ),
+        Some(index) => {
+            let mut end = index + 1;
+            // In `**Skills:** Rust`, the closing marker belongs to the label.
+            if let Some(marker) = ["**", "__"]
+                .into_iter()
+                .find(|marker| text.starts_with(marker) && text[end..].starts_with(marker))
+            {
+                end += marker.len();
+            }
+            (Some(text[..end].to_owned()), text[end..].trim())
+        }
         None => (None, text),
     };
     let items = if rest.is_empty() {
@@ -741,7 +757,9 @@ fn selected_text(posting: &str) -> String {
 }
 
 fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
-    let (selected, _) = crate::evaluation::filter::prepare(posting);
+    use crate::evaluation::filter::{direct_requirements, direct_weight};
+
+    let selected = direct_requirements(posting);
     if selected.is_empty() {
         return Err(error(
             "no_requirements",
@@ -751,7 +769,7 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
     Ok(selected
         .into_iter()
         .map(|requirement| {
-            let weight = direct_weight(&requirement.heading);
+            let weight = direct_weight(&requirement);
             let tokens = meaningful_tokens(&requirement.text);
             Requirement {
                 title: requirement.text,
@@ -763,33 +781,6 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
             }
         })
         .collect())
-}
-
-fn direct_weight(heading: &str) -> u8 {
-    let heading = normalize_heading(heading);
-    if heading.contains("nice to have")
-        || heading.contains("preferred")
-        || heading.contains("bonus")
-        || heading.contains("optional")
-        || heading.contains("wunschenswert")
-        || heading.contains("wünschenswert")
-        || heading.contains("von vorteil")
-        || heading.contains("plus")
-    {
-        1
-    } else if heading.contains("required")
-        || heading.contains("must have")
-        || heading.contains("minimum")
-        || heading.contains("essential")
-        || heading.contains("requirements")
-        || heading.contains("qualifications")
-        || heading.contains("anforderungen")
-        || heading.contains("voraussetzungen")
-    {
-        3
-    } else {
-        2
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1906,6 +1897,10 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     fn compose_with_posting(report: &Value, kinds: &[&str], posting: &str) -> Output {
+        compose_example(Some(report), kinds, posting)
+    }
+
+    fn compose_example(report: Option<&Value>, kinds: &[&str], posting: &str) -> Output {
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
         let kinds = kinds
@@ -1914,7 +1909,7 @@ Frontend developer with experience building React and TypeScript applications.
             .collect::<Vec<_>>();
         compose(&Request {
             posting,
-            report: Some(report),
+            report,
             snapshots: &snapshots,
             kinds: &kinds,
             company: Some("Acme"),
@@ -1924,6 +1919,138 @@ Frontend developer with experience building React and TypeScript applications.
             source_url: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn clar_ai_draft_keeps_duties_and_qualifications_not_employer_prose() {
+        // The LinkedIn paste from issue #74, with no private Career Materials.
+        let posting = include_str!("fixtures/examples/clar-ai/posting.txt");
+        let output = compose_example(None, &["cv"], posting);
+        let requirements = &output.coverage.requirements;
+        for genuine in [
+            "define APIs",
+            "CI/CD pipelines",
+            "React, Typescript and NodeJS",
+            "German & English",
+        ] {
+            assert!(
+                requirements.iter().any(|r| r.title.contains(genuine)),
+                "missing {genuine}"
+            );
+        }
+        for context in [
+            "CLAR AI",
+            "Forward Deployed Engineer (FDE) - Praktikum",
+            "clicked apply",
+            "About the job",
+            "Putting AI to work",
+            "We work on-site",
+            "no ordinary internship",
+            "want to be pushed",
+            "detailed roadmap",
+            "Real Ownership from Day One",
+            "paid well",
+            "Let's put AI to work",
+            "What Makes You a Great Fit",
+        ] {
+            assert!(
+                !requirements.iter().any(|r| r.title.contains(context)),
+                "unexpected requirement: {context}"
+            );
+        }
+        assert!(requirements.iter().all(|r| r.weight == 2));
+    }
+
+    #[test]
+    fn german_posting_without_known_sections_uses_explicit_requirements() {
+        let posting = "Beispiel GmbH\n\
+            Softwareentwickler (m/w/d)\n\
+            Berlin · vor 2 Tagen · 10 Bewerbungen\n\
+            About the job\n\
+            Unsere Mission: Wir verändern die Zukunft.\n\
+            ## Kurz & knapp\n\
+            Wir bieten Erfahrung in einem jungen Team.\n\
+            Du musst Python sicher beherrschen.\n\
+            Mindestens 3 Jahre Erfahrung mit SQL.\n\
+            Du entwickelst REST-APIs.\n\
+            Erfahrung mit Kubernetes ist wünschenswert.\n\
+            Du bist fit in Rust.\n\
+            Gestalte die Zukunft mit uns!";
+        let output = compose_example(None, &["cv", "cover_letter"], posting);
+        assert_eq!(
+            output
+                .coverage
+                .requirements
+                .iter()
+                .map(|r| (r.title.as_str(), r.weight))
+                .collect::<Vec<_>>(),
+            [
+                ("Du musst Python sicher beherrschen.", 3),
+                ("Mindestens 3 Jahre Erfahrung mit SQL.", 3),
+                ("Du entwickelst REST-APIs.", 2),
+                ("Erfahrung mit Kubernetes ist wünschenswert.", 1),
+            ]
+        );
+
+        let report = json!({"criteria": [
+            {"title": "Du bist fit in Rust.", "weight": 73, "status": "meets"},
+            {"title": "Erfahrung mit Kubernetes ist wünschenswert.", "weight": 27, "status": "misses"}
+        ]});
+        let saved = compose_example(Some(&report), &["cv"], posting);
+        assert_eq!(
+            saved
+                .coverage
+                .requirements
+                .iter()
+                .map(|r| (r.title.as_str(), r.weight, r.status.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Du bist fit in Rust.", 73, "meets"),
+                ("Erfahrung mit Kubernetes ist wünschenswert.", 27, "misses")
+            ]
+        );
+    }
+
+    #[test]
+    fn glued_german_sections_keep_neutral_weights_and_explicit_preferences() {
+        let output = compose_example(
+            None,
+            &["cv"],
+            "Deine Rolle und AufgabenDu entwickelst APIs.\n\
+             Was dich auszeichnetDeutsch auf C1-Niveau.\n\
+             Erfahrung mit Rust ist erforderlich.\n\
+             Erfahrung mit Kubernetes ist von Vorteil.\n\
+             Unsere WerteWir arbeiten mit Menschen mit viel Erfahrung.",
+        );
+        assert_eq!(
+            output
+                .coverage
+                .requirements
+                .iter()
+                .map(|r| (r.title.as_str(), r.weight))
+                .collect::<Vec<_>>(),
+            [
+                ("Du entwickelst APIs.", 2),
+                ("Deutsch auf C1-Niveau.", 2),
+                ("Erfahrung mit Rust ist erforderlich.", 3),
+                ("Erfahrung mit Kubernetes ist von Vorteil.", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn excludes_a_benefits_section_glued_to_a_duty_on_the_same_line() {
+        let output = compose_example(
+            None,
+            &["cv"],
+            "ResponsibilitiesBuild APIs.BenefitsWe reimburse childcare.",
+        );
+        let requirements = output.coverage.requirements;
+        assert_eq!(requirements.len(), 1);
+        assert_eq!(
+            (requirements[0].title.as_str(), requirements[0].weight),
+            ("Build APIs.", 2)
+        );
     }
 
     #[test]
@@ -2514,7 +2641,8 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn direct_requirements_use_heading_weights_and_select_cv_lines() {
-        let posting = "Requirements:\nReact and TypeScript\nREST APIs\nNice to have:\nKubernetes";
+        let posting =
+            "Required qualifications:\nReact and TypeScript\nREST APIs\nNice to have:\nKubernetes";
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
         let kinds = vec!["cv".to_owned()];
