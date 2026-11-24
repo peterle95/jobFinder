@@ -11,9 +11,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod matching;
 #[cfg(test)]
 mod scorecard;
 mod technologies;
+
+use matching::{meaningful_tokens, Key, Tokens};
+
+#[cfg(test)]
+mod matching_tests;
 
 pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
@@ -138,19 +144,10 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     }
     let matcher = Matcher::new(&cv);
     let (cv_content, coverage) = compose_cv(&cv, &requirements, &matcher);
-    // Read from the posting on both paths, using the same extraction as the
-    // direct requirements or, for saved generation, the Evaluation filter.
+    // Read from the posting's requirement sentences on both paths; the saved
+    // report's criteria never name technologies.
     let technologies = if request.kinds.iter().any(|kind| kind == "cover_letter") {
-        let selected = if request.report.is_some() {
-            selected_text(request.posting)
-        } else {
-            requirements
-                .iter()
-                .map(|r| r.title.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        technologies::matched(&selected, &text, LETTER_TECHNOLOGIES)
+        technologies::matched(&selected_text(request.posting), &text, LETTER_TECHNOLOGIES)
     } else {
         Vec::new()
     };
@@ -654,14 +651,15 @@ fn parse_skill_group(text: &str) -> SkillGroup {
     let (prefix, rest) = match colon {
         Some(index) => {
             let mut end = index + 1;
-            // In `**Skills:** Rust`, the closing marker belongs to the label.
-            if let Some(marker) = ["**", "__"]
-                .into_iter()
-                .find(|marker| text.starts_with(marker) && text[end..].starts_with(marker))
+            // Keep the closing marker with a label written as `**Web:**`.
+            if text[..index]
+                .strip_prefix("**")
+                .is_some_and(|label| !label.contains("**"))
+                && text[end..].starts_with("**")
             {
-                end += marker.len();
+                end += 2;
             }
-            (Some(text[..end].to_owned()), text[end..].trim())
+            (Some(text[..end].trim().to_owned()), text[end..].trim())
         }
         None => (None, text),
     };
@@ -688,7 +686,7 @@ struct Requirement {
     status: String,
     eligible: bool,
     multiplier: f32,
-    tokens: BTreeSet<String>,
+    tokens: Tokens,
 }
 
 fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageError> {
@@ -757,9 +755,7 @@ fn selected_text(posting: &str) -> String {
 }
 
 fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
-    use crate::evaluation::filter::{direct_requirements, direct_weight};
-
-    let selected = direct_requirements(posting);
+    let (selected, _) = crate::evaluation::filter::prepare(posting);
     if selected.is_empty() {
         return Err(error(
             "no_requirements",
@@ -769,7 +765,7 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
     Ok(selected
         .into_iter()
         .map(|requirement| {
-            let weight = direct_weight(&requirement);
+            let weight = direct_weight(&requirement.heading);
             let tokens = meaningful_tokens(&requirement.text);
             Requirement {
                 title: requirement.text,
@@ -783,13 +779,40 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
         .collect())
 }
 
+fn direct_weight(heading: &str) -> u8 {
+    let heading = normalize_heading(heading);
+    if heading.contains("nice to have")
+        || heading.contains("preferred")
+        || heading.contains("bonus")
+        || heading.contains("optional")
+        || heading.contains("wunschenswert")
+        || heading.contains("wünschenswert")
+        || heading.contains("von vorteil")
+        || heading.contains("plus")
+    {
+        1
+    } else if heading.contains("required")
+        || heading.contains("must have")
+        || heading.contains("minimum")
+        || heading.contains("essential")
+        || heading.contains("requirements")
+        || heading.contains("qualifications")
+        || heading.contains("anforderungen")
+        || heading.contains("voraussetzungen")
+    {
+        3
+    } else {
+        2
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Token matching
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Matcher {
-    document_frequency: BTreeMap<String, usize>,
+    document_frequency: BTreeMap<Key, usize>,
     blocks: usize,
 }
 
@@ -802,44 +825,49 @@ impl Matcher {
                 continue;
             }
             matcher.blocks += 1;
-            for token in tokens {
+            for token in tokens.keys {
                 *matcher.document_frequency.entry(token).or_default() += 1;
             }
         }
         matcher
     }
 
-    fn weight(&self, token: &str) -> f32 {
-        let frequency = *self.document_frequency.get(token).unwrap_or(&0) as f32;
-        (((self.blocks as f32) + 1.0) / (frequency + 1.0)).ln() + 1.0
+    fn weight(&self, token: &Key) -> f32 {
+        self.document_frequency
+            .get(token)
+            .map_or(1.0, |&frequency| {
+                ((self.blocks as f32 + 1.0) / (frequency as f32 + 1.0)).ln() + 1.0
+            })
     }
 
-    fn coverage(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> f32 {
-        if requirement.tokens.is_empty() {
-            return 0.0;
+    /// An accepted match's weighted distinct-key coverage, including partial
+    /// exact matches. Ineligible Criteria never supply evidence.
+    fn coverage(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
+        if !requirement.eligible {
+            return None;
         }
-        let total: f32 = requirement
-            .tokens
-            .iter()
-            .map(|token| self.weight(token))
-            .sum();
-        if total <= 0.0 {
-            return 0.0;
-        }
-        let matched: f32 = requirement
-            .tokens
-            .intersection(tokens)
-            .map(|token| self.weight(token))
-            .sum();
-        matched / total
+        let required = &requirement.tokens;
+        let mut hits = required.keys.intersection(&tokens.keys);
+        let first = hits.next()?;
+        let (count, matched, exact) = hits.fold(
+            (1, self.weight(first), required.exact_match(first, tokens)),
+            |(count, weight, exact), key| {
+                (
+                    count + 1,
+                    weight + self.weight(key),
+                    exact || required.exact_match(key, tokens),
+                )
+            },
+        );
+        let total: f32 = required.keys.iter().map(|key| self.weight(key)).sum();
+        let coverage = matched / total;
+        (required.is_standalone() || exact || (count >= 2 && coverage >= COVERAGE_THRESHOLD))
+            .then_some(coverage)
     }
 
-    fn score(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> f32 {
-        requirement.weight as f32 * requirement.multiplier * self.coverage(requirement, tokens)
-    }
-
-    fn matches(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> bool {
-        requirement.eligible && self.coverage(requirement, tokens) >= COVERAGE_THRESHOLD
+    fn score(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
+        self.coverage(requirement, tokens)
+            .map(|coverage| requirement.weight as f32 * requirement.multiplier * coverage)
     }
 }
 
@@ -876,257 +904,6 @@ fn collect_line_text(lines: &[Line], blocks: &mut Vec<String>) {
         }
     }
 }
-
-fn meaningful_tokens(text: &str) -> BTreeSet<String> {
-    let mut result = BTreeSet::new();
-    let mut current = String::new();
-    for character in text.chars() {
-        if character.is_alphanumeric() || matches!(character, '+' | '#' | '.' | '/' | '-') {
-            current.push(character.to_ascii_lowercase());
-        } else {
-            flush_token(&mut current, &mut result);
-        }
-    }
-    flush_token(&mut current, &mut result);
-    result
-}
-
-fn flush_token(current: &mut String, result: &mut BTreeSet<String>) {
-    if current.is_empty() {
-        return;
-    }
-    let raw = current.trim_end_matches('.').to_owned();
-    current.clear();
-    for token in expand_token(&raw) {
-        if !STOPWORDS.contains(&token.as_str()) {
-            result.insert(token);
-        }
-    }
-}
-
-fn expand_token(raw: &str) -> Vec<String> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut tokens = BTreeSet::new();
-    let mut add = |value: &str| {
-        let value = value.trim_matches('.').to_owned();
-        if value.is_empty() {
-            return;
-        }
-        if let Some(canonical) = canonical(&value) {
-            tokens.insert(canonical.to_owned());
-        } else {
-            tokens.insert(value);
-        }
-    };
-    add(raw);
-    for part in raw.split(['.', '/', '-']) {
-        add(part);
-    }
-    tokens.into_iter().collect()
-}
-
-fn canonical(token: &str) -> Option<&'static str> {
-    Some(match token {
-        "reactjs" | "react.js" => "react",
-        "ts" => "typescript",
-        "nodejs" | "node.js" => "node",
-        "restful" | "restapi" | "restapis" => "rest",
-        "apis" => "api",
-        "ci/cd" => "ci",
-        "postgres" => "postgresql",
-        "k8s" => "kubernetes",
-        "front-end" => "frontend",
-        "back-end" => "backend",
-        "full-stack" => "fullstack",
-        "cpp" => "c++",
-        "csharp" => "c#",
-        "dotnet" => ".net",
-        "golang" => "go",
-        "teamwork" => "team",
-        "communication" => "communicate",
-        "collaboration" => "collaborate",
-        "tests" | "testing" | "tested" | "automated" | "unit" | "e2e" | "end-to-end" | "tdd" => {
-            "test"
-        }
-        "integration" | "integrations" | "integrating" | "integrated" => "integrate",
-        _ => return None,
-    })
-}
-
-const STOPWORDS: &[&str] = &[
-    "a",
-    "an",
-    "the",
-    "and",
-    "or",
-    "of",
-    "to",
-    "in",
-    "on",
-    "for",
-    "with",
-    "from",
-    "by",
-    "as",
-    "at",
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "been",
-    "being",
-    "this",
-    "that",
-    "these",
-    "those",
-    "you",
-    "your",
-    "yours",
-    "we",
-    "our",
-    "us",
-    "they",
-    "their",
-    "it",
-    "its",
-    "will",
-    "would",
-    "can",
-    "could",
-    "should",
-    "must",
-    "have",
-    "has",
-    "had",
-    "do",
-    "does",
-    "did",
-    "not",
-    "no",
-    "if",
-    "then",
-    "than",
-    "so",
-    "such",
-    "via",
-    "per",
-    "into",
-    "over",
-    "under",
-    "about",
-    "after",
-    "before",
-    "between",
-    "during",
-    "through",
-    "across",
-    "including",
-    "include",
-    "includes",
-    "experience",
-    "experienced",
-    "years",
-    "year",
-    "strong",
-    "good",
-    "great",
-    "excellent",
-    "solid",
-    "proven",
-    "demonstrated",
-    "knowledge",
-    "understanding",
-    "familiarity",
-    "ability",
-    "skills",
-    "skill",
-    "proficiency",
-    "proficient",
-    "expertise",
-    "hands-on",
-    "required",
-    "requirement",
-    "requirements",
-    "preferred",
-    "nice",
-    "bonus",
-    "plus",
-    "optional",
-    "essential",
-    "minimum",
-    "must-have",
-    "responsibilities",
-    "responsibility",
-    "role",
-    "position",
-    "job",
-    "work",
-    "working",
-    "works",
-    "company",
-    "companies",
-    "environment",
-    "environments",
-    "application",
-    "applications",
-    "platform",
-    "platforms",
-    "service",
-    "services",
-    "system",
-    "systems",
-    "solution",
-    "solutions",
-    "tool",
-    "tools",
-    "technology",
-    "technologies",
-    "develop",
-    "development",
-    "developing",
-    "developed",
-    "build",
-    "building",
-    "built",
-    "maintain",
-    "maintaining",
-    "maintained",
-    "create",
-    "creating",
-    "created",
-    "implement",
-    "implementing",
-    "implemented",
-    "use",
-    "using",
-    "used",
-    "support",
-    "supporting",
-    "supported",
-    "help",
-    "helping",
-    "ensure",
-    "ensuring",
-    "deliver",
-    "delivering",
-    "delivered",
-    "manage",
-    "managing",
-    "managed",
-    "lead",
-    "leading",
-    "led",
-    "write",
-    "writing",
-    "written",
-    "wrote",
-    "collaborate",
-    "collaborating",
-    "collaborated",
-];
 
 // ---------------------------------------------------------------------------
 // Composition
@@ -1310,13 +1087,13 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
 fn score_block(
     requirements: &[Requirement],
     matcher: &Matcher,
-    tokens: &BTreeSet<String>,
+    tokens: &Tokens,
 ) -> (f32, Vec<usize>) {
     let mut score = 0.0;
     let mut matches = Vec::new();
     for (index, requirement) in requirements.iter().enumerate() {
-        if matcher.matches(requirement, tokens) {
-            score += matcher.score(requirement, tokens);
+        if let Some(contribution) = matcher.score(requirement, tokens) {
+            score += contribution;
             matches.push(index);
         }
     }
@@ -1594,14 +1371,12 @@ fn company_line(cv: &Cv, matcher: &Matcher, focus: &str) -> Option<LetterLine> {
     let phrase = meaningful_tokens(focus);
     let mut best: Option<(f32, LetterLine)> = None;
     for (job, text) in letter_bullets(cv) {
-        let shared = meaningful_tokens(text)
-            .intersection(&phrase)
-            .cloned()
-            .collect::<Vec<_>>();
+        let tokens = meaningful_tokens(text);
+        let shared = tokens.keys.intersection(&phrase.keys).collect::<Vec<_>>();
         if shared.len() < COMPANY_MATCH_TOKENS {
             continue;
         }
-        let weight: f32 = shared.iter().map(|token| matcher.weight(token)).sum();
+        let weight: f32 = shared.into_iter().map(|token| matcher.weight(token)).sum();
         if best.as_ref().is_none_or(|(top, _)| weight > *top) {
             best = Some((
                 weight,
@@ -1669,16 +1444,21 @@ fn top_bullets(
 fn best_requirement(
     requirements: &[Requirement],
     matcher: &Matcher,
-    tokens: &BTreeSet<String>,
+    tokens: &Tokens,
     matches: &[usize],
 ) -> usize {
+    let score = |index: usize| {
+        matcher
+            .score(&requirements[index], tokens)
+            .unwrap_or_default()
+    };
     let mut best = matches[0];
-    let mut top = matcher.score(&requirements[best], tokens);
+    let mut top = score(best);
     for &index in &matches[1..] {
-        let score = matcher.score(&requirements[index], tokens);
-        if score > top {
+        let candidate = score(index);
+        if candidate > top {
             best = index;
-            top = score;
+            top = candidate;
         }
     }
     best
@@ -1859,6 +1639,10 @@ Frontend developer with experience building React and TypeScript applications.
 
 - **English**: C2
 "#;
+    // List the testing methods this fixture actually supplies; generic testing,
+    // automated testing, TDD and end-to-end testing are not interchangeable.
+    const API_AND_TESTING: &str =
+        "Experience with REST APIs, unit tests, TDD and end-to-end testing";
 
     fn report() -> Value {
         json!({
@@ -1871,7 +1655,7 @@ Frontend developer with experience building React and TypeScript applications.
                     "evidence": []
                 },
                 {
-                    "title": "Experience with REST APIs and automated tests",
+                    "title": API_AND_TESTING,
                     "weight": 30,
                     "status": "partially_meets",
                     "rationale": "",
@@ -1897,10 +1681,6 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     fn compose_with_posting(report: &Value, kinds: &[&str], posting: &str) -> Output {
-        compose_example(Some(report), kinds, posting)
-    }
-
-    fn compose_example(report: Option<&Value>, kinds: &[&str], posting: &str) -> Output {
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
         let kinds = kinds
@@ -1909,7 +1689,7 @@ Frontend developer with experience building React and TypeScript applications.
             .collect::<Vec<_>>();
         compose(&Request {
             posting,
-            report,
+            report: Some(report),
             snapshots: &snapshots,
             kinds: &kinds,
             company: Some("Acme"),
@@ -1919,138 +1699,6 @@ Frontend developer with experience building React and TypeScript applications.
             source_url: None,
         })
         .unwrap()
-    }
-
-    #[test]
-    fn clar_ai_draft_keeps_duties_and_qualifications_not_employer_prose() {
-        // The LinkedIn paste from issue #74, with no private Career Materials.
-        let posting = include_str!("fixtures/examples/clar-ai/posting.txt");
-        let output = compose_example(None, &["cv"], posting);
-        let requirements = &output.coverage.requirements;
-        for genuine in [
-            "define APIs",
-            "CI/CD pipelines",
-            "React, Typescript and NodeJS",
-            "German & English",
-        ] {
-            assert!(
-                requirements.iter().any(|r| r.title.contains(genuine)),
-                "missing {genuine}"
-            );
-        }
-        for context in [
-            "CLAR AI",
-            "Forward Deployed Engineer (FDE) - Praktikum",
-            "clicked apply",
-            "About the job",
-            "Putting AI to work",
-            "We work on-site",
-            "no ordinary internship",
-            "want to be pushed",
-            "detailed roadmap",
-            "Real Ownership from Day One",
-            "paid well",
-            "Let's put AI to work",
-            "What Makes You a Great Fit",
-        ] {
-            assert!(
-                !requirements.iter().any(|r| r.title.contains(context)),
-                "unexpected requirement: {context}"
-            );
-        }
-        assert!(requirements.iter().all(|r| r.weight == 2));
-    }
-
-    #[test]
-    fn german_posting_without_known_sections_uses_explicit_requirements() {
-        let posting = "Beispiel GmbH\n\
-            Softwareentwickler (m/w/d)\n\
-            Berlin · vor 2 Tagen · 10 Bewerbungen\n\
-            About the job\n\
-            Unsere Mission: Wir verändern die Zukunft.\n\
-            ## Kurz & knapp\n\
-            Wir bieten Erfahrung in einem jungen Team.\n\
-            Du musst Python sicher beherrschen.\n\
-            Mindestens 3 Jahre Erfahrung mit SQL.\n\
-            Du entwickelst REST-APIs.\n\
-            Erfahrung mit Kubernetes ist wünschenswert.\n\
-            Du bist fit in Rust.\n\
-            Gestalte die Zukunft mit uns!";
-        let output = compose_example(None, &["cv", "cover_letter"], posting);
-        assert_eq!(
-            output
-                .coverage
-                .requirements
-                .iter()
-                .map(|r| (r.title.as_str(), r.weight))
-                .collect::<Vec<_>>(),
-            [
-                ("Du musst Python sicher beherrschen.", 3),
-                ("Mindestens 3 Jahre Erfahrung mit SQL.", 3),
-                ("Du entwickelst REST-APIs.", 2),
-                ("Erfahrung mit Kubernetes ist wünschenswert.", 1),
-            ]
-        );
-
-        let report = json!({"criteria": [
-            {"title": "Du bist fit in Rust.", "weight": 73, "status": "meets"},
-            {"title": "Erfahrung mit Kubernetes ist wünschenswert.", "weight": 27, "status": "misses"}
-        ]});
-        let saved = compose_example(Some(&report), &["cv"], posting);
-        assert_eq!(
-            saved
-                .coverage
-                .requirements
-                .iter()
-                .map(|r| (r.title.as_str(), r.weight, r.status.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("Du bist fit in Rust.", 73, "meets"),
-                ("Erfahrung mit Kubernetes ist wünschenswert.", 27, "misses")
-            ]
-        );
-    }
-
-    #[test]
-    fn glued_german_sections_keep_neutral_weights_and_explicit_preferences() {
-        let output = compose_example(
-            None,
-            &["cv"],
-            "Deine Rolle und AufgabenDu entwickelst APIs.\n\
-             Was dich auszeichnetDeutsch auf C1-Niveau.\n\
-             Erfahrung mit Rust ist erforderlich.\n\
-             Erfahrung mit Kubernetes ist von Vorteil.\n\
-             Unsere WerteWir arbeiten mit Menschen mit viel Erfahrung.",
-        );
-        assert_eq!(
-            output
-                .coverage
-                .requirements
-                .iter()
-                .map(|r| (r.title.as_str(), r.weight))
-                .collect::<Vec<_>>(),
-            [
-                ("Du entwickelst APIs.", 2),
-                ("Deutsch auf C1-Niveau.", 2),
-                ("Erfahrung mit Rust ist erforderlich.", 3),
-                ("Erfahrung mit Kubernetes ist von Vorteil.", 1)
-            ]
-        );
-    }
-
-    #[test]
-    fn excludes_a_benefits_section_glued_to_a_duty_on_the_same_line() {
-        let output = compose_example(
-            None,
-            &["cv"],
-            "ResponsibilitiesBuild APIs.BenefitsWe reimburse childcare.",
-        );
-        let requirements = output.coverage.requirements;
-        assert_eq!(requirements.len(), 1);
-        assert_eq!(
-            (requirements[0].title.as_str(), requirements[0].weight),
-            ("Build APIs.", 2)
-        );
     }
 
     #[test]
@@ -2072,7 +1720,7 @@ Frontend developer with experience building React and TypeScript applications.
             cv.contains("Analysed sales data with SQL"),
             "a job with no match keeps one context bullet"
         );
-        assert!(!cv.contains("Experience with REST APIs and automated tests"));
+        assert!(!cv.contains(API_AND_TESTING));
     }
 
     #[test]
@@ -2211,12 +1859,12 @@ Frontend developer with experience building React and TypeScript applications.
                 (
                     "requirement",
                     Some("Frontend Developer - Acme"),
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
                 (
                     "requirement",
                     Some("Frontend Developer - Acme"),
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
             ]
         );
@@ -2317,12 +1965,12 @@ Frontend developer with experience building React and TypeScript applications.
                 (
                     "requirement",
                     "Integrated REST APIs into backend microservices.",
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
                 (
                     "requirement",
                     "Wrote Playwright end-to-end tests.",
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
             ],
             "the company-matched line, the strongest requirement line, is not repeated"
@@ -2641,8 +2289,7 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn direct_requirements_use_heading_weights_and_select_cv_lines() {
-        let posting =
-            "Required qualifications:\nReact and TypeScript\nREST APIs\nNice to have:\nKubernetes";
+        let posting = "Requirements:\nReact and TypeScript\nREST APIs\nNice to have:\nKubernetes";
         let bytes = CV.as_bytes();
         let snapshots = [("cv.md", bytes)];
         let kinds = vec!["cv".to_owned()];

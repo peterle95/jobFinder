@@ -1,0 +1,176 @@
+# Hand-curated job-ad vocabulary. Entries checked against the European Commission's
+# ESCO classification (v1.2.1, https://esco.ec.europa.eu/), modified for jobFinder.
+# key | English label | German label | normalized EN forms | normalized DE forms | DE compound heads
+# * marks a concept with an exact multiword reading, including its compact spellings.
+# Use spaces for phrases; the matcher also recognizes their hyphenated spellings.
+
+# Work activities
+develop|development|Entwicklung|develop,develops,developed,developing,development|entwicklung,entwicklungen,entwickeln,entwickle,entwickelst,entwickelt,entwickelte,entwickelten,weiterentwicklung,weiterentwickeln,weiterentwickelt|entwicklung,entwicklungen
+build|building|Erstellung|build,builds,building,built|bauen,baue,baust,baut,baute,gebaut,erstellung,erstellen,erstellt|
+maintain|maintenance|Wartung|maintain,maintains,maintained,maintaining,maintenance|wartung,wartungen,warten,wartet,gewartet,instandhaltung|
+implement|implementation|Umsetzung|implement,implements,implemented,implementing,implementation,implementations|umsetzung,umsetzungen,umsetzen,umgesetzt,implementieren,implementiert,implementierung|
+test|testing|Testen|test,tests,testing,tested|test,tests,testen,testest,testet,testete,getestet,pruefung,pruefungen,pruefen,prueft,geprueft|
+deploy|deployment|Bereitstellung|deploy,deploys,deployed,deploying,deployment,deployments|bereitstellung,bereitstellungen,bereitstellen,bereitstellt,bereitgestellt,auslieferung,auslieferungen,ausliefern,ausgeliefert|bereitstellung,bereitstellungen
+automate|automation|Automatisierung|automate,automates,automated,automating,automation,automations|automation,automationen,automatisierung,automatisierungen,automatisieren,automatisierst,automatisiert,automatisierte,automatisierten|automatisierung,automatisierungen
+integrate|integration|Integration|integrate,integrates,integrated,integrating,integration,integrations|integration,integrationen,integrieren,integriert,integrierte|integration,integrationen
+optimize|optimization|Optimierung|optimize,optimizes,optimized,optimizing,optimization,optimise,optimises,optimised,optimising,optimisation|optimierung,optimierungen,optimieren,optimiert,optimierte|optimierung,optimierungen
+analyze|analysis|Analyse|analyze,analyzes,analyzed,analyzing,analyse,analyses,analysed,analysing,analysis|analyse,analysen,analysieren,analysiert,analysierte|analyse,analysen
+document|documentation|Dokumentation|document,documents,documented,documenting,documentation|dokumentation,dokumentationen,dokumentieren,dokumentierst,dokumentiert,dokumentierte|dokumentation,dokumentationen
+design|design|Konzeption|design,designs,designed,designing|design,designs,konzeption,konzeptionen,konzipieren,konzipiert,entwurf,entwuerfe,entwuerfen,entwerfen,entwirft,entworfen,entwarf|
+program|programming|Programmierung|program,programs,programmed,programming|programmierung,programmierungen,programmieren,programmierst,programmiert,programmierte|programmierung
+monitor|monitoring|Überwachung|monitor,monitors,monitored,monitoring|monitoring,ueberwachung,ueberwachungen,ueberwachen,ueberwacht|ueberwachung
+configure|configuration|Konfiguration|configure,configures,configured,configuring,configuration,configurations|konfiguration,konfigurationen,konfigurieren,konfiguriert|konfiguration
+migrate|migration|Migration|migrate,migrates,migrated,migrating,migration,migrations|migration,migrationen,migrieren,migriert,migrierte|migration,migrationen
+debug|debugging|Fehlersuche|debug,debugs,debugged,debugging|debuggen,debuggt,debugging,fehlersuche|
+refactor|refactoring|Refactoring|refactor,refactors,refactored,refactoring|refactoring,refactorings,refaktorieren,refaktoriert|
+validate|validation|Validierung|validate,validates,validated,validating,validation|validierung,validierungen,validieren,validiert,validierte|validierung,validierungen
+release|releasing|Veröffentlichung|release,releases,released,releasing,publish,publishes,published,publishing|release,releases,veroeffentlichung,veroeffentlichungen,veroeffentlichen,veroeffentlicht,veroeffentlichte|
+prototype|prototyping|Prototyping|prototype,prototypes,prototyped,prototyping|prototyp,prototypen,prototyping|
+collect|collection|Erfassung|collect,collects,collected,collecting,collection|erfassung,erfassungen,erfassen,erfasst,erfasste|
+synchronize|synchronization|Synchronisierung|sync,syncs,synced,syncing,synchronize,synchronizes,synchronized,synchronizing,synchronization,synchronise,synchronises,synchronised,synchronising,synchronisation|synchronisierung,synchronisierungen,synchronisieren,synchronisiert|
+import|importing|Import|import,imports,imported,importing|import,importe,importen,importieren,importiert|
+export|exporting|Export|export,exports,exported,exporting|export,exporte,exporten,exportieren,exportiert|
+identify|identification|Identifizierung|identify,identifies,identified,identifying,identification|identifizierung,identifizieren,identifiziert|
+prioritize|prioritization|Priorisierung|prioritize,prioritizes,prioritized,prioritizing,prioritization,prioritise,prioritised,prioritising|priorisierung,priorisierungen,priorisieren,priorisiert|
+plan|planning|Planung|plan,plans,planned,planning|planung,planungen,planen,plant,geplant|
+estimate|estimation|Aufwandsschätzung|estimate,estimates,estimated,estimating,estimation|aufwandsschaetzung,aufwandsschaetzungen,abschaetzen,abgeschaetzt|
+evaluate|evaluation|Auswertung|evaluate,evaluates,evaluated,evaluating,evaluation,evaluations|evaluation,evaluationen,evaluieren,evaluiert,auswertung,auswertungen,auswerten,ausgewertet|
+measure|measurement|Messung|measure,measures,measured,measuring,measurement,measurements|messung,messungen,messen,misst,gemessen|
+track|tracking|Nachverfolgung|track,tracks,tracked,tracking|nachverfolgung,nachverfolgen,nachverfolgt|
+update|updating|Aktualisierung|update,updates,updated,updating|aktualisierung,aktualisierungen,aktualisieren,aktualisiert|
+install|installation|Installation|install,installs,installed,installing,installation,installations|installation,installationen,installieren,installiert|
+operate|operation|Betrieb|operate,operates,operated,operating,operation,operations|betrieb,betriebe,betrieben,betreiben,betreibt|
+improve|improvement|Verbesserung|improve,improves,improved,improving,improvement,improvements|verbesserung,verbesserungen,verbessern,verbessert,verbesserte|
+containerize|containerization|Containerisierung|containerize,containerizes,containerized,containerizing,containerization,containerise,containerised,containerising|containerisierung,containerisierungen,containerisieren,containerisiert|
+log|logging|Protokollierung|logging,logged|protokollierung,protokollierungen,protokollieren,protokolliert,protokollierte|
+report|reporting|Berichterstattung|report,reports,reported,reporting|bericht,berichte,berichten,berichterstattung,berichtet|
+classify|classification|Klassifizierung|classify,classifies,classified,classifying,classification|klassifizierung,klassifizierungen,klassifizieren,klassifiziert|
+*migrate-data|migration of data|Datenmigration|migrate data,data migration,data migrations|datenmigration,datenmigrationen,daten migrieren|
+demo|demonstration|Vorführung|demo,demos,demonstration,demonstrations|vorfuehrung,vorfuehrungen,vorfuehren,vorgefuehrt|
+
+# Software nouns and qualities (not product or technology names)
+software|software|Software|software|software|
+application|applications|Anwendungen|app,apps,application,applications|app,apps,anwendung,anwendungen|
+interface|interfaces|Schnittstellen|interface,interfaces|schnittstelle,schnittstellen,interface,interfaces|schnittstelle,schnittstellen
+api|APIs|APIs|api,apis,application programming interface,application programming interfaces|api,apis,programmierschnittstelle,programmierschnittstellen|
+rest|REST|REST|rest,restful|rest,restful|
+database|databases|Datenbanken|database,databases|datenbank,datenbanken|datenbank,datenbanken
+data|data|Daten|data|daten|
+architecture|architecture|Architektur|architecture,architectures,architectural|architektur,architekturen|architektur,architekturen
+infrastructure|infrastructure|Infrastruktur|infrastructure,infrastructures|infrastruktur,infrastrukturen|infrastruktur
+security|security|Sicherheit|security,secure,securing,secured|sicherheit,sicher,sichere,sicheren|sicherheit
+customer|customers|Kunden|customer,customers|kunde,kunden,kundin,kundinnen|
+product|products|Produkte|product,products|produkt,produkte,produkten|
+ai|artificial intelligence|Künstliche Intelligenz|ai,artificial intelligence|ki,kuenstliche intelligenz,kuenstlicher intelligenz,kuenstlichen intelligenz|
+*machine-learning|machine learning|Maschinelles Lernen|machine learning,ml|maschinelles lernen,maschinellem lernen,maschinellen lernens,ml|
+frontend|frontend|Frontend|frontend,frontends,front end,front ends|frontend,frontends,front end,front ends|
+backend|backend|Backend|backend,backends,back end,back ends|backend,backends,back end,back ends|
+*fullstack|full-stack development|Full-Stack-Entwicklung|fullstack,full stack,full stack development,fullstack development|fullstack,full stack,fullstackentwicklung,full stack entwicklung|
+portal|portals|Portale|portal,portals|portal,portale,portalen|
+dashboard|dashboards|Dashboards|dashboard,dashboards|dashboard,dashboards|
+workflow|workflows|Arbeitsabläufe|workflow,workflows|workflow,workflows,arbeitsablauf,arbeitsablaeufe,arbeitsablaeufen,ablauf,ablaeufe,ablaeufen|
+pipeline|pipelines|Pipelines|pipeline,pipelines|pipeline,pipelines|
+component|components|Komponenten|component,components|komponente,komponenten|
+module|modules|Module|module,modules|modul,module,modulen|
+*library|software libraries|Softwarebibliotheken|software library,software libraries,code library,code libraries|softwarebibliothek,softwarebibliotheken|
+framework|frameworks|Frameworks|framework,frameworks|framework,frameworks|
+cloud|cloud computing|Cloud-Computing|cloud,cloud computing|cloud,cloud computing|
+container|containers|Container|container,containers|container,containern|
+microservice|microservices|Microservices|microservice,microservices|microservice,microservices|
+network|networks|Netzwerke|network,networks|netzwerk,netzwerke,netzwerken|netzwerk,netzwerke
+server|servers|Server|server,servers|server,servern|
+*source-code|source code|Quellcode|source code,sourcecode|quellcode,quellcodes|
+code|code|Code|code|code|
+repository|repositories|Repositorys|repository,repositories,repo,repos|repository,repositorys,repositories,repo,repos|
+*branch|code branches|Code-Branches|code branch,code branches|code branch,code branches,entwicklungszweig,entwicklungszweige|
+specification|specifications|Spezifikationen|specification,specifications|spezifikation,spezifikationen|
+dataset|datasets|Datensätze|dataset,datasets,data set,data sets|datensatz,datensaetze,datensaetzen|
+schema|schemas|Schemata|schema,schemas,schemata|schema,schemas,schemata|
+query|queries|Abfragen|query,queries|abfrage,abfragen|
+index|indexes|Indizes|index,indexes,indices,indexing,indexed|index,indexe,indizes,indizierung,indexierung|
+cache|caching|Zwischenspeicherung|cache,caches,cached,caching|cache,caches,zwischenspeicherung,zwischenspeichern,zwischengespeichert,zwischengespeicherte,zwischengespeicherten|
+latency|latency|Latenz|latency,latencies|latenz,latenzen|
+throughput|throughput|Durchsatz|throughput|durchsatz,durchsaetze,durchsaetzen|
+telemetry|telemetry|Telemetrie|telemetry|telemetrie|
+performance|performance|Leistung|performance|performance,leistung,leistungen|
+scalability|scalability|Skalierbarkeit|scalability,scalable,scale,scaling,scaled|skalierbarkeit,skalierbar,skalierbare,skalierbaren,skalieren,skaliert|
+reliability|reliability|Zuverlässigkeit|reliability,reliable|zuverlaessigkeit,zuverlaessig,zuverlaessige,zuverlaessigen|
+stability|stability|Stabilität|stability,stable|stabilitaet,stabil,stabile,stabilen|
+robustness|robustness|Robustheit|robustness,robust|robustheit,robust,robuste,robusten|
+usability|usability|Benutzerfreundlichkeit|usability,user friendly|benutzerfreundlichkeit,benutzerfreundlich,benutzerfreundliche,benutzerfreundlichen|
+accessibility|accessibility|Barrierefreiheit|accessibility,accessible|barrierefreiheit,barrierefrei,barrierefreie,barrierefreien|
+interactivity|interactivity|Interaktivität|interactivity,interactive|interaktivitaet,interaktiv,interaktive,interaktiven|
+internal|internal products|Interne Produkte|internal|intern,interne,internen,interner,internes|
+user|users|Nutzer|user,users|nutzer,nutzerin,nutzerinnen,nutzern,benutzer,benutzerin,benutzerinnen,benutzern,anwender,anwendern,anwenderinnen|
+feedback|feedback|Feedback|feedback|feedback,rueckmeldung,rueckmeldungen|
+bug|software bugs|Programmfehler|bug,bugs,software defect,software defects|bug,bugs,programmfehler,programmfehlern,softwarefehler,softwarefehlern|
+incident|incidents|Störungen|incident,incidents|stoerung,stoerungen,vorfall,vorfaelle,vorfaellen|
+authentication|authentication|Authentifizierung|authentication,authenticate,authenticates,authenticated|authentifizierung,authentifizierungen,authentifizieren,authentifiziert|
+authorization|authorization|Autorisierung|authorization,authorisation,authorize,authorizes,authorized,authorise,authorised|autorisierung,autorisierungen,autorisieren,autorisiert|
+encryption|encryption|Verschlüsselung|encryption,encrypt,encrypts,encrypted,encrypting|verschluesselung,verschluesselungen,verschluesseln,verschluesselt|
+backup|backups|Datensicherungen|backup,backups,back up|backup,backups,datensicherung,datensicherungen|
+privacy|data privacy|Datenschutz|privacy,data privacy,data protection|datenschutz,datenschutzkonform,datenschutzkonforme,datenschutzkonformen|
+*access-control|access control|Zugriffskontrollen|access control,access controls,access checks,access rights|zugriffskontrolle,zugriffskontrollen,zugriffsrechte,zugriffsrechten|
+*data-retention|data retention|Datenaufbewahrung|data retention,retention rule,retention rules,retention policy,retention policies|datenaufbewahrung,aufbewahrung,aufbewahrungsregel,aufbewahrungsregeln|
+retrieval|retrieval|Abruf|retrieval,retrieve,retrieves,retrieved|abruf,abrufen,abgerufen|
+*document-retrieval|document retrieval|Dokumentenabruf|document retrieval|dokumentenabruf,dokumenten abruf|
+assistant|digital assistants|Digitale Assistenten|assistant,assistants|assistent,assistenten,assistentin,assistentinnen|
+*language-model|language models|Sprachmodelle|language model,language models,llm,llms,large language model,large language models|sprachmodell,sprachmodelle,sprachmodellen,llm,llms|
+*foundation-model|foundation models|Basismodelle|foundation model,foundation models|basismodell,basismodelle,basismodellen|
+prompt|prompts|Prompts|prompt,prompts|prompt,prompts|
+*prompt-design|prompt design|Prompt-Design|prompt design,prompt engineering|prompt design,prompt engineering,promptgestaltung|
+agent|software agents|Softwareagenten|agent,agents,agentic|agent,agenten,agentisch,agentische,agentischen|
+calendar|calendars|Kalender|calendar,calendars|kalender,kalendern|
+form|forms|Formulare|form,forms|formular,formulare,formularen|
+request|requests|Anfragen|request,requests|anfrage,anfragen|
+navigation|navigation|Navigation|navigation,navigate,navigates,navigated|navigation,navigationen,navigieren,navigiert|
+*keyboard-navigation|keyboard navigation|Tastaturnavigation|keyboard navigation|tastaturnavigation,tastatur navigation|
+
+# Methods
+agile|agile methods|Agile Methoden|agile|agil,agile,agiler,agilen,agiles,agilem|
+scrum|Scrum|Scrum|scrum|scrum|
+kanban|Kanban|Kanban|kanban|kanban|
+*code-review|code review|Code-Reviews|code review,code reviews,codereview,codereviews|code review,code reviews,codereview,codereviews,codepruefung,codepruefungen|
+*ci-cd|continuous integration and delivery|Kontinuierliche Integration und Auslieferung|ci cd,cicd,continuous integration and delivery,continuous integration and deployment|ci cd,cicd,kontinuierliche integration und auslieferung,kontinuierliche integration und bereitstellung|
+*continuous-integration|continuous integration|Kontinuierliche Integration|continuous integration|kontinuierliche integration,kontinuierlicher integration|
+*continuous-delivery|continuous delivery|Kontinuierliche Auslieferung|continuous delivery|kontinuierliche auslieferung,kontinuierlicher auslieferung|
+*version-control|version control|Versionskontrolle|version control,source control|versionskontrolle,versionsverwaltung|
+*unit-testing|unit testing|Komponententests|unit test,unit tests,unit testing|unittest,unittests,unit test,unit tests,komponententest,komponententests|
+*integration-testing|integration testing|Integrationstests|integration test,integration tests,integration testing|integrationstest,integrationstests,integrationspruefung,integrationspruefungen|
+*e2e-testing|end-to-end testing|End-to-End-Tests|end to end test,end to end tests,end to end testing,e2e test,e2e tests,e2e testing|end to end test,end to end tests,e2e test,e2e tests|
+*test-automation|test automation|Testautomatisierung|test automation,automated test,automated tests,automated testing|testautomatisierung,automatisierter test,automatisierte tests,automatisierten tests|
+*tdd|test-driven development|Testgetriebene Entwicklung|tdd,test driven development|tdd,testgetriebene entwicklung,testgetriebener entwicklung|
+*quality-assurance|quality assurance|Qualitätssicherung|quality assurance,qa|qualitaetssicherung,qa|
+*runtime-monitoring|runtime monitoring|Laufzeitüberwachung|runtime monitoring|laufzeitueberwachung,laufzeit ueberwachung|
+*data-validation|data validation|Datenvalidierung|data validation,input validation|datenvalidierung,daten validierung,eingabevalidierung|
+*design-pattern|design patterns|Entwurfsmuster|design pattern,design patterns|entwurfsmuster,entwurfsmustern|
+*responsive-design|responsive design|Responsives Design|responsive design|responsives design,responsivem design|
+*user-experience|user experience|Benutzererfahrung|user experience,ux|benutzererfahrung,nutzererfahrung,ux|
+*user-interface|user interfaces|Benutzeroberflächen|user interface,user interfaces,ui|benutzeroberflaeche,benutzeroberflaechen,nutzeroberflaeche,nutzeroberflaechen,ui|
+*object-oriented|object-oriented programming|Objektorientierte Programmierung|object oriented programming,oop|objektorientierte programmierung,objektorientierter programmierung,oop|
+*functional-programming|functional programming|Funktionale Programmierung|functional programming|funktionale programmierung,funktionaler programmierung|
+*open-source|open source|Open Source|open source|open source,quelloffen,quelloffene,quelloffenen|
+*customer-interview|customer interviews|Kundengespräche|customer interview,customer interviews|kundengespraech,kundengespraeche,kundengespraechen,kundeninterview,kundeninterviews|
+*workflow-mapping|workflow mapping|Prozessanalyse|workflow mapping,process mapping,process analysis|prozessanalyse,prozessanalysen,prozessmodellierung|
+
+# Soft skills
+communication|communication|Kommunikation|communication,communicate,communicates,communicated,communicating,communicator|kommunikation,kommunizieren,kommuniziert,kommunikativ,kommunikative,kommunikativen|
+teamwork|teamwork|Teamfähigkeit|teamwork,team work|teamarbeit,teamfaehigkeit,teamfaehig,teamgeist|
+collaboration|collaboration|Zusammenarbeit|collaboration,collaborate,collaborates,collaborated,collaborating,collaborative|zusammenarbeit,zusammenarbeiten,zusammengearbeitet,kollaboration|
+ownership|ownership|Eigenverantwortung|ownership|eigenverantwortung,eigenverantwortlich,eigenverantwortliche,eigenverantwortlichen|
+independence|independent work|Selbstständiges Arbeiten|independent,independently|selbststaendig,selbststaendige,selbststaendigen,selbststaendiger,selbststaendigkeit,selbstaendig,selbstaendige,selbstaendigen,selbstaendigkeit|
+*problem-solving|problem solving|Problemlösung|problem solving,problem solver|problemloesung,problemloesungen,problemloesungsfaehigkeit|
+adaptability|adaptability|Anpassungsfähigkeit|adaptability,adaptable|anpassungsfaehigkeit,anpassungsfaehig,anpassungsfaehige|
+curiosity|curiosity|Neugier|curiosity,curious|neugier,neugierig,neugierige,neugierigen|
+creativity|creativity|Kreativität|creativity,creative|kreativitaet,kreativ,kreative,kreativen|
+empathy|empathy|Empathie|empathy,empathetic|empathie,empathisch,empathische,empathischen|
+mentoring|mentoring|Mentoring|mentor,mentors,mentored,mentoring|mentoring,mentorenarbeit|
+facilitation|facilitation|Moderation|facilitation,facilitate,facilitates,facilitated,facilitating|moderation,moderieren,moderiert|
+presentation|presentations|Präsentationen|presentation,presentations,presented,presenting|praesentation,praesentationen,praesentieren,praesentiert|
+stakeholder|stakeholders|Stakeholder|stakeholder,stakeholders|stakeholder,stakeholdern,interessengruppe,interessengruppen|
+negotiation|negotiation|Verhandlung|negotiation,negotiations,negotiate,negotiated,negotiating|verhandlung,verhandlungen,verhandeln,verhandelt|
+initiative|initiative|Eigeninitiative|initiative,self starter|eigeninitiative|
+*critical-thinking|critical thinking|Kritisches Denken|critical thinking|kritisches denken,kritischem denken|
+*time-management|time management|Zeitmanagement|time management|zeitmanagement|
+german|German|Deutsch|german,german language|deutsch,deutsche sprache,deutschkenntnisse,deutschkenntnissen|
+english|English|Englisch|english,english language|englisch,englische sprache,englischkenntnisse,englischkenntnissen|
