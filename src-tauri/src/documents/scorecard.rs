@@ -1,5 +1,9 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
-use super::{compose, Output, Request};
+use super::{
+    compose,
+    letter::{Slot, Template},
+    technologies, Language, Output, Request, LETTER_TEST_DATE,
+};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
@@ -161,6 +165,7 @@ fn run(pair: Pair) {
                 snapshots: if saved { &snapshots } else { &snapshots[..1] },
                 kinds: &kinds,
                 short_form: false,
+                letter_date: LETTER_TEST_DATE,
                 company: Some(&posting.company),
                 role: Some(&posting.role),
                 focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),
@@ -175,7 +180,8 @@ fn run(pair: Pair) {
                     Some((cv_text, letter)) => {
                         score_cv(pair.cv, cv_text, pair.lang, &cv, &labels, &mut fail);
                         score_letter(
-                            letter, &pair, &posting, &cv, &labels, prepared, &output, &mut fail,
+                            letter, &pair, &posting, &cv, &labels, prepared, full, &output,
+                            &mut fail,
                         );
                         for requirement in &output.coverage.requirements {
                             for excluded in &posting.excluded_posting_lines {
@@ -636,6 +642,7 @@ fn score_letter(
     cv: &CvLabels,
     labels: &PairLabels,
     prepared: &[(&str, &str)],
+    full: bool,
     output: &Output,
     fail: &mut impl FnMut(&str, String),
 ) {
@@ -693,57 +700,8 @@ fn score_letter(
     ) {
         fail(LETTER_FORM, detail);
     }
-    // v3 has quoted lines, not rendered sentence/slot provenance. Do not guess
-    // source types or template languages from the apparent language of prose.
-    fail(
-        LANGUAGE,
-        "v3 has no template or Prepared Paragraph language records".to_owned(),
-    );
-    fail(
-        LETTER_SOURCES,
-        "v3 has no complete sentence and template-slot provenance".to_owned(),
-    );
-    fail(
-        CV_SLOT_REUSE,
-        "v3 cannot rule out reusing a quoted CV line in a template slot".to_owned(),
-    );
-
-    let mut quotes = BTreeSet::new();
-    let mut requirement_quotes = BTreeSet::new();
-    if let Some(record) = &output.letter {
-        let primary_lines: BTreeSet<_> =
-            pair.cv.lines().map(|line| plain(unmarked(line))).collect();
-        for line in &record.lines {
-            let text = plain(&line.text);
-            if !primary_lines.contains(&text) {
-                fail(
-                    LETTER_SOURCES,
-                    format!("recorded quote not in the Primary CV: {:?}", line.text),
-                );
-            }
-            let count = body
-                .unwrap_or_default()
-                .iter()
-                .filter(|body_line| plain(unmarked(body_line)) == text)
-                .count();
-            if count == 0 {
-                fail(
-                    LETTER_SOURCES,
-                    format!("recorded CV line is absent from the body: {:?}", line.text),
-                );
-            } else {
-                if !quotes.insert(text.clone()) || count > 1 {
-                    fail(
-                        CV_INTEGRITY,
-                        format!("CV line quoted more than once: {:?}", line.text),
-                    );
-                }
-                if line.matched == "requirement" {
-                    requirement_quotes.insert(text);
-                }
-            }
-        }
-    }
+    let focus = full.then(|| posting.company_descriptions[pair.lang].as_str());
+    let requirement_quotes = score_sources(letter, pair, posting, focus, output, fail);
     let supported: Vec<_> = labels
         .top_requirements
         .iter()
@@ -770,14 +728,237 @@ fn score_letter(
         let ids: Vec<_> = prepared.iter().map(|(id, _)| *id).collect();
         let detail = match rendered_id {
             Some((id, _)) => {
-                format!("{id:?} matches rendered text, but v3 has no Prepared Paragraph provenance")
+                format!("{id:?} matches rendered text, but has no Prepared Paragraph provenance")
             }
-            None => format!(
-                "none of {ids:?} appears verbatim in the body (v3 has no Prepared Paragraph input)"
-            ),
+            None => format!("none of {ids:?} appears verbatim in the body"),
         };
         fail(FULL_CHECK, detail);
     }
+}
+
+fn score_sources(
+    rendered: &str,
+    pair: &Pair,
+    posting: &PostingLabels,
+    focus: Option<&str>,
+    output: &Output,
+    fail: &mut impl FnMut(&str, String),
+) -> BTreeSet<String> {
+    let Some(parts) = &output.letter_parts else {
+        for check in [LANGUAGE, LETTER_SOURCES, CV_SLOT_REUSE] {
+            fail(check, "missing structured letter source records".to_owned());
+        }
+        return BTreeSet::new();
+    };
+    let source_lines: BTreeSet<_> = pair.cv.lines().collect();
+    let cv_lines: BTreeSet<_> = source_lines.iter().map(|line| unmarked(line)).collect();
+    let mut template_lines = BTreeSet::new();
+    let wanted_language = if pair.lang == "en" {
+        Language::English
+    } else {
+        Language::German
+    };
+    let requirements_only = pair
+        .posting
+        .lines()
+        .filter(|line| {
+            !posting
+                .excluded_posting_lines
+                .iter()
+                .any(|text| text == line.trim())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let names_in = |text: &str| {
+        technologies::mentions(text)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect::<BTreeSet<_>>()
+    };
+    let cv_technologies = names_in(pair.cv);
+    let posting_technologies = names_in(&requirements_only);
+    let mut verify_template = |template: &Template| {
+        if template.language != wanted_language {
+            fail(LANGUAGE, format!("wrong template language: {template:?}"));
+        }
+        if let Some(line) = &template.support {
+            template_lines.insert(quote_key(unmarked(line)));
+            if !source_lines.contains(line.as_str()) {
+                fail(
+                    LETTER_SOURCES,
+                    format!("unsupported {:?} CV status: {line:?}", template.id),
+                );
+            }
+        }
+        for slot in &template.slots {
+            let valid = match slot {
+                Slot::Role(value) => value == &posting.role,
+                Slot::Company(value) => value == &posting.company,
+                Slot::Date(value) => *value == LETTER_TEST_DATE,
+                Slot::Cv { value, line } => {
+                    template_lines.insert(quote_key(unmarked(line)));
+                    source_lines.contains(line.as_str())
+                        && !value.is_empty()
+                        && line.contains(value)
+                }
+                Slot::Description(value) => {
+                    let detected = super::language(value);
+                    if detected != Language::Unknown && detected != wanted_language {
+                        fail(
+                            LANGUAGE,
+                            format!("wrong Company Description language: {value:?}"),
+                        );
+                    }
+                    focus == Some(value)
+                }
+                Slot::Technologies(names) => {
+                    (1..=3).contains(&names.len())
+                        && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+                        && names.iter().all(|name| {
+                            cv_technologies.contains(name.as_str())
+                                && posting_technologies.contains(name.as_str())
+                        })
+                }
+                Slot::Concept(label) => include_str!("concepts.txt")
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .any(|line| line.split('|').nth(1) == Some(label)),
+            };
+            if !valid {
+                fail(
+                    LETTER_SOURCES,
+                    format!("unsupported {:?} slot: {slot:?}", template.id),
+                );
+            }
+        }
+        template.render()
+    };
+    let mut blocks: Vec<_> = parts.header.iter().map(&mut verify_template).collect();
+    blocks.push(verify_template(&parts.salutation));
+    blocks.push(
+        parts
+            .opening
+            .iter()
+            .map(&mut verify_template)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let mut quotes = BTreeSet::new();
+    let mut requirement_quotes = BTreeSet::new();
+    let mut evidence_errors = Vec::new();
+    for paragraph in &parts.evidence {
+        let mut words = Vec::new();
+        words.extend(paragraph.topic.iter().map(&mut verify_template));
+        words.push(verify_template(&paragraph.lead));
+        let mut lines = Vec::new();
+        for line in &paragraph.lines {
+            let source = quote_key(&line.text);
+            if !cv_lines.contains(line.text.as_str()) {
+                evidence_errors.push((
+                    LETTER_SOURCES,
+                    format!("recorded quote not in the CV: {:?}", line.text),
+                ));
+            }
+            if !quotes.insert(source) {
+                evidence_errors.push((
+                    CV_INTEGRITY,
+                    format!("CV line quoted more than once: {:?}", line.text),
+                ));
+            }
+            requirement_quotes.insert(plain(&line.text));
+            lines.push(inline_quote(&line.text));
+        }
+        if let Some((last, preceding)) = lines.split_last() {
+            if !preceding.is_empty() {
+                words.push(format!("{} and", preceding.join(", ")));
+            }
+            words.push(if last.ends_with(['!', '?', '.']) {
+                last.clone()
+            } else {
+                format!("{last}.")
+            });
+        } else {
+            evidence_errors.push((
+                LETTER_SOURCES,
+                "evidence paragraph without a CV source".to_owned(),
+            ));
+        }
+        blocks.push(words.join(" "));
+    }
+    let mut profile = parts.profile.clone();
+    if let Some(motivation) = &parts.motivation {
+        profile.push(verify_template(motivation));
+    }
+    if !profile.is_empty() {
+        blocks.push(profile.join("\n"));
+    }
+    blocks.push(
+        parts
+            .closing
+            .iter()
+            .map(&mut verify_template)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    blocks.extend(parts.signature.iter().map(verify_template));
+    for (check, detail) in evidence_errors {
+        fail(check, detail);
+    }
+    for line in &parts.profile {
+        if !source_lines.contains(line.as_str()) {
+            fail(
+                LETTER_SOURCES,
+                format!("Profile line not in the CV: {line:?}"),
+            );
+        }
+        if !line.trim().is_empty() && quotes.contains(&quote_key(unmarked(line))) {
+            fail(
+                CV_INTEGRITY,
+                format!("CV line reused in the Profile: {line:?}"),
+            );
+        }
+    }
+    for line in quotes.intersection(&template_lines) {
+        fail(
+            CV_SLOT_REUSE,
+            format!("CV quote also supplies a template slot: {line:?}"),
+        );
+    }
+    if output
+        .letter
+        .as_ref()
+        .map(|letter| &letter.lines)
+        .is_none_or(|lines| {
+            !lines
+                .iter()
+                .eq(parts.evidence.iter().flat_map(|paragraph| &paragraph.lines))
+        })
+    {
+        fail(
+            LETTER_SOURCES,
+            "historical explanation differs from the evidence paragraphs".to_owned(),
+        );
+    }
+    if format!("{}\n", blocks.join("\n\n")) != rendered {
+        fail(
+            LETTER_SOURCES,
+            "rendered letter differs from its sourced parts".to_owned(),
+        );
+    }
+    requirement_quotes
+}
+
+fn inline_quote(line: &str) -> String {
+    let line = line.strip_suffix('.').unwrap_or(line);
+    let first = line.chars().next().unwrap();
+    first
+        .to_lowercase()
+        .chain(line[first.len_utf8()..].chars())
+        .collect()
+}
+
+fn quote_key(line: &str) -> String {
+    plain(line).trim_end_matches('.').to_lowercase()
 }
 
 fn letter_form(

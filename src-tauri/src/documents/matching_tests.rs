@@ -16,6 +16,7 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
         source: None,
         source_url: None,
         short_form: false,
+        letter_date: LETTER_TEST_DATE,
     })
     .unwrap()
 }

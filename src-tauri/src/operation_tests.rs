@@ -3695,7 +3695,10 @@ fn algorithm_generates_direct_documents_without_opencode() {
             .to_owned()
     };
     assert!(content("cv").contains("- Built Rust systems experience into production services."));
-    assert!(content("cover_letter").starts_with("Dear Hiring Team,"));
+    let letter = content("cover_letter");
+    let today = chrono::Local::now().format("%-d %B %Y").to_string();
+    assert!(letter.starts_with(&format!("Alex Example\n\n{today}\n\n")));
+    assert!(letter.contains("\n\nDear Hiring Manager,\n\n"));
     assert!(
         std::fs::read_dir(&fixture.config.working_directory)
             .unwrap()
@@ -3924,7 +3927,7 @@ fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
     ));
     // The posting and the CV both name Rust.
     assert!(confirmed.contains(
-        "\n\nI am applying for the Data Engineer position at Contoso. \
+        "\n\nI am applying for the Data Engineer position at Contoso. Contoso builds analytics for retailers. \
          Your focus on Rust matches my experience.\n\n"
     ));
     assert!(!neutral.contains("Contoso"));
@@ -4128,7 +4131,7 @@ fn the_built_in_generator_is_the_default_without_opencode() {
     assert!(documents[1]["content"]
         .as_str()
         .unwrap()
-        .starts_with("Dear Hiring Team,"));
+        .contains("\n\nDear Hiring Manager,\n\n"));
 }
 
 #[test]
