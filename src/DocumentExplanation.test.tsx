@@ -11,6 +11,16 @@ const explanation = (overrides: Record<string, unknown>) => ({ version: 1, gener
 const letter = (form: string, lines: unknown[], dropped = 0) => ({ form, lines, dropped });
 const panel = () => screen.getByText('What went into this document').closest('details')!;
 
+test('Prepared Paragraph warnings appear without opening the explanation', () => {
+  const warning = 'Skipped Prepared Paragraph Availability (line 3): invalid metadata or prose.';
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({
+    coverLetter: { ...letter('neutral', []), warnings: [warning] },
+  })} />);
+  expect(screen.getByRole('status').textContent).toBe(warning);
+  expect(panel().open).toBe(false);
+  expect(panel().contains(screen.getByRole('status'))).toBe(false);
+});
+
 test('a company-matched letter lists the company facts and where each CV line came from', () => {
   render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter: letter('company_match', [companyLine, requirementLine], 2) })} />);
   expect(panel().open).toBe(false);

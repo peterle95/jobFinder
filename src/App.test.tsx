@@ -81,6 +81,21 @@ test('Settings shows the legacy first file as English and saves both Primary CV 
   }));
 });
 
+test('Settings saves Prepared Paragraphs separately from career materials', async () => {
+  window.location.hash = '#/settings';
+  persisted = config;
+  render(<App />);
+  const input = await screen.findByLabelText<HTMLInputElement>('Prepared Paragraphs (optional)');
+  const english = screen.getByLabelText<HTMLInputElement>('English Primary CV');
+  await waitFor(() => expect(english.value).toBe(config.careerMaterialPaths[0]));
+  const paragraphs = `${config.repository}\\paragraphs.md`;
+  fireEvent.change(input, { target: { value: ` ${paragraphs} ` } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', {
+    config: expect.objectContaining({ preparedParagraphsPath: paragraphs, careerMaterialPaths: [] }),
+  }));
+});
+
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
   window.location.hash = '#/settings';
   let provisioned = false;

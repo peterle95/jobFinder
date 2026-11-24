@@ -1,6 +1,6 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
 use super::{
-    compose_for_language,
+    compose_with_prepared,
     letter::{Slot, Template},
     technologies, DocumentLanguage, Language, Output, Request, LETTER_TEST_DATE,
 };
@@ -237,7 +237,14 @@ fn run(pair: Pair) {
                 source_url: None,
             };
             let output = selected.clone().and_then(|(path, bytes)| {
-                compose_for_language(&request, path, bytes, language, false)
+                compose_with_prepared(
+                    &request,
+                    path,
+                    bytes,
+                    language,
+                    false,
+                    full.then_some(pair.prepared.as_bytes()),
+                )
             });
             if !english_letter {
                 for check in LETTER_CHECKS
@@ -791,17 +798,17 @@ fn score_letter(
         fail(TOP_REQUIREMENTS, format!("covered {covered}; need {minimum}; not covered: {uncovered:?}; requirement quotes: {requirement_quotes:?}"));
     }
     if !prepared.is_empty() {
-        let rendered_id = prepared
-            .iter()
-            .find(|(_, paragraph)| body.unwrap_or_default().contains(paragraph));
-        let ids: Vec<_> = prepared.iter().map(|(id, _)| *id).collect();
-        let detail = match rendered_id {
-            Some((id, _)) => {
-                format!("{id:?} matches rendered text, but has no Prepared Paragraph provenance")
+        let sources = &output.letter.as_ref().unwrap().prepared_paragraphs;
+        let body = body.unwrap_or_default().join("\n");
+        if sources.len() != prepared.len() {
+            fail(FULL_CHECK, format!("expected {} prepared sources, found {}", prepared.len(), sources.len()));
+        }
+        for (id, paragraph) in prepared {
+            let matches = sources.iter().filter(|entry| entry.title == *id && entry.text == *paragraph).count();
+            if matches != 1 || body.matches(*paragraph).count() != 1 {
+                fail(FULL_CHECK, format!("{id:?} must appear verbatim once with provenance"));
             }
-            None => format!("none of {ids:?} appears verbatim in the body"),
-        };
-        fail(FULL_CHECK, detail);
+        }
     }
 }
 
@@ -1003,8 +1010,13 @@ fn score_sources(
     if let Some(motivation) = &parts.motivation {
         profile.push(verify_template(motivation));
     }
-    if !profile.is_empty() {
+    if let Some(paragraph) = &parts.prepared.motivation {
+        blocks.push(paragraph.text.clone());
+    } else if !profile.is_empty() {
         blocks.push(profile.join("\n"));
+    }
+    if let Some(paragraph) = &parts.prepared.closing {
+        blocks.push(paragraph.text.clone());
     }
     blocks.push(
         parts

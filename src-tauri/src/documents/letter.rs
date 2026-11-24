@@ -181,6 +181,8 @@ pub(crate) struct Letter {
     pub(super) profile: Vec<String>,
     pub(super) motivation: Option<Template>,
     pub(super) closing: Vec<Template>,
+    pub(super) prepared: super::prepared::Selection,
+    warnings: Vec<String>,
     pub(super) signature: Vec<Template>,
     dropped: usize,
 }
@@ -216,9 +218,16 @@ impl Letter {
             }
             motivation.push_str(&template.render());
         }
+        if let Some(paragraph) = &self.prepared.motivation {
+            motivation.clone_from(&paragraph.text);
+        }
         std::iter::once(sentences(&self.opening))
             .chain(self.evidence.iter().map(EvidenceParagraph::render))
-            .chain([motivation, sentences(&self.closing)])
+            .chain([motivation])
+            .chain(
+                self.prepared.closing.iter().map(|paragraph| paragraph.text.clone()),
+            )
+            .chain([sentences(&self.closing)])
             .filter(|block| !block.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n")
@@ -261,6 +270,9 @@ impl Letter {
             lines,
             dropped: self.dropped,
             technologies,
+            prepared_paragraphs: self.prepared.motivation.iter()
+                .chain(&self.prepared.closing).cloned().collect(),
+            warnings: self.warnings.clone(),
         }
     }
 }
@@ -271,6 +283,8 @@ pub(super) fn compose(
     matcher: &Matcher,
     request: &Request<'_>,
     technologies: &[MatchedTechnology],
+    prepared: super::prepared::Selection,
+    warnings: Vec<String>,
 ) -> Letter {
     use TemplateId::*;
     let name = cv.name();
@@ -337,6 +351,8 @@ pub(super) fn compose(
         profile,
         motivation: company.map(|company| en(CompanyMotivation, [company_slot(company)])),
         closing: vec![en(Interview, []), en(Thanks, [])],
+        prepared,
+        warnings,
         signature,
         dropped: 0,
     };
@@ -355,6 +371,10 @@ pub(super) fn compose(
         {
             letter.evidence[paragraph].lines.pop();
         } else if letter.evidence.pop().is_none() {
+            // Never clip or rewrite an applicant's wording.
+            if letter.prepared.closing.take().is_some() || letter.prepared.motivation.take().is_some() {
+                continue;
+            }
             break;
         }
         letter.dropped += 1;

@@ -3460,6 +3460,56 @@ fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
 }
 
 #[test]
+fn direct_prepared_paragraphs_read_current_text_and_warn_on_missing_file() {
+    let mut fixture = Fixture::new();
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let path = cv.with_file_name("paragraphs.md");
+    fixture.config.prepared_paragraphs_path = Some(path.to_string_lossy().into_owned());
+    fixture.save_config();
+    let generate = || fixture.call("generate_documents_direct", direct_from(&cv, json!(["cover_letter"]))).unwrap();
+    let missing = generate();
+    assert!(missing["documents"][0]["content"].as_str().unwrap().contains("Systems developer."));
+    assert!(missing["explanation"]["coverLetter"]["warnings"][0].as_str().unwrap().contains("could not be read"));
+    std::fs::write(&path, "## Availability\nlang: en | slot: closing\n\nAvailable in May.").unwrap();
+    let current = generate();
+    assert!(current["documents"][0]["content"].as_str().unwrap().contains("Available in May."));
+    assert_eq!(current["explanation"]["coverLetter"]["preparedParagraphs"][0]["title"], "Availability");
+    assert!(current["explanation"]["coverLetter"]["warnings"].is_null());
+}
+
+#[test]
+fn postgres_prepared_paragraphs_generation_and_replace_keep_frozen_text() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let path = cv.with_file_name("paragraphs.md");
+    let mut start = submit();
+    start["paths"] = json!([cv]);
+    let old = fixture.call("start_evaluation", start.clone()).unwrap();
+    let markdown = "## Availability\nlang: en | slot: closing\n\nAvailable in May.";
+    std::fs::write(&path, markdown).unwrap();
+    fixture.config.prepared_paragraphs_path = Some(path.to_string_lossy().into_owned());
+    fixture.save_config();
+    let evaluation = fixture.call("start_evaluation", start).unwrap();
+    assert!(evaluation["preparedParagraphs"].is_null());
+    assert_eq!(evaluation["snapshots"].as_array().unwrap().len(), 1);
+    let generate = |id: &Value, replace| {
+        fixture.call("generate_documents", json!({"request": {
+            "evaluationId": id, "kinds": ["cover_letter"], "replaceExisting": replace, "documentLanguage": "english"
+        }})).unwrap()[0]["content"].as_str().unwrap().to_owned()
+    };
+    std::fs::write(&path, markdown.replace("May", "July")).unwrap();
+    let legacy = generate(&old["id"], false);
+    assert!(!legacy.contains("Available in July."));
+    assert!(legacy.contains("Systems developer."));
+    assert!(generate(&evaluation["id"], false).contains("Available in May."));
+    std::fs::remove_file(&path).unwrap();
+    assert!(generate(&evaluation["id"], true).contains("Available in May."));
+}
+
+#[test]
 fn direct_german_cv_uses_current_primary_cv_and_preserves_job_dates() {
     let mut fixture = Fixture::new();
     let english = primary_cv(&mut fixture, ENGLISH_CV);

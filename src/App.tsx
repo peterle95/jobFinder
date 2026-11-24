@@ -18,6 +18,7 @@ export type Config = {
   careerMaterialPaths: string[];
   englishPrimaryCvPath?: string;
   germanPrimaryCvPath?: string;
+  preparedParagraphsPath?: string;
   primaryCvsConfigured?: true;
   dbHost: string;
   dbPort: number;
@@ -409,6 +410,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       const germanPrimaryCvPath = config.germanPrimaryCvPath?.trim() || undefined;
       const result = await invoke<Diagnostic>('save_config', { config: {
         ...config, englishPrimaryCvPath, germanPrimaryCvPath,
+        preparedParagraphsPath: config.preparedParagraphsPath?.trim() || undefined,
         primaryCvsConfigured: !englishPrimaryCvPath && !germanPrimaryCvPath && config.careerMaterialPaths.length ? true : undefined,
       } });
       setNotice(result.message);
@@ -499,6 +501,9 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, englishPrimaryCvPath: event.target.value })} /></label>
               <label>German Primary CV<input className="setup-path" value={config.germanPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder={'C:\\Users\\you\\Lebenslauf.md'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, germanPrimaryCvPath: event.target.value })} /></label>
+              <label>Prepared Paragraphs (optional)<input className="setup-path" value={config.preparedParagraphsPath ?? ''} aria-describedby="prepared-paragraphs-help"
+                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, preparedParagraphsPath: event.target.value })} /></label>
+              <p className="helper" id="prepared-paragraphs-help">Enter the absolute path to a UTF-8 Markdown file in your vault. Only the built-in cover letter uses this input.</p>
               <label>Other career-material files<textarea className="setup-path" aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
               <p className="helper" id="career-material-help">Primary CVs are optional UTF-8 Markdown or text files and also count as Evaluation evidence. Enter one absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>

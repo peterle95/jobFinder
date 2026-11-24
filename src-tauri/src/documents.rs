@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod letter;
+mod prepared;
 mod matching;
 #[cfg(test)]
 mod scorecard;
@@ -88,6 +89,10 @@ pub(crate) struct LetterEvidence {
     pub dropped: usize,
     /// The Matched Technologies the opening names, in posting order.
     pub technologies: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prepared_paragraphs: Vec<prepared::Paragraph>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -145,6 +150,17 @@ pub(crate) fn compose_for_language(
     language: DocumentLanguage,
     legacy: bool,
 ) -> Result<Output, StorageError> {
+    compose_with_prepared(request, path, bytes, language, legacy, None)
+}
+
+pub(crate) fn compose_with_prepared(
+    request: &Request<'_>,
+    path: &str,
+    bytes: &[u8],
+    language: DocumentLanguage,
+    legacy: bool,
+    prepared_bytes: Option<&[u8]>,
+) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
     }
@@ -201,8 +217,12 @@ pub(crate) fn compose_for_language(
             "cv" => cv_content.clone(),
             "cover_letter" => {
                 let letter_requirements = direct_letter.as_deref().unwrap_or(&requirements);
-                let parts =
-                    letter::compose(&cv, letter_requirements, &matcher, request, &technologies);
+                let (prepared, warnings) = prepared::select(
+                    prepared_bytes, language, request.posting, letter_requirements, request.company,
+                );
+                let parts = letter::compose(
+                    &cv, letter_requirements, &matcher, request, &technologies, prepared, warnings,
+                );
                 let content = parts.render();
                 letter_parts = Some(parts);
                 content
@@ -2079,6 +2099,43 @@ Frontend developer with experience building React and TypeScript applications.
         .unwrap();
         let content = output.documents[0].content.clone();
         (content, output.letter.unwrap())
+    }
+
+    #[test]
+    fn english_prepared_paragraphs_match_saved_criteria_without_counting_company_or_status() {
+        let cv = "# Alex Example\n\n## Profile\n\nSystems developer.\n\n## Skills\n\n- Rust\n";
+        let report = serde_json::json!({"criteria": [
+            {"title": "Rust", "weight": 3, "status": "meets"},
+            {"title": "Frontend with Remote", "weight": 0, "status": "misses"}
+        ]});
+        let input = "## Company-only\nlang: en | slot: motivation | topics: remote\n\nDo not use this.\n\n\
+                     ## Saved criterion\nlang: en | slot: motivation | topics: frontend\n\nUse this  unchanged.\n\n\
+                     ## Oversized\nlang: en | slot: closing\n\n";
+        let input = format!("{input}{}", "Oversized words. ".repeat(250));
+        let request = Request {
+            posting: "Developer at Remote\nRequirements:\nRust",
+            report: Some(&report),
+            snapshots: &[("cv.md", cv.as_bytes())],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: Some("Remote"),
+            role: Some("Developer"),
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose_with_prepared(
+            &request, "cv.md", cv.as_bytes(), DocumentLanguage::English, false, Some(input.as_bytes()),
+        ).unwrap();
+        let letter = &output.documents[0].content;
+        assert!(letter.contains("\n\nUse this  unchanged.\n\n"));
+        assert!(!letter.contains("Do not use this."));
+        assert!(!letter.contains("Oversized words."));
+        assert!(!letter.contains("Systems developer."));
+        let sources = output.letter.unwrap().prepared_paragraphs;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "Saved criterion");
     }
 
     #[test]
