@@ -34,6 +34,46 @@ function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust eng
 beforeEach(() => vi.mocked(invoke).mockImplementation(async () => { throw new Error('Unexpected command'); }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
+test.each(['direct', 'saved'] as const)('%s Short form is opt-in for one built-in CV request', async origin => {
+  const saved = origin === 'saved';
+  const command = saved ? 'generate_documents' : 'generate_documents_direct';
+  vi.mocked(invoke).mockImplementation(async name => {
+    if (name === command) throw { code: saved ? 'document_exists' : 'cancelled' };
+    return {};
+  });
+  render(<AuthoringDesk saved={saved} />);
+  const checkbox = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Short form' });
+  const generate = (kind: string) => fireEvent.click(screen.getByRole('button', { name: `Generate ${saved ? '' : 'tailored '}${kind}` }));
+  const request = (fields: object) => expect(invoke).toHaveBeenLastCalledWith(command, { request: expect.objectContaining(fields) });
+  expect(checkbox().checked).toBe(false);
+  fireEvent.click(checkbox());
+  generate('CV');
+  request({ kinds: ['cv'], shortForm: true });
+  expect(checkbox().checked).toBe(false);
+  if (saved) {
+    const replace = await screen.findByRole('button', { name: 'Replace CV' });
+    fireEvent.click(checkbox());
+    fireEvent.click(replace);
+    request({ replaceExisting: true, shortForm: true });
+    expect(checkbox().checked).toBe(false);
+    await screen.findByText(/could not be generated/);
+  } else {
+    await screen.findByText(/Document tailoring cancelled/);
+  }
+  fireEvent.click(checkbox());
+  generate('cover letter');
+  request({ kinds: ['cover_letter'] });
+  expect(invoke).not.toHaveBeenLastCalledWith(command, { request: expect.objectContaining({ shortForm: expect.anything() }) });
+  await screen.findByText(saved ? /Existing generated content is protected/ : /Document tailoring cancelled/);
+  expect(checkbox().checked).toBe(false);
+  fireEvent.change(screen.getByRole('combobox', { name: 'Generator for this document' }), { target: { value: 'opencode' } });
+  expect(screen.queryByRole('checkbox', { name: 'Short form' })).toBeNull();
+  generate('both');
+  request({ kinds: ['cv', 'cover_letter'], generator: 'opencode' });
+  expect(invoke).not.toHaveBeenLastCalledWith(command, { request: expect.objectContaining({ shortForm: expect.anything() }) });
+  await screen.findByText(saved ? /Existing generated content is protected/ : /Document tailoring cancelled/);
+});
+
 test.each(['saved', 'direct'] as const)('%s authoring previews and exports a cover letter without a CV', async origin => {
   vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cover_letter', content: savedLetter.content }]));
   const printedSheets: (string | null)[][] = [];

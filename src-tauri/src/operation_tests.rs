@@ -3459,6 +3459,28 @@ fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
 }
 
 #[test]
+fn direct_short_form_changes_only_the_cv() {
+    let mut fixture = Fixture::new();
+    let source = primary_cv(&mut fixture, ENGLISH_CV);
+    let mut request = direct_from(&source, json!(["cv", "cover_letter"]));
+    let full = fixture
+        .call("generate_documents_direct", request.clone())
+        .unwrap();
+    request["request"]["shortForm"] = json!(true);
+    let short = fixture.call("generate_documents_direct", request).unwrap();
+    assert!(full["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Maintained PostgreSQL schemas."));
+    assert!(!short["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Maintained PostgreSQL schemas."));
+    assert_eq!(full["documents"][1], short["documents"][1]);
+    assert_eq!(full["explanation"]["cv"], short["explanation"]["cv"]);
+}
+
+#[test]
 fn algorithm_generates_direct_documents_without_opencode() {
     let mut fixture = Fixture::new();
     let source = primary_cv(&mut fixture, ENGLISH_CV);
@@ -3626,6 +3648,7 @@ fn postgres_algorithm_generation_records_local_provenance() {
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
     assert_eq!(prompt["version"], "documents.algorithm.v3");
     assert_eq!(prompt["origin"], "evaluation");
+    assert_eq!(prompt["shortForm"], false);
     for document in documents.as_array().unwrap() {
         assert_eq!(document["generationRunId"], run["id"]);
         assert!(loaded["documents"].as_array().unwrap().contains(document));
@@ -3644,6 +3667,28 @@ fn postgres_algorithm_generation_records_local_provenance() {
         "Rust systems experience"
     );
     assert_eq!(explanation["truncated"], false);
+
+    let mut replacement = with_generator(generate(&accepted, true), "algorithm");
+    replacement["request"]["kinds"] = json!(["cv"]);
+    replacement["request"]["shortForm"] = json!(true);
+    let replaced = fixture.call("generate_documents", replacement).unwrap();
+    let cv = replaced
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|doc| doc["kind"] == "cv")
+        .unwrap();
+    assert!(!cv["content"]
+        .as_str()
+        .unwrap()
+        .contains("Maintained PostgreSQL schemas."));
+    let reloaded = fixture
+        .call("load_evaluation", json!({"evaluation_id": accepted["id"]}))
+        .unwrap();
+    let replaced_run = reloaded["runs"].as_array().unwrap().last().unwrap();
+    let prompt: Value = serde_json::from_str(replaced_run["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(prompt["shortForm"], true);
+    assert_eq!(cv["generationRunId"], replaced_run["id"]);
 
     // A non-English Primary CV is a failed Run with only the fixed outcome.
     primary_cv(&mut fixture, GERMAN_CV);
@@ -3670,7 +3715,7 @@ fn postgres_algorithm_generation_records_local_provenance() {
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v3", "origin": "evaluation", "kinds": ["cv"],
+        json!({"version": "documents.algorithm.v3", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
     assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);

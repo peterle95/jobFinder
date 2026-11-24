@@ -67,6 +67,8 @@ Choose the default under **Settings → Document generator → Default for new d
 
 **Built-in documents are written in English.** The generator needs an English Primary CV in UTF-8 Markdown or text, but it can match English or German requirements to CV Evidence. A missing or non-English Primary CV stops it with a fixed message; jobFinder does not translate. A posting whose company section is German gets no suggested company phrase, and the panel notes that the built-in letter is English only.
 
+**Tailored CV.** Built-in direct drafts and saved CVs keep the full Primary CV by default. Relevant bullets, projects, and skills move earlier without changing section order or job chronology. Check **Short form** before generating or replacing a CV to drop unmatched bullets, projects, and skills while keeping at least one line per job. This applies to that request only, not to future drafts or Settings. The full default replaces the compact CV behavior described in [ADR 0009](docs/adr/0009-deterministic-document-generation.md) and [ADR 0011](docs/adr/0011-built-in-default-document-generator.md).
+
 **Upgrading from an OpenCode setup.** Settings saved before this release have no generator choice, so they load with the built-in generator as the default. Documents are then composed on this device without asking. To keep using OpenCode, select it under Settings → Document generator and save.
 
 **Company details for the cover letter.** Above the generate buttons, **Company**, **Role** and **What the company does** feed the cover letter. The last field completes the sentence "{Company} …", and the line "The letter will say: …" previews it. The values come from one of three places, and you can edit every one of them:

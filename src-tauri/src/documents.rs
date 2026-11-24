@@ -51,6 +51,7 @@ pub(crate) struct Request<'a> {
     pub report: Option<&'a Value>,
     pub snapshots: &'a [(&'a str, &'a [u8])],
     pub kinds: &'a [String],
+    pub short_form: bool,
     /// Confirmed company details (`storage::validate_company_context`).
     pub company: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -58,6 +59,15 @@ pub(crate) struct Request<'a> {
     pub focus: Option<&'a str>,
     pub source: Option<&'a str>,
     pub source_url: Option<&'a str>,
+}
+
+impl Request<'_> {
+    fn cv_short_form(&self) -> Option<bool> {
+        self.kinds
+            .iter()
+            .any(|kind| kind == "cv")
+            .then_some(self.short_form)
+    }
 }
 
 pub(crate) struct Output {
@@ -143,7 +153,12 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
         ));
     }
     let matcher = Matcher::new(&cv);
-    let (cv_content, coverage) = compose_cv(&cv, &requirements, &matcher);
+    let (cv_content, coverage) = compose_cv(
+        &cv,
+        &requirements,
+        &matcher,
+        request.cv_short_form().unwrap_or(false),
+    );
     // Read from the posting's requirement sentences on both paths; the saved
     // report's criteria never name technologies.
     let technologies = if request.kinds.iter().any(|kind| kind == "cover_letter") {
@@ -339,7 +354,7 @@ fn section_headings(text: &str) -> Vec<String> {
     parse_lines(text)
         .into_iter()
         .filter_map(|line| match line {
-            Line::Heading(_, value) => Some(normalize_heading(&value)),
+            Line::Heading(_, value, _) => Some(normalize_heading(&value)),
             _ => None,
         })
         .collect()
@@ -363,9 +378,30 @@ fn normalize_heading(text: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Line {
-    Heading(u8, String),
-    Bullet(String),
+    Heading(u8, String, String),
+    Bullet(String, String),
     Text(String),
+    Layout(String),
+}
+
+impl Line {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Heading(_, text, _) | Self::Bullet(text, _) | Self::Text(text) => {
+                Some(text.trim())
+            }
+            Self::Layout(_) => None,
+        }
+    }
+
+    fn markdown(&self) -> &str {
+        match self {
+            Self::Heading(_, _, raw)
+            | Self::Bullet(_, raw)
+            | Self::Text(raw)
+            | Self::Layout(raw) => raw,
+        }
+    }
 }
 
 fn parse_lines(text: &str) -> Vec<Line> {
@@ -373,22 +409,24 @@ fn parse_lines(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.chars().count() >= 3
-            && line
-                .chars()
-                .all(|character| matches!(character, '-' | '*' | '_'))
+        if line.is_empty()
+            || (line.chars().count() >= 3
+                && line
+                    .chars()
+                    .all(|character| matches!(character, '-' | '*' | '_')))
         {
-            continue;
-        }
-        if let Some((level, value)) = markdown_heading(line) {
-            lines.push(Line::Heading(level, value));
+            lines.push(Line::Layout(raw.to_owned()));
+        } else if let Some((level, value)) = markdown_heading(line) {
+            let markdown = if line.starts_with('#') {
+                raw.to_owned()
+            } else {
+                format!("## {line}")
+            };
+            lines.push(Line::Heading(level, value, markdown));
         } else if let Some(value) = bullet(line) {
-            lines.push(Line::Bullet(value));
+            lines.push(Line::Bullet(value, raw.to_owned()));
         } else {
-            lines.push(Line::Text(line.to_owned()));
+            lines.push(Line::Text(raw.to_owned()));
         }
     }
     lines
@@ -460,7 +498,7 @@ struct Cv {
 }
 
 struct Section {
-    heading: String,
+    heading: Line,
     kind: SectionKind,
     content: Content,
 }
@@ -468,22 +506,24 @@ struct Section {
 enum Content {
     Free(Vec<Line>),
     Skills {
-        intro: Vec<Line>,
-        groups: Vec<SkillGroup>,
+        lines: Vec<Line>,
     },
-    Entries(Vec<Entry>),
+    Entries {
+        intro: Vec<Line>,
+        entries: Vec<Entry>,
+    },
 }
 
 struct Entry {
-    heading: Option<String>,
-    before: Vec<Line>,
-    bullets: Vec<String>,
-    after: Vec<Line>,
+    heading: Option<Line>,
+    lines: Vec<Line>,
 }
 
-struct SkillGroup {
-    prefix: Option<String>,
-    items: Vec<String>,
+struct SkillGroup<'a> {
+    prefix: &'a str,
+    items: Vec<&'a str>,
+    connector: Option<(&'a str, bool)>,
+    emphasis: &'a str,
 }
 
 fn parse_cv(text: &str) -> Cv {
@@ -491,7 +531,7 @@ fn parse_cv(text: &str) -> Cv {
     let mut first_section = None;
     let mut seen_name = false;
     for (index, line) in lines.iter().enumerate() {
-        if let Line::Heading(level, _) = line {
+        if let Line::Heading(level, _, _) = line {
             if *level == 1 && !seen_name {
                 seen_name = true;
             } else if *level <= 2 {
@@ -510,16 +550,15 @@ fn parse_cv(text: &str) -> Cv {
     let mut sections = Vec::new();
     let mut index = start;
     while index < lines.len() {
-        let Line::Heading(_, heading) = &lines[index] else {
+        let Line::Heading(_, heading, _) = &lines[index] else {
             index += 1;
             continue;
         };
-        let heading = heading.clone();
-        let kind = classify_section(&heading);
+        let kind = classify_section(heading);
         let content_start = index + 1;
         let mut end = content_start;
         while end < lines.len() {
-            if let Line::Heading(level, _) = &lines[end] {
+            if let Line::Heading(level, _, _) = &lines[end] {
                 if *level <= 2 {
                     break;
                 }
@@ -528,7 +567,7 @@ fn parse_cv(text: &str) -> Cv {
         }
         let content = parse_content(kind, &lines[content_start..end]);
         sections.push(Section {
-            heading,
+            heading: lines[index].clone(),
             kind,
             content,
         });
@@ -581,98 +620,123 @@ fn classify_section(heading: &str) -> SectionKind {
 
 fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
     match kind {
-        SectionKind::Skills => {
-            let mut intro = Vec::new();
-            let mut groups = Vec::new();
-            for line in lines {
-                match line {
-                    Line::Bullet(value) | Line::Text(value) => {
-                        groups.push(parse_skill_group(value))
-                    }
-                    other => intro.push(other.clone()),
-                }
-            }
-            Content::Skills { intro, groups }
-        }
+        SectionKind::Skills => Content::Skills {
+            lines: lines.to_vec(),
+        },
         SectionKind::Experience | SectionKind::Projects => {
-            let mut entries: Vec<Entry> = Vec::new();
-            let mut current: Option<Entry> = None;
-            for line in lines {
-                match line {
-                    Line::Heading(_, heading) => {
-                        if let Some(entry) = current.take() {
-                            entries.push(entry);
-                        }
-                        current = Some(Entry {
-                            heading: Some(heading.clone()),
-                            before: Vec::new(),
-                            bullets: Vec::new(),
-                            after: Vec::new(),
-                        });
-                    }
-                    Line::Bullet(value) => {
-                        let entry = current.get_or_insert_with(|| Entry {
-                            heading: None,
-                            before: Vec::new(),
-                            bullets: Vec::new(),
-                            after: Vec::new(),
-                        });
-                        entry.bullets.push(value.clone());
-                    }
-                    Line::Text(value) => {
-                        let entry = current.get_or_insert_with(|| Entry {
-                            heading: None,
-                            before: Vec::new(),
-                            bullets: Vec::new(),
-                            after: Vec::new(),
-                        });
-                        if entry.bullets.is_empty() {
-                            entry.before.push(Line::Text(value.clone()));
-                        } else {
-                            entry.after.push(Line::Text(value.clone()));
-                        }
-                    }
-                }
+            let mut starts = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| matches!(line, Line::Heading(..)).then_some(index))
+                .peekable();
+            let first = starts.peek().copied().unwrap_or(lines.len());
+            let (prelude, _) = lines.split_at(first);
+            let mut entries = Vec::new();
+            let mut intro = Vec::new();
+            if prelude.iter().any(|line| matches!(line, Line::Bullet(..)))
+                || (first == lines.len() && prelude.iter().any(|line| line.text().is_some()))
+            {
+                entries.push(Entry {
+                    heading: None,
+                    lines: prelude.to_vec(),
+                });
+            } else {
+                intro = prelude.to_vec();
             }
-            if let Some(entry) = current {
-                entries.push(entry);
+            while let Some(start) = starts.next() {
+                let end = starts.peek().copied().unwrap_or(lines.len());
+                entries.push(Entry {
+                    heading: Some(lines[start].clone()),
+                    lines: lines[start + 1..end].to_vec(),
+                });
             }
-            Content::Entries(entries)
+            Content::Entries { intro, entries }
         }
         _ => Content::Free(lines.to_vec()),
     }
 }
 
-fn parse_skill_group(text: &str) -> SkillGroup {
+fn parse_skill_group(text: &str) -> SkillGroup<'_> {
+    const EMPHASIS: &[&str] = &["***", "___", "**", "__", "*", "_"];
     let text = text.trim();
     let colon = text.find(':').filter(|index| {
         *index <= 80 && !text[..*index].contains(',') && !text[..*index].contains("http")
     });
-    let (prefix, rest) = match colon {
-        Some(index) => {
-            let mut end = index + 1;
-            // Keep the closing marker with a label written as `**Web:**`.
-            if text[..index]
-                .strip_prefix("**")
-                .is_some_and(|label| !label.contains("**"))
-                && text[end..].starts_with("**")
+    let (prefix, rest) = colon.map_or(("", text), |index| {
+        let mut end = index + 1;
+        // The colon can be inside or outside the group's Markdown emphasis.
+        for &mark in EMPHASIS {
+            if text.starts_with(mark)
+                && !text[..index].ends_with(mark)
+                && text[end..].starts_with(mark)
             {
-                end += 2;
+                end += mark.len();
+                break;
             }
-            (Some(text[..end].trim().to_owned()), text[end..].trim())
         }
-        None => (None, text),
-    };
-    let items = if rest.is_empty() {
-        Vec::new()
-    } else {
-        rest.split([',', ';', '·', '|'])
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    SkillGroup { prefix, items }
+        (&text[..end], text[end..].trim())
+    });
+    let (emphasis, list) = EMPHASIS
+        .iter()
+        .find_map(|&mark| {
+            let inside = rest.strip_prefix(mark)?.strip_suffix(mark)?;
+            (!inside.contains(mark)).then_some((mark, inside))
+        })
+        .unwrap_or(("", rest));
+    let mut connector = None;
+    let mut items: Vec<_> = list
+        .split([',', ';', '·', '|'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            if let Some((word, tail)) = item.split_once(char::is_whitespace) {
+                if word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("und") {
+                    connector = Some((word, true));
+                    return tail.trim_start();
+                }
+            }
+            item
+        })
+        .collect();
+    // In a comma list without a serial comma, the final item contains the
+    // connector. Prefer the rightmost one; other items can contain phrases.
+    if connector.is_none() {
+        if let Some(last) = items.last_mut() {
+            if let Some((index, marker)) = [" and ", " und "]
+                .into_iter()
+                .filter_map(|marker| last.rfind(marker).map(|index| (index, marker)))
+                .max_by_key(|(index, _)| *index)
+            {
+                let right = last[index + marker.len()..].trim();
+                connector = Some((marker.trim(), false));
+                *last = last[..index].trim();
+                items.push(right);
+            }
+        }
+    }
+    // Do not put a list boundary inside a formatted item, link or qualifier.
+    // Without an unambiguous split, rank the original text as one item.
+    if items.iter().any(|item| {
+        item.matches("**").count() % 2 != 0
+            || item.matches("__").count() % 2 != 0
+            || item.matches('`').count() % 2 != 0
+            || item.matches('[').count() != item.matches(']').count()
+            || item.matches('(').count() != item.matches(')').count()
+            || (item.starts_with('*') != item.ends_with('*'))
+    }) {
+        return SkillGroup {
+            prefix,
+            items: vec![rest],
+            connector: None,
+            emphasis: "",
+        };
+    }
+    SkillGroup {
+        prefix,
+        items,
+        connector,
+        emphasis,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -877,17 +941,22 @@ fn cv_blocks(cv: &Cv) -> Vec<String> {
     for section in &cv.sections {
         match &section.content {
             Content::Free(lines) => collect_line_text(lines, &mut blocks),
-            Content::Skills { intro, groups } => {
-                collect_line_text(intro, &mut blocks);
-                for group in groups {
-                    blocks.extend(group.items.iter().cloned());
+            Content::Skills { lines } => {
+                for line in lines {
+                    match line {
+                        Line::Bullet(text, _) | Line::Text(text) => {
+                            blocks.extend(
+                                parse_skill_group(text).items.into_iter().map(str::to_owned),
+                            );
+                        }
+                        _ => collect_line_text(std::slice::from_ref(line), &mut blocks),
+                    }
                 }
             }
-            Content::Entries(entries) => {
+            Content::Entries { intro, entries } => {
+                collect_line_text(intro, &mut blocks);
                 for entry in entries {
-                    collect_line_text(&entry.before, &mut blocks);
-                    blocks.extend(entry.bullets.iter().cloned());
-                    collect_line_text(&entry.after, &mut blocks);
+                    collect_line_text(&entry.lines, &mut blocks);
                 }
             }
         }
@@ -896,27 +965,34 @@ fn cv_blocks(cv: &Cv) -> Vec<String> {
 }
 
 fn collect_line_text(lines: &[Line], blocks: &mut Vec<String>) {
-    for line in lines {
-        match line {
-            Line::Heading(_, value) | Line::Text(value) | Line::Bullet(value) => {
-                blocks.push(value.clone())
-            }
-        }
-    }
+    blocks.extend(lines.iter().filter_map(Line::text).map(str::to_owned));
 }
 
 // ---------------------------------------------------------------------------
 // Composition
 // ---------------------------------------------------------------------------
 
-struct SelectedBullet {
-    index: usize,
-    text: String,
+#[derive(Clone, Copy, Default)]
+struct Rank {
     score: f32,
-    matches: Vec<usize>,
+    matched: bool,
 }
 
-fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (String, Coverage) {
+impl Rank {
+    fn strongest_first(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .matched
+            .cmp(&self.matched)
+            .then_with(|| other.score.total_cmp(&self.score))
+    }
+}
+
+fn compose_cv(
+    cv: &Cv,
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    short_form: bool,
+) -> (String, Coverage) {
     let mut coverage = Coverage {
         requirements: requirements
             .iter()
@@ -929,159 +1005,218 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
             })
             .collect(),
     };
-    let mut blocks = Vec::new();
-    render_header(cv, &mut blocks);
+    let mut rank_and_record = |text: &str, job: Option<&str>| {
+        let (score, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
+        let matched = !matches.is_empty();
+        for requirement in matches {
+            add_evidence(&mut coverage, requirement, job.map(str::to_owned), text);
+        }
+        Rank { score, matched }
+    };
+    let mut blocks = vec![render_lines(&cv.header)];
     for section in &cv.sections {
+        let section_title = section.heading.text();
         let content = match &section.content {
             Content::Free(lines) => {
-                for line in lines {
-                    let text = match line {
-                        Line::Heading(_, text) | Line::Bullet(text) | Line::Text(text) => text,
-                    };
-                    let (_, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
-                    for requirement in matches {
-                        add_evidence(
-                            &mut coverage,
-                            requirement,
-                            Some(section.heading.clone()),
-                            text,
-                        );
-                    }
+                for text in lines.iter().filter_map(Line::text) {
+                    rank_and_record(text, section_title);
                 }
                 render_lines(lines)
             }
-            Content::Skills { intro, groups } => {
-                let mut rendered = render_lines(intro);
-                for group in groups {
-                    let mut kept: Vec<(String, f32, Vec<usize>)> = group
-                        .items
-                        .iter()
-                        .filter_map(|item| {
-                            let tokens = meaningful_tokens(item);
-                            let (score, matches) = score_block(requirements, matcher, &tokens);
-                            (!matches.is_empty()).then(|| (item.clone(), score, matches))
-                        })
-                        .collect();
-                    if kept.is_empty() {
-                        continue;
-                    }
-                    kept.sort_by(|left, right| right.1.total_cmp(&left.1));
-                    let line = match &group.prefix {
-                        Some(prefix) => {
-                            format!(
-                                "- {} {}",
-                                prefix,
-                                kept.iter()
-                                    .map(|(item, _, _)| item.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        }
-                        None => format!(
-                            "- {}",
-                            kept.iter()
-                                .map(|(item, _, _)| item.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    };
-                    rendered.push(line);
-                    for (item, _, matches) in &kept {
-                        for requirement in matches {
-                            add_evidence(&mut coverage, *requirement, None, item);
-                        }
-                    }
+            Content::Skills { lines } => render_skills(lines, &mut rank_and_record, short_form),
+            Content::Entries { intro, entries } => {
+                let is_project = section.kind == SectionKind::Projects;
+                let mut ranked: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| {
+                        render_entry(
+                            entry,
+                            section_title,
+                            &mut rank_and_record,
+                            short_form,
+                            is_project,
+                        )
+                    })
+                    .collect();
+                if is_project {
+                    ranked.sort_by(|(left, _), (right, _)| left.strongest_first(right));
                 }
-                rendered
-            }
-            Content::Entries(entries) => {
-                let mut rendered = Vec::new();
-                for entry in entries {
-                    let mut selected = Vec::new();
-                    for (index, bullet) in entry.bullets.iter().enumerate() {
-                        let tokens = meaningful_tokens(bullet);
-                        let (score, matches) = score_block(requirements, matcher, &tokens);
-                        if !matches.is_empty() {
-                            selected.push(SelectedBullet {
-                                index,
-                                text: bullet.clone(),
-                                score,
-                                matches,
-                            });
-                        }
-                    }
-                    selected.sort_by(|left, right| {
-                        right
-                            .score
-                            .partial_cmp(&left.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| left.index.cmp(&right.index))
-                    });
-                    selected.truncate(6);
-                    if selected.is_empty() && section.kind == SectionKind::Experience {
-                        if let Some(first) = entry.bullets.first() {
-                            selected.push(SelectedBullet {
-                                index: 0,
-                                text: first.clone(),
-                                score: 0.0,
-                                matches: Vec::new(),
-                            });
-                        }
-                    }
-                    if selected.is_empty() && section.kind != SectionKind::Experience {
-                        continue;
-                    }
-                    for bullet in &selected {
-                        for requirement in &bullet.matches {
-                            add_evidence(
-                                &mut coverage,
-                                *requirement,
-                                entry
-                                    .heading
-                                    .clone()
-                                    .or_else(|| Some(section.heading.clone())),
-                                &bullet.text,
-                            );
-                        }
-                    }
-                    let mut entry_blocks = Vec::new();
-                    if let Some(heading) = &entry.heading {
-                        entry_blocks.push(format!("### {heading}"));
-                    }
-                    let before = render_lines(&entry.before);
-                    if !before.is_empty() {
-                        entry_blocks.push(before.join("\n"));
-                    }
-                    if !selected.is_empty() {
-                        entry_blocks.push(
-                            selected
-                                .iter()
-                                .map(|bullet| format!("- {}", bullet.text))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        );
-                    }
-                    let after = render_lines(&entry.after);
-                    if !after.is_empty() {
-                        entry_blocks.push(after.join("\n"));
-                    }
-                    if !entry_blocks.is_empty() {
-                        rendered.push(entry_blocks.join("\n\n"));
-                    }
-                }
-                rendered
+                std::iter::once(render_lines(intro))
+                    .chain(ranked.into_iter().map(|(_, rendered)| rendered))
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
             }
         };
-        if content.iter().all(|line| line.trim().is_empty()) {
-            continue;
+        let heading = section.heading.markdown();
+        if content.trim().is_empty() {
+            if !short_form || !matches!(section.kind, SectionKind::Skills | SectionKind::Projects) {
+                blocks.push(heading.to_owned());
+            }
+        } else {
+            blocks.push(format!("{heading}\n\n{}", content.trim_matches('\n')));
         }
-        blocks.push(format!(
-            "## {}\n\n{}",
-            section.heading,
-            content.join("\n\n")
-        ));
     }
-    (format!("{}\n", blocks.join("\n\n").trim()), coverage)
+    blocks.retain(|block| !block.trim().is_empty());
+    (
+        format!(
+            "{}\n",
+            blocks
+                .iter()
+                .map(|block| block.trim_matches('\n'))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        ),
+        coverage,
+    )
+}
+
+fn render_skills(
+    lines: &[Line],
+    rank_and_record: &mut impl FnMut(&str, Option<&str>) -> Rank,
+    short_form: bool,
+) -> String {
+    let is_group = |line: &Line| matches!(line, Line::Bullet(..) | Line::Text(_));
+    let mut ranked: Vec<_> = lines
+        .iter()
+        .filter(|line| is_group(line))
+        .filter_map(|line| {
+            let group = parse_skill_group(line.text().unwrap_or_default());
+            let mut items: Vec<_> = group
+                .items
+                .iter()
+                .map(|&item| (rank_and_record(item, None), item))
+                .collect();
+            if short_form {
+                items.retain(|(rank, _)| rank.matched);
+                if items.is_empty() {
+                    return None;
+                }
+            }
+            items.sort_by(|(left, _), (right, _)| left.strongest_first(right));
+            let rank = items.first().map_or(Rank::default(), |(rank, _)| *rank);
+            let original = line.markdown();
+            // Leave untouched groups byte-for-byte intact, including punctuation.
+            if items.iter().map(|(_, item)| *item).eq(group.items) {
+                return Some((rank, original.to_owned()));
+            }
+            let marker = match line {
+                Line::Bullet(text, _) => original
+                    .split_once(text.as_str())
+                    .map_or("- ", |(marker, _)| marker),
+                _ => "",
+            };
+            let mut rebuilt = format!("{marker}{}", group.prefix);
+            if !group.prefix.is_empty() && !items.is_empty() {
+                rebuilt.push(' ');
+            }
+            rebuilt.push_str(group.emphasis);
+            for (index, (_, item)) in items.iter().enumerate() {
+                if index > 0 {
+                    if let Some((connector, serial)) =
+                        group.connector.filter(|_| index == items.len() - 1)
+                    {
+                        if serial && index > 1 {
+                            rebuilt.push(',');
+                        }
+                        rebuilt.push_str(&format!(" {connector} "));
+                    } else {
+                        rebuilt.push_str(", ");
+                    }
+                }
+                rebuilt.push_str(item);
+            }
+            rebuilt.push_str(group.emphasis);
+            Some((rank, rebuilt))
+        })
+        .collect();
+    ranked.sort_by(|(left, _), (right, _)| left.strongest_first(right));
+    let mut ranked = ranked.into_iter().map(|(_, line)| line);
+    lines
+        .iter()
+        .filter_map(|line| {
+            if is_group(line) {
+                ranked.next()
+            } else {
+                Some(line.markdown().to_owned())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_entry(
+    entry: &Entry,
+    section_title: Option<&str>,
+    rank_and_record: &mut impl FnMut(&str, Option<&str>) -> Rank,
+    short_form: bool,
+    is_project: bool,
+) -> Option<(Rank, String)> {
+    let job = entry
+        .heading
+        .as_ref()
+        .and_then(Line::text)
+        .or(section_title);
+    let mut bullet_slots = Vec::new();
+    let mut bullets = Vec::new();
+    let mut index = 0;
+    while index < entry.lines.len() {
+        let Line::Bullet(text, raw) = &entry.lines[index] else {
+            index += 1;
+            continue;
+        };
+        let start = index;
+        let indent = raw.len() - raw.trim_start().len();
+        let mut rank = rank_and_record(text, job);
+        index += 1;
+        // An indented continuation or nested list belongs to its parent bullet
+        // and must move with it, not acquire a different parent when reordered.
+        while let Some(line) = entry.lines.get(index) {
+            let markdown = line.markdown();
+            if markdown.trim().is_empty() || markdown.len() - markdown.trim_start().len() <= indent
+            {
+                break;
+            }
+            if let Some(text) = line.text() {
+                let candidate = rank_and_record(text, job);
+                if candidate.strongest_first(&rank).is_lt() {
+                    rank = candidate;
+                }
+            }
+            index += 1;
+        }
+        bullet_slots.push(start..index);
+        bullets.push((rank, &entry.lines[start..index]));
+    }
+    bullets.sort_by(|(left, _), (right, _)| left.strongest_first(right));
+    let rank = bullets.first().map_or(Rank::default(), |(rank, _)| *rank);
+    if short_form {
+        if rank.matched {
+            bullets.retain(|(rank, _)| rank.matched);
+        } else if is_project {
+            return None;
+        } else {
+            bullets.truncate(1);
+        }
+    }
+    let mut rendered = Vec::new();
+    rendered.extend(entry.heading.iter());
+    let mut reordered = bullets.into_iter().map(|(_, lines)| lines);
+    let mut last = 0;
+    for slot in bullet_slots {
+        rendered.extend(&entry.lines[last..slot.start]);
+        if let Some(bullet) = reordered.next() {
+            rendered.extend(bullet);
+        }
+        last = slot.end;
+    }
+    rendered.extend(&entry.lines[last..]);
+    let rendered = rendered
+        .into_iter()
+        .map(Line::markdown)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((rank, rendered.trim_matches('\n').to_owned()))
 }
 
 fn score_block(
@@ -1117,48 +1252,12 @@ fn add_evidence(coverage: &mut Coverage, requirement: usize, job: Option<String>
     });
 }
 
-fn render_header(cv: &Cv, blocks: &mut Vec<String>) {
-    let mut rendered = Vec::new();
-    for line in &cv.header {
-        match line {
-            Line::Heading(level, value) => {
-                rendered.push(format!("{} {value}", "#".repeat(*level as usize)))
-            }
-            Line::Bullet(value) => rendered.push(format!("- {value}")),
-            Line::Text(value) => rendered.push(value.clone()),
-        }
-    }
-    if !rendered.is_empty() {
-        blocks.push(rendered.join("\n"));
-    }
-}
-
-fn render_lines(lines: &[Line]) -> Vec<String> {
-    let mut rendered = Vec::new();
-    let mut paragraph = Vec::new();
-    for line in lines {
-        match line {
-            Line::Heading(level, value) => {
-                if !paragraph.is_empty() {
-                    rendered.push(paragraph.join(" "));
-                    paragraph.clear();
-                }
-                rendered.push(format!("{} {value}", "#".repeat(*level as usize)));
-            }
-            Line::Bullet(value) => {
-                if !paragraph.is_empty() {
-                    rendered.push(paragraph.join(" "));
-                    paragraph.clear();
-                }
-                rendered.push(format!("- {value}"));
-            }
-            Line::Text(value) => paragraph.push(value.clone()),
-        }
-    }
-    if !paragraph.is_empty() {
-        rendered.push(paragraph.join(" "));
-    }
-    rendered
+fn render_lines(lines: &[Line]) -> String {
+    lines
+        .iter()
+        .map(Line::markdown)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The confirmed company details as the cover letter sees them.
@@ -1349,14 +1448,18 @@ fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str)> {
         ) {
             continue;
         }
-        if let Content::Entries(entries) = &section.content {
+        if let Content::Entries { entries, .. } = &section.content {
             for entry in entries {
                 let job = entry
                     .heading
-                    .clone()
-                    .or_else(|| Some(section.heading.clone()));
-                for bullet in &entry.bullets {
-                    bullets.push((job.clone(), bullet.as_str()));
+                    .as_ref()
+                    .and_then(Line::text)
+                    .or_else(|| section.heading.text())
+                    .map(str::to_owned);
+                for line in &entry.lines {
+                    if let Line::Bullet(bullet, _) = line {
+                        bullets.push((job.clone(), bullet.as_str()));
+                    }
                 }
             }
         }
@@ -1472,11 +1575,7 @@ fn summary_text(cv: &Cv) -> Option<String> {
         if let Content::Free(lines) = &section.content {
             let text = lines
                 .iter()
-                .filter_map(|line| match line {
-                    Line::Text(value) | Line::Bullet(value) | Line::Heading(_, value) => {
-                        Some(value.as_str())
-                    }
-                })
+                .filter_map(Line::text)
                 .collect::<Vec<_>>()
                 .join(" ");
             let text = text.trim();
@@ -1491,7 +1590,7 @@ fn summary_text(cv: &Cv) -> Option<String> {
 impl Cv {
     fn name(&self) -> Option<String> {
         for line in &self.header {
-            if let Line::Heading(1, value) = line {
+            if let Line::Heading(1, value, _) = line {
                 let value = value.trim();
                 if !value.is_empty() {
                     return Some(value.to_owned());
@@ -1546,6 +1645,7 @@ fn build_prompt(
         "version": PROMPT_VERSION,
         "origin": origin(request),
         "kinds": request.kinds,
+        "shortForm": request.cv_short_form(),
         "primaryCv": path,
         "bytes": bytes.len(),
         "fingerprint": format!("fnv1a64:{:016x}", fingerprint(bytes)),
@@ -1569,6 +1669,7 @@ pub(crate) fn failure_prompt(request: &Request<'_>) -> String {
         "version": PROMPT_VERSION,
         "origin": origin(request),
         "kinds": request.kinds,
+        "shortForm": request.cv_short_form(),
         "company": request.company,
         "role": request.role,
         "focus": request.focus,
@@ -1692,6 +1793,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: Some(report),
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: Some("Acme"),
             role: Some("Frontend Developer"),
             focus: None,
@@ -1702,13 +1804,173 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
+    fn full_cv_preserves_content_and_prioritizes_evidence_in_both_origins() {
+        let primary = "# Alex Example\n\n## Languages\n\nEnglish: C2\n\n## Skills\n\n\
+            - **Other:** Excel, Word\n- **Backend:** Python, Rust, and SQL\n\
+            - **Web:** CSS, HTML und React\n- **Platforms:** Docker und Podman\n\
+            - **Stack:** **Bash and Rust**\n\n\
+            ## Projects\n\n### Gallery\n- Curated photographs.\n\
+            ### Tooling\n- Documented usage.\n- Shipped Rust tools.\n\
+            ### Dashboard\n- Built React dashboards.\n- Wrote a guide.\n\n\
+            ## Experience\n\n### Engineer\n2024–present\n\
+            - Wrote a handbook.\n  Included an inventory appendix.\n- Shipped Rust tools.\n- Built React dashboards.\n\
+            ### Assistant\n2023–2024\n- Filed receipts.\n- Booked appointments.\n\n\
+            ## Profile\n\nMaking software useful.\n\n## Education\n\n#### College\nBSc Computing.\n\n\
+            ## Certifications\n\n**First Aid**\n\n## Volunteering:\n\n- Ran a workshop.\n";
+        let expected = [
+            "# Alex Example",
+            "## Languages",
+            "English: C2",
+            "## Skills",
+            "- **Web:** React, CSS und HTML",
+            "- **Backend:** Rust, Python, and SQL",
+            "- **Stack:** **Rust and Bash**",
+            "- **Other:** Excel, Word",
+            "- **Platforms:** Docker und Podman",
+            "## Projects",
+            "### Dashboard",
+            "- Built React dashboards.",
+            "- Wrote a guide.",
+            "### Tooling",
+            "- Shipped Rust tools.",
+            "- Documented usage.",
+            "### Gallery",
+            "- Curated photographs.",
+            "## Experience",
+            "### Engineer",
+            "2024–present",
+            "- Built React dashboards.",
+            "- Shipped Rust tools.",
+            "- Wrote a handbook.",
+            "  Included an inventory appendix.",
+            "### Assistant",
+            "2023–2024",
+            "- Filed receipts.",
+            "- Booked appointments.",
+            "## Profile",
+            "Making software useful.",
+            "## Education",
+            "#### College",
+            "BSc Computing.",
+            "## Certifications",
+            "**First Aid**",
+            "## Volunteering:",
+            "- Ran a workshop.",
+        ];
+        let report = json!({"criteria": [
+            {"title": "Rust", "weight": 1, "status": "meets"},
+            {"title": "React", "weight": 3, "status": "meets"}
+        ]});
+        for report in [None, Some(&report)] {
+            let output = compose(&Request {
+                posting: "Required:\n- React\n\nPreferred:\n- Rust",
+                report,
+                snapshots: &[("cv.md", primary.as_bytes())],
+                kinds: &["cv".into()],
+                short_form: false,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            })
+            .unwrap();
+            let lines: Vec<_> = output.documents[0]
+                .content
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect();
+            assert_eq!(lines, expected, "saved = {}", report.is_some());
+        }
+    }
+
+    #[test]
+    fn short_form_only_cuts_unmatched_content_and_has_no_bullet_cap() {
+        let primary = "# Alex Example\n\n## Profile\nMy original profile.\n\n\
+            ## Experience\n\n### Engineer\n2024–present\n\
+            - Rust one.\n- Filed documents.\n- Rust two.\n- Rust three.\n- Rust four.\n\
+            - Rust five.\n- Rust six.\n- Rust seven.\n\
+            ### Clerk\n2023–2024\n- Checked invoices.\n- Filed receipts.\n\
+            ### Trainee\n2022–2023\nTrained in inventory.\n\
+            ## Projects\n### Gallery\n- Curated photos.\n### CLI\n- Shipped Rust tooling.\n- Wrote a manual.\n\
+            ## Skills\n- **Other:** Word, Excel\n- **Backend:** Python, Rust and SQL\n\
+            ## Education\nBSc Computing.\n## Languages\nEnglish: C2\n## Other\nVolunteered at a shelter.\n";
+        let requirements =
+            json!({"criteria": [{"title": "Rust", "weight": 100, "status": "meets"}]});
+        let expected = [
+            "# Alex Example",
+            "## Profile",
+            "My original profile.",
+            "## Experience",
+            "### Engineer",
+            "2024–present",
+            "- Rust one.",
+            "- Rust two.",
+            "- Rust three.",
+            "- Rust four.",
+            "- Rust five.",
+            "- Rust six.",
+            "- Rust seven.",
+            "### Clerk",
+            "2023–2024",
+            "- Checked invoices.",
+            "### Trainee",
+            "2022–2023",
+            "Trained in inventory.",
+            "## Projects",
+            "### CLI",
+            "- Shipped Rust tooling.",
+            "## Skills",
+            "- **Backend:** Rust",
+            "## Education",
+            "BSc Computing.",
+            "## Languages",
+            "English: C2",
+            "## Other",
+            "Volunteered at a shelter.",
+        ];
+        for report in [None, Some(&requirements)] {
+            let request = Request {
+                posting: "Requirements:\nRust",
+                report,
+                snapshots: &[("cv.md", primary.as_bytes())],
+                kinds: &["cv".into(), "cover_letter".into()],
+                short_form: true,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            };
+            let short = compose(&request).unwrap();
+            let lines: Vec<_> = short.documents[0]
+                .content
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect();
+            assert_eq!(lines, expected);
+            let full = compose(&Request {
+                short_form: false,
+                ..request
+            })
+            .unwrap();
+            assert_eq!(short.documents[1].content, full.documents[1].content);
+            assert_eq!(short.coverage, full.coverage);
+            let prompt: Value = serde_json::from_str(&short.prompt).unwrap();
+            assert_eq!(prompt["shortForm"], true);
+            let prompt: Value = serde_json::from_str(&full.prompt).unwrap();
+            assert_eq!(prompt["shortForm"], false);
+        }
+    }
+
+    #[test]
     fn selects_existing_bullets_and_never_copies_requirements() {
         let output = compose_with(&report(), &["cv"]);
         let cv = &output.documents[0].content;
         assert!(cv.contains("Built reusable React and TypeScript components"));
         assert!(cv.contains("Integrated REST APIs"));
         assert!(cv.contains("Wrote Playwright end-to-end tests"));
-        assert!(!cv.contains("Managed stakeholder workshops"));
+        assert!(cv.contains("Managed stakeholder workshops"));
         assert!(!cv.contains("Experience building React applications"));
         assert!(!cv.contains("Kubernetes"));
         assert!(cv.contains("### Frontend Developer - Acme"));
@@ -1718,8 +1980,9 @@ Frontend developer with experience building React and TypeScript applications.
         );
         assert!(
             cv.contains("Analysed sales data with SQL"),
-            "a job with no match keeps one context bullet"
+            "a job with no match stays in full"
         );
+        assert!(cv.contains("Presented findings to executives"));
         assert!(!cv.contains(API_AND_TESTING));
     }
 
@@ -1741,7 +2004,7 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn skills_keep_only_matching_items() {
+    fn full_cv_skills_keep_unmatched_items_and_groups() {
         let output = compose_with(&report(), &["cv"]);
         let cv = &output.documents[0].content;
         let frontend = cv
@@ -1750,18 +2013,15 @@ Frontend developer with experience building React and TypeScript applications.
             .unwrap();
         assert!(frontend.contains("React"));
         assert!(frontend.contains("TypeScript"));
-        assert!(!frontend.contains("Next.js"));
+        assert!(frontend.contains("Next.js"));
         let quality = cv
             .lines()
             .find(|line| line.contains("**Quality**"))
             .unwrap();
         assert!(quality.contains("Unit tests"));
         assert!(quality.contains("TDD"));
-        assert!(!quality.contains("ESLint"));
-        assert!(
-            !cv.contains("**DevOps**"),
-            "Docker does not match an eligible requirement"
-        );
+        assert!(quality.contains("ESLint"));
+        assert!(cv.contains("**DevOps**"));
     }
 
     #[test]
@@ -1786,7 +2046,7 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn plain_text_skill_lists_are_filtered_too() {
+    fn plain_text_skill_lists_keep_unmatched_items() {
         let primary =
             "Alex Example\n\nSkills\nRust, Kubernetes\n\nExperience\n- Built Rust services.\n";
         let output = compose(&Request {
@@ -1794,6 +2054,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: None,
             snapshots: &[("cv.txt", primary.as_bytes())],
             kinds: &["cv".into()],
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -1802,7 +2063,7 @@ Frontend developer with experience building React and TypeScript applications.
         })
         .unwrap();
         assert!(output.documents[0].content.contains("Rust"));
-        assert!(!output.documents[0].content.contains("Kubernetes"));
+        assert!(output.documents[0].content.contains("Rust, Kubernetes"));
     }
 
     #[test]
@@ -1911,6 +2172,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: Some(report),
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company,
             role,
             focus,
@@ -2205,6 +2467,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: Some(&report),
             snapshots: &snapshots,
             kinds: &["cv".into(), "cover_letter".into()],
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -2216,7 +2479,7 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(cv.contains("### Current role"));
         assert!(cv.contains("2023 - present"));
         assert!(cv.contains("### Earlier role"));
-        assert!(!cv.contains("Unrelated project"));
+        assert!(cv.contains("Unrelated project"));
         assert!(output
             .documents
             .iter()
@@ -2234,6 +2497,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: Some(&report()),
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -2257,6 +2521,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: None,
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -2276,6 +2541,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: None,
             snapshots: &[],
             kinds: &kinds,
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -2298,6 +2564,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: None,
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: None,
             role: None,
             focus: None,
@@ -2381,6 +2648,7 @@ Frontend developer with experience building React and TypeScript applications.
             report: None,
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: Some("Contoso"),
             role: Some("Data Engineer"),
             focus: Some("builds analytics for retailers"),
@@ -2469,6 +2737,7 @@ Frontend developer with experience building React and TypeScript applications.
             report,
             snapshots: &snapshots,
             kinds: &kinds,
+            short_form: false,
             company: Some("InnoSolv GmbH"),
             role: Some("Software Developer"),
             focus: None,

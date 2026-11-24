@@ -15,6 +15,7 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
         focus: None,
         source: None,
         source_url: None,
+        short_form: false,
     })
     .unwrap()
 }
