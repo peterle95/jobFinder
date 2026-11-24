@@ -134,9 +134,28 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
         "Add an English Primary CV in Settings. The first career-material file is the Primary CV.",
     )
     })?;
-    let text = primary_cv_text(path, bytes)?;
-    let cv = parse_cv(&text);
+    compose_for_language(request, path, bytes, DocumentLanguage::English, true)
+}
+
+pub(crate) fn compose_for_language(
+    request: &Request<'_>,
+    path: &str,
+    bytes: &[u8],
+    language: DocumentLanguage,
+    legacy: bool,
+) -> Result<Output, StorageError> {
+    if request.kinds.is_empty() {
+        return Err(error("invalid", "At least one document kind is required."));
+    }
+    let text = primary_cv_text(path, bytes, language, legacy)?;
     let has_letter = request.kinds.iter().any(|kind| kind == "cover_letter");
+    if language == DocumentLanguage::German && has_letter {
+        return Err(error(
+            "german_cover_letter_unsupported",
+            "The built-in generator can make a German CV, but not a German cover letter yet.",
+        ));
+    }
+    let cv = parse_cv(text, language);
     let direct_letter = (has_letter && request.report.is_none())
         .then(|| direct_letter_requirements(request.posting));
     let requirements = match request.report {
@@ -170,7 +189,7 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     // Read from the posting's requirement sentences on both paths; the saved
     // report's criteria never name technologies.
     let technologies = if has_letter {
-        technologies::matched(&selected_text(request.posting), &text, LETTER_TECHNOLOGIES)
+        technologies::matched(&selected_text(request.posting), text, LETTER_TECHNOLOGIES)
     } else {
         Vec::new()
     };
@@ -219,7 +238,12 @@ fn error(code: &'static str, message: &'static str) -> StorageError {
 // Primary CV loading and language gate
 // ---------------------------------------------------------------------------
 
-fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+pub(crate) fn primary_cv_text<'a>(
+    path: &str,
+    bytes: &'a [u8],
+    selected: DocumentLanguage,
+    legacy: bool,
+) -> Result<&'a str, StorageError> {
     let extension = std::path::Path::new(path)
         .extension()
         .and_then(|value| value.to_str())
@@ -237,12 +261,69 @@ fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
         "The Primary CV is not valid UTF-8 text. Save it as UTF-8 Markdown or text, then retry.",
     )
     })?;
-    match language(text) {
-        Language::English => Ok(text.to_owned()),
-        Language::German | Language::Unknown => Err(error(
+    if legacy && language(text) != Language::English {
+        return Err(error(
             "primary_cv_not_english",
             "The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.",
-        )),
+        ));
+    }
+    if !legacy && selected.contradicts(explicit_cv_language(text)) {
+        let message = match selected {
+            DocumentLanguage::English => "The English Primary CV looks German. Check the file chosen in Settings. jobFinder does not translate documents.",
+            DocumentLanguage::German => "The German Primary CV looks English. Check the file chosen in Settings. jobFinder does not translate documents.",
+        };
+        return Err(error("primary_cv_language_mismatch", message));
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DocumentLanguage {
+    English,
+    German,
+}
+
+impl DocumentLanguage {
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::English => Self::German,
+            Self::German => Self::English,
+        }
+    }
+
+    fn contradicts(self, detected: Option<Self>) -> bool {
+        detected == Some(self.other())
+    }
+}
+
+/// Detect the whole posting, independent of CV headings and requirement extraction.
+pub(crate) fn posting_language(text: &str) -> Option<DocumentLanguage> {
+    let (mut english, mut german) = (0usize, 0usize);
+    for word in text.split(|character: char| !character.is_alphabetic()) {
+        let word = word
+            .to_lowercase()
+            .replace('ä', "a")
+            .replace('ö', "o")
+            .replace('ü', "u");
+        if matches!(word.as_str(), "in" | "an") {
+            continue;
+        }
+        match (
+            ENGLISH_STOPWORDS.contains(&word.as_str()),
+            GERMAN_STOPWORDS.contains(&word.as_str()),
+        ) {
+            (true, false) => english += 1,
+            (false, true) => german += 1,
+            _ => {}
+        }
+    }
+    if english >= 5 && english >= 2 * german {
+        Some(DocumentLanguage::English)
+    } else if german >= 5 && german >= 2 * english {
+        Some(DocumentLanguage::German)
+    } else {
+        None
     }
 }
 
@@ -254,15 +335,7 @@ pub(crate) enum Language {
 }
 
 pub(crate) fn language(text: &str) -> Language {
-    let headings: Vec<String> = section_headings(text);
-    let german = headings
-        .iter()
-        .filter(|heading| GERMAN_HEADINGS.contains(&heading.as_str()))
-        .count();
-    let english = headings
-        .iter()
-        .filter(|heading| ENGLISH_HEADINGS.contains(&heading.as_str()))
-        .count();
+    let (english, german) = cv_heading_counts(text);
     if german > 0 && german >= english {
         return Language::German;
     }
@@ -293,6 +366,31 @@ pub(crate) fn language(text: &str) -> Language {
         Language::English
     } else {
         Language::Unknown
+    }
+}
+
+fn cv_heading_counts(text: &str) -> (usize, usize) {
+    let headings = section_headings(text);
+    let german = headings
+        .iter()
+        .filter(|heading| GERMAN_HEADINGS.contains(&heading.as_str()))
+        .count();
+    let english = headings
+        .iter()
+        .filter(|heading| ENGLISH_HEADINGS.contains(&heading.as_str()))
+        .count();
+    (english, german)
+}
+
+fn explicit_cv_language(text: &str) -> Option<DocumentLanguage> {
+    let (english, german) = cv_heading_counts(text);
+    match (english, german) {
+        (0, 0) => posting_language(text),
+        (english, 0) if english > 0 => Some(DocumentLanguage::English),
+        (0, _) => Some(DocumentLanguage::German),
+        (english, german) if english >= 2 * german => Some(DocumentLanguage::English),
+        (english, german) if german >= 2 * english => Some(DocumentLanguage::German),
+        _ => None,
     }
 }
 
@@ -518,6 +616,8 @@ enum Content {
 
 struct Entry {
     heading: Option<Line>,
+    period: Option<Line>,
+    unparsed_german: bool,
     lines: Vec<Line>,
 }
 
@@ -528,7 +628,7 @@ struct SkillGroup<'a> {
     emphasis: &'a str,
 }
 
-fn parse_cv(text: &str) -> Cv {
+fn parse_cv(text: &str, language: DocumentLanguage) -> Cv {
     let lines = parse_lines(text);
     let mut first_section = None;
     let mut seen_name = false;
@@ -567,7 +667,16 @@ fn parse_cv(text: &str) -> Cv {
             }
             end += 1;
         }
-        let content = parse_content(kind, &lines[content_start..end]);
+        let section_lines = &lines[content_start..end];
+        let content = if language == DocumentLanguage::German && kind == SectionKind::Experience {
+            if normalize_heading(heading) == "berufserfahrung" {
+                parse_content(kind, section_lines, true)
+            } else {
+                Content::Free(section_lines.to_vec())
+            }
+        } else {
+            parse_content(kind, section_lines, false)
+        };
         sections.push(Section {
             heading: lines[index].clone(),
             kind,
@@ -620,7 +729,7 @@ fn classify_section(heading: &str) -> SectionKind {
     }
 }
 
-fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
+fn parse_content(kind: SectionKind, lines: &[Line], german_experience: bool) -> Content {
     match kind {
         SectionKind::Skills => Content::Skills {
             lines: lines.to_vec(),
@@ -635,11 +744,14 @@ fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
             let (prelude, _) = lines.split_at(first);
             let mut entries = Vec::new();
             let mut intro = Vec::new();
-            if prelude.iter().any(|line| matches!(line, Line::Bullet(..)))
-                || (first == lines.len() && prelude.iter().any(|line| line.text().is_some()))
+            if !german_experience
+                && (prelude.iter().any(|line| matches!(line, Line::Bullet(..)))
+                    || (first == lines.len() && prelude.iter().any(|line| line.text().is_some())))
             {
                 entries.push(Entry {
                     heading: None,
+                    period: None,
+                    unparsed_german: false,
                     lines: prelude.to_vec(),
                 });
             } else {
@@ -647,15 +759,51 @@ fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
             }
             while let Some(start) = starts.next() {
                 let end = starts.peek().copied().unwrap_or(lines.len());
+                let heading = &lines[start];
+                let german_job = german_experience
+                    && matches!(heading, Line::Heading(3, title, _) if german_job_heading(title));
+                let body = &lines[start + 1..end];
+                let period = body.first().filter(|line| {
+                    german_job && matches!(line, Line::Text(text) if german_period(text.trim()))
+                });
                 entries.push(Entry {
-                    heading: Some(lines[start].clone()),
-                    lines: lines[start + 1..end].to_vec(),
+                    heading: Some(heading.clone()),
+                    period: period.cloned(),
+                    unparsed_german: german_experience && !german_job,
+                    lines: body[usize::from(period.is_some())..].to_vec(),
                 });
             }
             Content::Entries { intro, entries }
         }
         _ => Content::Free(lines.to_vec()),
     }
+}
+
+fn german_job_heading(title: &str) -> bool {
+    title.split_once(" – ").is_some_and(|(role, employer)| {
+        !role.trim().is_empty() && !employer.trim().is_empty() && !employer.contains(" – ")
+    })
+}
+
+fn german_period(text: &str) -> bool {
+    fn month_year(text: &str) -> Option<(u16, u8)> {
+        let (month, year) = text.split_once('/')?;
+        if month.len() != 2
+            || year.len() != 4
+            || !month
+                .bytes()
+                .chain(year.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (month, year) = (month.parse().ok()?, year.parse().ok()?);
+        ((1..=12).contains(&month) && year > 0).then_some((year, month))
+    }
+    text.split_once(" – ").is_some_and(|(start, end)| {
+        month_year(start)
+            .is_some_and(|start| end == "heute" || month_year(end).is_some_and(|end| start <= end))
+    })
 }
 
 fn parse_skill_group(text: &str) -> SkillGroup<'_> {
@@ -1168,6 +1316,16 @@ fn render_entry(
     short_form: bool,
     is_project: bool,
 ) -> Option<(Rank, String)> {
+    if entry.unparsed_german {
+        let rendered = entry
+            .heading
+            .iter()
+            .chain(&entry.lines)
+            .map(Line::markdown)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some((Rank::default(), rendered.trim_matches('\n').to_owned()));
+    }
     let job = entry
         .heading
         .as_ref()
@@ -1217,6 +1375,7 @@ fn render_entry(
     }
     let mut rendered = Vec::new();
     rendered.extend(entry.heading.iter());
+    rendered.extend(entry.period.iter());
     let mut reordered = bullets.into_iter().map(|(_, lines)| lines);
     let mut last = 0;
     for slot in bullet_slots {

@@ -10,6 +10,9 @@ pub(crate) fn fixture(root: &Path) -> Config {
         repository: repository.to_string_lossy().into_owned(),
         working_directory: working.to_string_lossy().into_owned(),
         career_material_paths: Vec::new(),
+        english_primary_cv_path: None,
+        german_primary_cv_path: None,
+        primary_cvs_configured: false,
         db_host: "127.0.0.1".into(),
         db_port: 5432,
         db_name: "disposable".into(),
@@ -20,6 +23,49 @@ pub(crate) fn fixture(root: &Path) -> Config {
         community_consent_endpoint: None,
         document_generator: super::default_document_generator(),
     }
+}
+
+#[test]
+fn saving_primary_cvs_warns_but_keeps_the_config_and_omits_empty_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::new(temp.path().join("app"), temp.path().join("webview"));
+    let mut config = fixture(temp.path());
+    let german = Path::new(&config.repository).join("first.md");
+    let ambiguous = Path::new(&config.repository).join("second.md");
+    fs::write(
+        &german,
+        "## Berufserfahrung\n- Entwicklung von Rust Diensten.\n",
+    )
+    .unwrap();
+    fs::write(&ambiguous, "# Nora Linden\n- Rust\n").unwrap();
+    config.english_primary_cv_path = Some(german.to_string_lossy().into_owned());
+    config.german_primary_cv_path = Some(String::new());
+    config.career_material_paths = vec![ambiguous.to_string_lossy().into_owned()];
+    let result = store.save(&config);
+    assert_eq!(result.status, "ready");
+    assert!(result
+        .message
+        .contains("Warning: The English Primary CV looks German."));
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("app/config.json")).unwrap()).unwrap();
+    assert_eq!(saved["schemaVersion"], 2);
+    assert!(saved.get("germanPrimaryCvPath").is_none());
+    assert!(saved.get("primaryCvsConfigured").is_none());
+    assert_eq!(
+        store.load().config.unwrap().english_primary_cv_path,
+        config.english_primary_cv_path
+    );
+
+    config.english_primary_cv_path = Some(ambiguous.to_string_lossy().into_owned());
+    let result = store.save(&config);
+    assert_eq!(result.status, "ready");
+    assert!(!result.message.contains("Warning"));
+    config.english_primary_cv_path = None;
+    config.primary_cvs_configured = true;
+    assert_eq!(store.save(&config).status, "ready");
+    let loaded = store.load().config.unwrap();
+    assert!(!loaded.uses_legacy_primary_cv());
+    assert_eq!(loaded.career_material_paths, config.career_material_paths);
 }
 
 #[cfg(windows)]

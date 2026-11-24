@@ -89,7 +89,10 @@ fn bilingual_concepts_select_untranslated_evidence_and_skills() {
 #[test]
 fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
     // Two CV blocks, so each present key has weight 1 + ln(3/2).
-    let cv = parse_cv("## Skills\n\n- TypeScript\n- fullstack\n");
+    let cv = parse_cv(
+        "## Skills\n\n- TypeScript\n- fullstack\n",
+        DocumentLanguage::English,
+    );
     let matcher = Matcher::new(&cv);
     let report = json!({"criteria": [
         {"title": "Full-Stack, full stack, FULLSTACK and TypeScript", "status": "meets"},
