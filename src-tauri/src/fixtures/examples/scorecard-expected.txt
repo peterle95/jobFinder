@@ -1,4 +1,4 @@
-# v3 baseline: pair / source / variant / check
+# Remaining failures from the v3 baseline: pair / source / variant / check
 clar-ai / direct / bare / bullet-order
 clar-ai / direct / bare / cv-completeness
 clar-ai / direct / bare / cv-slot-reuse
@@ -8,7 +8,6 @@ clar-ai / direct / bare / letter-form
 clar-ai / direct / bare / letter-length
 clar-ai / direct / bare / skills-order
 clar-ai / direct / bare / sources
-clar-ai / direct / bare / top-requirements
 clar-ai / direct / full / bullet-order
 clar-ai / direct / full / cv-completeness
 clar-ai / direct / full / cv-slot-reuse
@@ -19,7 +18,6 @@ clar-ai / direct / full / letter-length
 clar-ai / direct / full / prepared-paragraph
 clar-ai / direct / full / skills-order
 clar-ai / direct / full / sources
-clar-ai / direct / full / top-requirements
 clar-ai / saved / bare / bullet-order
 clar-ai / saved / bare / cv-completeness
 clar-ai / saved / bare / cv-slot-reuse
@@ -28,7 +26,6 @@ clar-ai / saved / bare / letter-form
 clar-ai / saved / bare / letter-length
 clar-ai / saved / bare / skills-order
 clar-ai / saved / bare / sources
-clar-ai / saved / bare / top-requirements
 clar-ai / saved / full / bullet-order
 clar-ai / saved / full / cv-completeness
 clar-ai / saved / full / cv-slot-reuse
@@ -38,7 +35,6 @@ clar-ai / saved / full / letter-length
 clar-ai / saved / full / prepared-paragraph
 clar-ai / saved / full / skills-order
 clar-ai / saved / full / sources
-clar-ai / saved / full / top-requirements
 clean-de / direct / bare / bullet-order
 clean-de / direct / bare / compose
 clean-de / direct / bare / cv-completeness
@@ -110,7 +106,6 @@ clean-en / direct / full / prepared-paragraph
 clean-en / direct / full / skills-order
 clean-en / direct / full / sources
 clean-en / direct / full / top-requirements
-clean-en / saved / bare / bullet-order
 clean-en / saved / bare / cv-completeness
 clean-en / saved / bare / cv-slot-reuse
 clean-en / saved / bare / language
@@ -118,7 +113,6 @@ clean-en / saved / bare / letter-form
 clean-en / saved / bare / letter-length
 clean-en / saved / bare / skills-order
 clean-en / saved / bare / sources
-clean-en / saved / full / bullet-order
 clean-en / saved / full / cv-completeness
 clean-en / saved / full / cv-slot-reuse
 clean-en / saved / full / language
@@ -177,7 +171,6 @@ innosolv-de / saved / full / prepared-paragraph
 innosolv-de / saved / full / skills-order
 innosolv-de / saved / full / sources
 innosolv-de / saved / full / top-requirements
-innosolv-en / direct / bare / bullet-order
 innosolv-en / direct / bare / cv-completeness
 innosolv-en / direct / bare / cv-slot-reuse
 innosolv-en / direct / bare / extraction
@@ -187,7 +180,6 @@ innosolv-en / direct / bare / letter-length
 innosolv-en / direct / bare / skills-order
 innosolv-en / direct / bare / sources
 innosolv-en / direct / bare / top-requirements
-innosolv-en / direct / full / bullet-order
 innosolv-en / direct / full / cv-completeness
 innosolv-en / direct / full / cv-slot-reuse
 innosolv-en / direct / full / extraction
@@ -198,7 +190,6 @@ innosolv-en / direct / full / prepared-paragraph
 innosolv-en / direct / full / skills-order
 innosolv-en / direct / full / sources
 innosolv-en / direct / full / top-requirements
-innosolv-en / saved / bare / bullet-order
 innosolv-en / saved / bare / cv-completeness
 innosolv-en / saved / bare / cv-slot-reuse
 innosolv-en / saved / bare / language
@@ -206,8 +197,6 @@ innosolv-en / saved / bare / letter-form
 innosolv-en / saved / bare / letter-length
 innosolv-en / saved / bare / skills-order
 innosolv-en / saved / bare / sources
-innosolv-en / saved / bare / top-requirements
-innosolv-en / saved / full / bullet-order
 innosolv-en / saved / full / cv-completeness
 innosolv-en / saved / full / cv-slot-reuse
 innosolv-en / saved / full / language

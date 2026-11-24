@@ -11,9 +11,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod matching;
 #[cfg(test)]
 mod scorecard;
 mod technologies;
+
+use matching::{meaningful_tokens, Key, Tokens};
+
+#[cfg(test)]
+mod matching_tests;
 
 pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
@@ -643,10 +649,18 @@ fn parse_skill_group(text: &str) -> SkillGroup {
         *index <= 80 && !text[..*index].contains(',') && !text[..*index].contains("http")
     });
     let (prefix, rest) = match colon {
-        Some(index) => (
-            Some(text[..=index].trim().to_owned()),
-            text[index + 1..].trim(),
-        ),
+        Some(index) => {
+            let mut end = index + 1;
+            // Keep the closing marker with a label written as `**Web:**`.
+            if text[..index]
+                .strip_prefix("**")
+                .is_some_and(|label| !label.contains("**"))
+                && text[end..].starts_with("**")
+            {
+                end += 2;
+            }
+            (Some(text[..end].trim().to_owned()), text[end..].trim())
+        }
         None => (None, text),
     };
     let items = if rest.is_empty() {
@@ -672,7 +686,7 @@ struct Requirement {
     status: String,
     eligible: bool,
     multiplier: f32,
-    tokens: BTreeSet<String>,
+    tokens: Tokens,
 }
 
 fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageError> {
@@ -798,7 +812,7 @@ fn direct_weight(heading: &str) -> u8 {
 
 #[derive(Default)]
 struct Matcher {
-    document_frequency: BTreeMap<String, usize>,
+    document_frequency: BTreeMap<Key, usize>,
     blocks: usize,
 }
 
@@ -811,44 +825,49 @@ impl Matcher {
                 continue;
             }
             matcher.blocks += 1;
-            for token in tokens {
+            for token in tokens.keys {
                 *matcher.document_frequency.entry(token).or_default() += 1;
             }
         }
         matcher
     }
 
-    fn weight(&self, token: &str) -> f32 {
-        let frequency = *self.document_frequency.get(token).unwrap_or(&0) as f32;
-        (((self.blocks as f32) + 1.0) / (frequency + 1.0)).ln() + 1.0
+    fn weight(&self, token: &Key) -> f32 {
+        self.document_frequency
+            .get(token)
+            .map_or(1.0, |&frequency| {
+                ((self.blocks as f32 + 1.0) / (frequency as f32 + 1.0)).ln() + 1.0
+            })
     }
 
-    fn coverage(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> f32 {
-        if requirement.tokens.is_empty() {
-            return 0.0;
+    /// An accepted match's weighted distinct-key coverage, including partial
+    /// exact matches. Ineligible Criteria never supply evidence.
+    fn coverage(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
+        if !requirement.eligible {
+            return None;
         }
-        let total: f32 = requirement
-            .tokens
-            .iter()
-            .map(|token| self.weight(token))
-            .sum();
-        if total <= 0.0 {
-            return 0.0;
-        }
-        let matched: f32 = requirement
-            .tokens
-            .intersection(tokens)
-            .map(|token| self.weight(token))
-            .sum();
-        matched / total
+        let required = &requirement.tokens;
+        let mut hits = required.keys.intersection(&tokens.keys);
+        let first = hits.next()?;
+        let (count, matched, exact) = hits.fold(
+            (1, self.weight(first), required.exact_match(first, tokens)),
+            |(count, weight, exact), key| {
+                (
+                    count + 1,
+                    weight + self.weight(key),
+                    exact || required.exact_match(key, tokens),
+                )
+            },
+        );
+        let total: f32 = required.keys.iter().map(|key| self.weight(key)).sum();
+        let coverage = matched / total;
+        (required.is_standalone() || exact || (count >= 2 && coverage >= COVERAGE_THRESHOLD))
+            .then_some(coverage)
     }
 
-    fn score(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> f32 {
-        requirement.weight as f32 * requirement.multiplier * self.coverage(requirement, tokens)
-    }
-
-    fn matches(&self, requirement: &Requirement, tokens: &BTreeSet<String>) -> bool {
-        requirement.eligible && self.coverage(requirement, tokens) >= COVERAGE_THRESHOLD
+    fn score(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
+        self.coverage(requirement, tokens)
+            .map(|coverage| requirement.weight as f32 * requirement.multiplier * coverage)
     }
 }
 
@@ -885,257 +904,6 @@ fn collect_line_text(lines: &[Line], blocks: &mut Vec<String>) {
         }
     }
 }
-
-fn meaningful_tokens(text: &str) -> BTreeSet<String> {
-    let mut result = BTreeSet::new();
-    let mut current = String::new();
-    for character in text.chars() {
-        if character.is_alphanumeric() || matches!(character, '+' | '#' | '.' | '/' | '-') {
-            current.push(character.to_ascii_lowercase());
-        } else {
-            flush_token(&mut current, &mut result);
-        }
-    }
-    flush_token(&mut current, &mut result);
-    result
-}
-
-fn flush_token(current: &mut String, result: &mut BTreeSet<String>) {
-    if current.is_empty() {
-        return;
-    }
-    let raw = current.trim_end_matches('.').to_owned();
-    current.clear();
-    for token in expand_token(&raw) {
-        if !STOPWORDS.contains(&token.as_str()) {
-            result.insert(token);
-        }
-    }
-}
-
-fn expand_token(raw: &str) -> Vec<String> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut tokens = BTreeSet::new();
-    let mut add = |value: &str| {
-        let value = value.trim_matches('.').to_owned();
-        if value.is_empty() {
-            return;
-        }
-        if let Some(canonical) = canonical(&value) {
-            tokens.insert(canonical.to_owned());
-        } else {
-            tokens.insert(value);
-        }
-    };
-    add(raw);
-    for part in raw.split(['.', '/', '-']) {
-        add(part);
-    }
-    tokens.into_iter().collect()
-}
-
-fn canonical(token: &str) -> Option<&'static str> {
-    Some(match token {
-        "reactjs" | "react.js" => "react",
-        "ts" => "typescript",
-        "nodejs" | "node.js" => "node",
-        "restful" | "restapi" | "restapis" => "rest",
-        "apis" => "api",
-        "ci/cd" => "ci",
-        "postgres" => "postgresql",
-        "k8s" => "kubernetes",
-        "front-end" => "frontend",
-        "back-end" => "backend",
-        "full-stack" => "fullstack",
-        "cpp" => "c++",
-        "csharp" => "c#",
-        "dotnet" => ".net",
-        "golang" => "go",
-        "teamwork" => "team",
-        "communication" => "communicate",
-        "collaboration" => "collaborate",
-        "tests" | "testing" | "tested" | "automated" | "unit" | "e2e" | "end-to-end" | "tdd" => {
-            "test"
-        }
-        "integration" | "integrations" | "integrating" | "integrated" => "integrate",
-        _ => return None,
-    })
-}
-
-const STOPWORDS: &[&str] = &[
-    "a",
-    "an",
-    "the",
-    "and",
-    "or",
-    "of",
-    "to",
-    "in",
-    "on",
-    "for",
-    "with",
-    "from",
-    "by",
-    "as",
-    "at",
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "been",
-    "being",
-    "this",
-    "that",
-    "these",
-    "those",
-    "you",
-    "your",
-    "yours",
-    "we",
-    "our",
-    "us",
-    "they",
-    "their",
-    "it",
-    "its",
-    "will",
-    "would",
-    "can",
-    "could",
-    "should",
-    "must",
-    "have",
-    "has",
-    "had",
-    "do",
-    "does",
-    "did",
-    "not",
-    "no",
-    "if",
-    "then",
-    "than",
-    "so",
-    "such",
-    "via",
-    "per",
-    "into",
-    "over",
-    "under",
-    "about",
-    "after",
-    "before",
-    "between",
-    "during",
-    "through",
-    "across",
-    "including",
-    "include",
-    "includes",
-    "experience",
-    "experienced",
-    "years",
-    "year",
-    "strong",
-    "good",
-    "great",
-    "excellent",
-    "solid",
-    "proven",
-    "demonstrated",
-    "knowledge",
-    "understanding",
-    "familiarity",
-    "ability",
-    "skills",
-    "skill",
-    "proficiency",
-    "proficient",
-    "expertise",
-    "hands-on",
-    "required",
-    "requirement",
-    "requirements",
-    "preferred",
-    "nice",
-    "bonus",
-    "plus",
-    "optional",
-    "essential",
-    "minimum",
-    "must-have",
-    "responsibilities",
-    "responsibility",
-    "role",
-    "position",
-    "job",
-    "work",
-    "working",
-    "works",
-    "company",
-    "companies",
-    "environment",
-    "environments",
-    "application",
-    "applications",
-    "platform",
-    "platforms",
-    "service",
-    "services",
-    "system",
-    "systems",
-    "solution",
-    "solutions",
-    "tool",
-    "tools",
-    "technology",
-    "technologies",
-    "develop",
-    "development",
-    "developing",
-    "developed",
-    "build",
-    "building",
-    "built",
-    "maintain",
-    "maintaining",
-    "maintained",
-    "create",
-    "creating",
-    "created",
-    "implement",
-    "implementing",
-    "implemented",
-    "use",
-    "using",
-    "used",
-    "support",
-    "supporting",
-    "supported",
-    "help",
-    "helping",
-    "ensure",
-    "ensuring",
-    "deliver",
-    "delivering",
-    "delivered",
-    "manage",
-    "managing",
-    "managed",
-    "lead",
-    "leading",
-    "led",
-    "write",
-    "writing",
-    "written",
-    "wrote",
-    "collaborate",
-    "collaborating",
-    "collaborated",
-];
 
 // ---------------------------------------------------------------------------
 // Composition
@@ -1319,13 +1087,13 @@ fn compose_cv(cv: &Cv, requirements: &[Requirement], matcher: &Matcher) -> (Stri
 fn score_block(
     requirements: &[Requirement],
     matcher: &Matcher,
-    tokens: &BTreeSet<String>,
+    tokens: &Tokens,
 ) -> (f32, Vec<usize>) {
     let mut score = 0.0;
     let mut matches = Vec::new();
     for (index, requirement) in requirements.iter().enumerate() {
-        if matcher.matches(requirement, tokens) {
-            score += matcher.score(requirement, tokens);
+        if let Some(contribution) = matcher.score(requirement, tokens) {
+            score += contribution;
             matches.push(index);
         }
     }
@@ -1603,14 +1371,12 @@ fn company_line(cv: &Cv, matcher: &Matcher, focus: &str) -> Option<LetterLine> {
     let phrase = meaningful_tokens(focus);
     let mut best: Option<(f32, LetterLine)> = None;
     for (job, text) in letter_bullets(cv) {
-        let shared = meaningful_tokens(text)
-            .intersection(&phrase)
-            .cloned()
-            .collect::<Vec<_>>();
+        let tokens = meaningful_tokens(text);
+        let shared = tokens.keys.intersection(&phrase.keys).collect::<Vec<_>>();
         if shared.len() < COMPANY_MATCH_TOKENS {
             continue;
         }
-        let weight: f32 = shared.iter().map(|token| matcher.weight(token)).sum();
+        let weight: f32 = shared.into_iter().map(|token| matcher.weight(token)).sum();
         if best.as_ref().is_none_or(|(top, _)| weight > *top) {
             best = Some((
                 weight,
@@ -1678,16 +1444,21 @@ fn top_bullets(
 fn best_requirement(
     requirements: &[Requirement],
     matcher: &Matcher,
-    tokens: &BTreeSet<String>,
+    tokens: &Tokens,
     matches: &[usize],
 ) -> usize {
+    let score = |index: usize| {
+        matcher
+            .score(&requirements[index], tokens)
+            .unwrap_or_default()
+    };
     let mut best = matches[0];
-    let mut top = matcher.score(&requirements[best], tokens);
+    let mut top = score(best);
     for &index in &matches[1..] {
-        let score = matcher.score(&requirements[index], tokens);
-        if score > top {
+        let candidate = score(index);
+        if candidate > top {
             best = index;
-            top = score;
+            top = candidate;
         }
     }
     best
@@ -1868,6 +1639,10 @@ Frontend developer with experience building React and TypeScript applications.
 
 - **English**: C2
 "#;
+    // List the testing methods this fixture actually supplies; generic testing,
+    // automated testing, TDD and end-to-end testing are not interchangeable.
+    const API_AND_TESTING: &str =
+        "Experience with REST APIs, unit tests, TDD and end-to-end testing";
 
     fn report() -> Value {
         json!({
@@ -1880,7 +1655,7 @@ Frontend developer with experience building React and TypeScript applications.
                     "evidence": []
                 },
                 {
-                    "title": "Experience with REST APIs and automated tests",
+                    "title": API_AND_TESTING,
                     "weight": 30,
                     "status": "partially_meets",
                     "rationale": "",
@@ -1945,7 +1720,7 @@ Frontend developer with experience building React and TypeScript applications.
             cv.contains("Analysed sales data with SQL"),
             "a job with no match keeps one context bullet"
         );
-        assert!(!cv.contains("Experience with REST APIs and automated tests"));
+        assert!(!cv.contains(API_AND_TESTING));
     }
 
     #[test]
@@ -2084,12 +1859,12 @@ Frontend developer with experience building React and TypeScript applications.
                 (
                     "requirement",
                     Some("Frontend Developer - Acme"),
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
                 (
                     "requirement",
                     Some("Frontend Developer - Acme"),
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
             ]
         );
@@ -2190,12 +1965,12 @@ Frontend developer with experience building React and TypeScript applications.
                 (
                     "requirement",
                     "Integrated REST APIs into backend microservices.",
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
                 (
                     "requirement",
                     "Wrote Playwright end-to-end tests.",
-                    Some("Experience with REST APIs and automated tests")
+                    Some(API_AND_TESTING)
                 ),
             ],
             "the company-matched line, the strongest requirement line, is not repeated"

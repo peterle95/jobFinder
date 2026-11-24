@@ -65,7 +65,7 @@ jobFinder has two Document Generators:
 
 Choose the default under **Settings → Document generator → Default for new documents**. Next to the generate buttons, **Generator for this document** overrides it for the Evaluation or posting you are working on. That choice stays with the Evaluation or posting until you start a new Evaluation or change Settings, and never changes the saved default. There is no automatic fallback: if the built-in generator cannot write a document, you see a fixed message and can choose OpenCode yourself. Only the OpenCode choice needs OpenCode to be connected; saved documents still need an accepted, Postgres-backed Evaluation with either generator.
 
-**The built-in generator is English only.** It needs an English Primary CV in UTF-8 Markdown or text. A missing or non-English Primary CV stops it with a fixed message; jobFinder does not translate. A posting whose company section is German gets no suggested company phrase, and the panel notes that the built-in letter is English only.
+**Built-in documents are written in English.** The generator needs an English Primary CV in UTF-8 Markdown or text, but it can match English or German requirements to CV Evidence. A missing or non-English Primary CV stops it with a fixed message; jobFinder does not translate. A posting whose company section is German gets no suggested company phrase, and the panel notes that the built-in letter is English only.
 
 **Upgrading from an OpenCode setup.** Settings saved before this release have no generator choice, so they load with the built-in generator as the default. Documents are then composed on this device without asking. To keep using OpenCode, select it under Settings → Document generator and save.
 
@@ -324,3 +324,7 @@ Delivered: setup, bounded diagnostics, read-only snapshot capture, durable Postg
 Delivered: manual Decision Engine Provider selection and Run provenance; local engine selection is setup guidance, not remote model management. Not delivered: empirical free-Provider threshold calibration, guaranteed EN/DE/IT quality, automatic model downloads or automatic updates. Signed Windows packaging and manual in-place updates are delivered. Offline test seams are `JOBFINDER_FAKE_JEV=success|failure|low_confidence|rate_limit|malformed` (also `incomplete` for persistence recovery tests) and `JOBFINDER_FAKE_OPENCODE=success|failure` for documents; never set these in production. Provider unit tests use local HTTP fixtures, not live hosted services or loaded weights. PostgreSQL tests require the explicit disposable-database environment described above.
 
 For the design study only, run `npm run prototype` and open `http://127.0.0.1:4173/prototypes/glass/prototype-glass.html`. Its data and behavior are simulated; do not confuse it with the desktop application.
+
+## Credits
+
+- The built-in Evidence matcher's hand-curated English/German vocabulary was checked against the European Commission's [ESCO classification](https://esco.ec.europa.eu/) (v1.2.1) and modified for jobFinder.
