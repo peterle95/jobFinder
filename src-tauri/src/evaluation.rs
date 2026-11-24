@@ -341,26 +341,32 @@ fn split_sentences(line: &str) -> Vec<&str> {
 }
 
 pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
+    fn unbullet(line: &str) -> &str {
+        line.trim_start_matches(['-', '*', '•']).trim()
+    }
+
     let normalized = posting.replace("\r\n", "\n").replace('\r', "\n");
     let mut result = Vec::new();
     let mut heading = String::new();
-    for line in normalized
+    let lines = normalized
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let line = line.trim_start_matches(['-', '*', '•']).trim();
+        .filter(|line| !line.is_empty());
+    let opening: Vec<_> = lines.clone().take(3).collect();
+    for line in lines.skip(filter::opening_metadata_len(&opening)) {
+        let line = unbullet(line);
         // Pasted ads often put the first qualification on the heading's line.
-        let line = if let Some((label, rest)) = line
-            .split_once(':')
-            .filter(|(label, _)| filter::known_heading(label))
-        {
-            heading = label.to_owned();
-            rest.trim().trim_matches('*').trim()
+        let line = if let Some((label, rest)) = filter::split_heading(line) {
+            heading = filter::content_heading(label).to_owned();
+            unbullet(rest)
         } else {
             line
         };
         if line.is_empty() {
+            continue;
+        }
+        if filter::posting_intro(line) {
+            heading.clear();
             continue;
         }
         if line.len() <= 120
@@ -369,7 +375,6 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
             heading = line.to_owned();
             continue;
         }
-        let line = line.trim_start_matches(['-', '*', '•']).trim();
         let digit_end = line.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
         let line = if digit_end > 0
             && line[digit_end..].starts_with(['.', ')'])
@@ -379,20 +384,29 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
         } else {
             line
         };
-        for sentence in split_sentences(line) {
-            for text in pieces(sentence.trim(), MAX_TEXT) {
-                if !text.chars().any(|c| c.is_alphanumeric()) {
-                    continue;
-                }
-                result.push(CandidateRequirement {
-                    id: format!("r{}", result.len()),
-                    text: text.to_owned(),
-                    heading: heading.clone(),
-                });
-                if result.len() == 2049 {
-                    return result;
+        let mut rest = line;
+        while !rest.is_empty() {
+            let (body, next_heading, next_body) =
+                filter::next_heading(rest).unwrap_or((rest, "", ""));
+            for sentence in split_sentences(body) {
+                for text in pieces(sentence.trim(), MAX_TEXT) {
+                    if !text.chars().any(|c| c.is_alphanumeric()) {
+                        continue;
+                    }
+                    result.push(CandidateRequirement {
+                        id: format!("r{}", result.len()),
+                        text: text.to_owned(),
+                        heading: heading.clone(),
+                    });
+                    if result.len() == 2049 {
+                        return result;
+                    }
                 }
             }
+            if !next_heading.is_empty() {
+                heading = filter::content_heading(next_heading).to_owned();
+            }
+            rest = next_body;
         }
     }
     result

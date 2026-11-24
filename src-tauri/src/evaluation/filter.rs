@@ -19,7 +19,7 @@ pub struct FilterReport {
 }
 
 fn heading(text: &str) -> String {
-    text.trim_matches(|c: char| "#*:!?_-–—".contains(c) || c.is_whitespace())
+    text.trim_matches(|c: char| "#*:!?.…_-–—".contains(c) || c.is_whitespace())
         .to_lowercase()
         .replace('’', "'")
         .replace(['-', '–', '—'], " ")
@@ -45,14 +45,40 @@ pub(crate) fn company_heading(text: &str) -> bool {
     )
 }
 
-fn context_heading(text: &str) -> bool {
+fn employer_section(text: &str) -> bool {
     company_heading(text)
+        || matches!(
+            heading(text).as_str(),
+            "our culture"
+                | "company culture"
+                | "our values"
+                | "why join us"
+                | "why work with us"
+                | "you may not be a good fit if"
+                | "not a good fit if"
+                | "salary"
+                | "compensation"
+                | "does this sound like you"
+                | "unsere kultur"
+                | "unternehmenskultur"
+                | "unsere werte"
+                | "warum zu uns"
+                | "warum du bei uns arbeiten solltest"
+                | "warum du zu uns kommen solltest"
+                | "du passt nicht zu uns, wenn"
+                | "das passt nicht zu dir, wenn"
+                | "vergütung"
+                | "gehalt"
+                | "klingt nach dir"
+        )
+}
+
+fn context_heading(text: &str) -> bool {
+    employer_section(text)
         || matches!(
             heading(text).as_str(),
             "benefits"
                 | "perks"
-                | "compensation"
-                | "salary"
                 | "what we offer"
                 | "our offer"
                 | "how to apply"
@@ -69,8 +95,6 @@ fn context_heading(text: &str) -> bool {
                 | "ihre benefits"
                 | "unser angebot"
                 | "deine vorteile"
-                | "vergütung"
-                | "gehalt"
                 | "bewerbung"
                 | "jetzt bewerben"
                 | "so bewirbst du dich"
@@ -112,6 +136,7 @@ fn qualification_heading(text: &str) -> bool {
             | "what you need"
             | "what you will need"
             | "what you bring to the table"
+            | "what makes you a great fit"
             | "essential skills"
             | "key skills"
             | "key requirements"
@@ -124,6 +149,8 @@ fn qualification_heading(text: &str) -> bool {
             | "must have"
             | "must haves"
             | "bonus points"
+            | "optional qualifications"
+            | "optional"
             | "anforderungen"
             | "qualifikation"
             | "qualifikationen"
@@ -146,9 +173,11 @@ fn qualification_heading(text: &str) -> bool {
             | "was wir von dir erwarten"
             | "was wir von ihnen erwarten"
             | "das zeichnet dich aus"
+            | "was dich auszeichnet"
             | "damit überzeugst du uns"
             | "du passt zu uns, wenn"
             | "wünschenswert"
+            | "wunschenswert"
             | "von vorteil"
     )
 }
@@ -158,6 +187,8 @@ fn responsibility_heading(text: &str) -> bool {
         heading(text).as_str(),
         "responsibilities"
             | "your responsibilities"
+            | "your role and responsibilities"
+            | "your role & responsibilities"
             | "key responsibilities"
             | "duties"
             | "what you'll do"
@@ -166,6 +197,7 @@ fn responsibility_heading(text: &str) -> bool {
             | "your impact"
             | "aufgaben"
             | "deine aufgaben"
+            | "deine rolle und aufgaben"
             | "ihre aufgaben"
             | "dein aufgabenbereich"
             | "ihr aufgabengebiet"
@@ -186,16 +218,120 @@ pub(crate) fn known_heading(text: &str) -> bool {
             heading(text).as_str(),
             "the role" | "about the role" | "das erwartet dich" | "das erwartet sie"
         )
+        || posting_intro(text)
+}
+
+/// Split only known labels, choosing the longest one at a clear boundary.
+pub(super) fn split_heading(line: &str) -> Option<(&str, &str)> {
+    let standalone_label = line.starts_with('#') || (line.len() <= 120 && line.ends_with(':'));
+    line.char_indices()
+        .take_while(|&(i, _)| i <= 120)
+        .filter(|&(i, next)| {
+            next == ':'
+                || line[..i].chars().next_back().is_some_and(|c| {
+                    c == '*'
+                        || (!standalone_label
+                            && (matches!(c, '!' | '?') || c.is_lowercase() && next.is_uppercase()))
+                })
+        })
+        .map(|(i, _)| line.split_at(i))
+        .filter(|(label, rest)| {
+            !rest.starts_with('*')
+                && (rest.starts_with(':') || !rest.trim().is_empty())
+                && known_heading(label)
+        })
+        .last()
+        .map(|(label, rest)| {
+            (
+                label,
+                rest.trim_start_matches(':').trim().trim_matches('*').trim(),
+            )
+        })
+}
+
+pub(super) fn posting_intro(text: &str) -> bool {
+    matches!(heading(text).as_str(), "about the job" | "über den job")
+}
+
+pub(super) fn content_heading(label: &str) -> &str {
+    if posting_intro(label) {
+        ""
+    } else {
+        label
+    }
+}
+
+/// A known heading can also follow the last sentence without a line break.
+pub(super) fn next_heading(line: &str) -> Option<(&str, &str, &str)> {
+    line.match_indices(['.', '!', '?']).find_map(|(i, _)| {
+        let (sentence, rest) = line.split_at(i + 1);
+        if !rest.starts_with(char::is_uppercase) {
+            return None;
+        }
+        let (label, body) = if rest.len() <= 120 && known_heading(rest) {
+            (rest, "")
+        } else {
+            split_heading(rest)?
+        };
+        Some((sentence, label, body))
+    })
+}
+
+/// Only strip opening lines when there's corroborating posting metadata.
+pub(super) fn opening_metadata_len(lines: &[&str]) -> usize {
+    let Some(index) = lines.iter().take(3).position(|line| {
+        let text = line.to_lowercase();
+        let metadata = text.contains('·')
+            && contains_any(
+                &text,
+                &[" ago", "applicant", "clicked apply", "vor ", "bewerb"],
+            );
+        metadata || posting_intro(line)
+    }) else {
+        // Clean postings can lead with "Role at Company" and a work location.
+        if let [title, location, ..] = lines {
+            let location = location.to_lowercase();
+            if !known_heading(title)
+                && (title.contains(" at ") || title.contains(" bei "))
+                && !title.ends_with(['.', '!', '?', ':'])
+                && location.contains('·')
+                && contains_any(
+                    &location,
+                    &["hybrid", "remote", "on-site", "vollzeit", "teilzeit"],
+                )
+            {
+                return 2;
+            }
+        }
+        return 0;
+    };
+    if lines[..index].iter().any(|line| {
+        line.starts_with(['-', '*', '•'])
+            || line.ends_with(['.', '!', '?', ':'])
+            || known_heading(line)
+            || explicit_qualification(&line.to_lowercase())
+            || explicit_duty(&line.to_lowercase())
+    }) {
+        // The metadata itself is not a reason to drop adjacent qualifications.
+        return 0;
+    }
+    index + 1
 }
 
 fn contains_any(text: &str, phrases: &[&str]) -> bool {
     phrases.iter().any(|phrase| text.contains(phrase))
 }
 
-fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
-    let text = requirement.text.to_lowercase();
+fn starts_with_any(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| text.starts_with(prefix))
+}
+
+fn exclusion(requirement: &CandidateRequirement, text: &str) -> Option<&'static str> {
+    if employer_section(&requirement.heading) {
+        return Some("Employer section, not a candidate requirement.");
+    }
     if contains_any(
-        &text,
+        text,
         &[
             "equal opportunity",
             "equal opportunities",
@@ -214,7 +350,7 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
         return Some("Employer policy or legal boilerplate, not CV evidence.");
     }
     if contains_any(
-        &text,
+        text,
         &[
             "apply now",
             "click here",
@@ -246,7 +382,7 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
     if !qualification_heading(&requirement.heading)
         && text.ends_with('?')
         && contains_any(
-            &text,
+            text,
             &[
                 "und willst ",
                 "und möchtest ",
@@ -277,13 +413,74 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
     {
         return Some("Job-ad metadata, not a qualification to compare with a CV.");
     }
-    // Keep explicit qualifications even in mixed or mislabeled sections.
-    let candidate = contains_any(
-        &text,
+    if starts_with_any(
+        text,
+        &[
+            "this is no ordinary ",
+            "you want to be pushed",
+            "let's put ",
+            "experience a ",
+            "experience our ",
+            "experience the ",
+        ],
+    ) || (!qualification_heading(&requirement.heading)
+        && text.starts_with("du baust lieber ")
+        && text.contains('?'))
+    {
+        return Some("Recruiting pitch, not a candidate requirement.");
+    }
+    if starts_with_any(
+        text,
+        &[
+            "we offer ",
+            "we provide ",
+            "our company ",
+            "our mission",
+            "we are a ",
+            "we're a ",
+            "wir bieten ",
+            "unser unternehmen ",
+            "wir sind ein",
+            "unsere mission",
+            "unser team bietet",
+        ],
+    ) {
+        return Some("Employer background or benefits, not a candidate qualification.");
+    }
+    if !explicit_qualification(text)
+        && contains_any(
+            text,
+            &[
+                "competitive salary",
+                "paid time off",
+                "paid leave",
+                "health insurance",
+                "dental insurance",
+                "pension scheme",
+                "pension plan",
+                "free lunch",
+                "gym membership",
+                "annual leave",
+                "betriebliche altersvorsorge",
+                "flexible arbeitszeiten",
+                "tage urlaub",
+                "kostenloses obst",
+            ],
+        )
+    {
+        return Some("Employer background or benefits, not a candidate qualification.");
+    }
+    None
+}
+
+fn explicit_qualification(text: &str) -> bool {
+    contains_any(
+        text,
         &[
             "you must",
             "you have",
             "you bring",
+            "you need ",
             "must have",
             "required",
             "experience",
@@ -293,6 +490,7 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
             "familiarity with",
             "ability to",
             "skilled in",
+            "communication skills",
             "degree in",
             "fluent in",
             "fluency in",
@@ -302,9 +500,12 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
             "right to work",
             "work permit",
             "du hast",
+            "du musst ",
             "sie haben",
             "du bringst",
             "sie bringen",
+            "du kennst",
+            "sie kennen",
             "du verfügst",
             "sie verfügen",
             "erfahrung",
@@ -327,55 +528,170 @@ fn exclusion(requirement: &CandidateRequirement) -> Option<&'static str> {
             "wünschenswert",
             "von vorteil",
             "arbeitserlaubnis",
+            "mindestens ",
+            "jahre praxis",
         ],
-    );
-    if !candidate && responsibility_heading(&requirement.heading) {
-        return Some("Responsibilities section; no explicit candidate qualification.");
-    }
-    if !candidate && context_heading(&requirement.heading) {
-        return Some(
-            "Company, benefits, or application section; no explicit candidate requirement.",
-        );
-    }
-    if !candidate
-        && contains_any(
-            &text,
-            &[
-                "we offer",
-                "we provide",
-                "our company",
-                "our mission",
-                "we are a",
-                "we're a",
-                "competitive salary",
-                "paid time off",
-                "paid leave",
-                "health insurance",
-                "dental insurance",
-                "pension scheme",
-                "pension plan",
-                "free lunch",
-                "gym membership",
-                "annual leave",
-                "wir bieten",
-                "unser unternehmen",
-                "wir sind ein",
-                "unsere mission",
-                "unser team bietet",
-                "betriebliche altersvorsorge",
-                "flexible arbeitszeiten",
-                "tage urlaub",
-                "kostenloses obst",
-            ],
-        )
+    )
+}
+
+// ponytail: obvious EN/DE duties only without a section; Evaluation still
+// passes unfamiliar qualifications to semantic classification.
+fn explicit_duty(text: &str) -> bool {
+    let task = ["you will ", "you'll ", "du ", "sie "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text);
+    starts_with_any(
+        task,
+        &[
+            "build ",
+            "design ",
+            "develop ",
+            "implement ",
+            "maintain ",
+            "manage ",
+            "test ",
+            "deploy ",
+            "collaborate ",
+            "support ",
+            "monitor ",
+            "write ",
+            "baust ",
+            "entwickelst ",
+            "implementierst ",
+            "betreust ",
+            "testest ",
+            "automatisierst ",
+            "dokumentierst ",
+            "prüfst ",
+            "pflegst ",
+            "analysierst ",
+            "entwickeln ",
+            "betreuen ",
+            "testen ",
+            "automatisieren ",
+            "dokumentieren ",
+            "entwicklung von ",
+            "betreuung von ",
+            "verwaltung von ",
+        ],
+    )
+}
+
+fn section_exclusion(
+    requirement: &CandidateRequirement,
+    text: &str,
+    purpose: Purpose,
+) -> Option<&'static str> {
+    let heading = &requirement.heading;
+    let qualification = || explicit_qualification(text) || importance(text).is_some();
+    // Preserve Evaluation's explicit qualifications in mixed benefits sections.
+    if context_heading(heading) && (purpose == Purpose::DirectDraft || !qualification()) {
+        Some("Benefits or application section, not a candidate requirement.")
+    } else if purpose == Purpose::Evaluation && responsibility_heading(heading) && !qualification()
     {
-        return Some("Employer background or benefits, not a candidate qualification.");
+        Some("Responsibilities section; no explicit candidate qualification.")
+    } else if purpose == Purpose::DirectDraft
+        && !qualification_heading(heading)
+        && !responsibility_heading(heading)
+        && !qualification()
+        && !explicit_duty(text)
+    {
+        Some("No explicit qualification or duty outside a recognized section.")
+    } else {
+        None
     }
-    None
+}
+
+fn importance(text: &str) -> Option<u8> {
+    let text = format!(
+        " {} ",
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if contains_any(
+        &text,
+        &[
+            " not required ",
+            " not mandatory ",
+            " nicht erforderlich ",
+            " keine voraussetzung ",
+        ],
+    ) {
+        return None;
+    }
+    if contains_any(
+        &text,
+        &[
+            " must ",
+            " must haves ",
+            " is required ",
+            " are required ",
+            " mandatory ",
+            " minimum qualifications ",
+            " essential skills ",
+            " erforderlich ",
+            " zwingend ",
+            " mindestens ",
+            " musst ",
+            " müssen ",
+            " vorausgesetzt ",
+            " voraussetzungen ",
+        ],
+    ) || starts_with_any(&text, &[" required ", " minimum "])
+        || text.ends_with(" required ")
+    {
+        Some(3)
+    } else if contains_any(
+        &text,
+        &[
+            " nice to have ",
+            " is preferred ",
+            " are preferred ",
+            " bonus points ",
+            " is optional ",
+            " are optional ",
+            " is a plus ",
+            " ideally ",
+            " wünschenswert ",
+            " wunschenswert ",
+            " von vorteil ",
+            " idealerweise ",
+        ],
+    ) || starts_with_any(&text, &[" optional ", " preferred "])
+        || text.ends_with(" preferred ")
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn direct_weight(requirement: &CandidateRequirement) -> u8 {
+    importance(&requirement.text)
+        .or_else(|| importance(&requirement.heading))
+        .unwrap_or(2)
 }
 
 /// Local, deterministic prefilter. It never uses CV overlap to hide missing skills.
 pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
+    select(posting, Purpose::Evaluation)
+}
+
+pub(crate) fn direct_requirements(posting: &str) -> Vec<CandidateRequirement> {
+    select(posting, Purpose::DirectDraft).0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Evaluation,
+    DirectDraft,
+}
+
+fn select(posting: &str, purpose: Purpose) -> (Vec<CandidateRequirement>, FilterReport) {
     let mut selected = Vec::new();
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
@@ -391,7 +707,10 @@ pub fn prepare(posting: &str) -> (Vec<CandidateRequirement>, FilterReport) {
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        let reason = if let Some(reason) = exclusion(&requirement) {
+        let text = requirement.text.to_lowercase().replace('’', "'");
+        let reason = if let Some(reason) = exclusion(&requirement, &text)
+            .or_else(|| section_exclusion(&requirement, &text, purpose))
+        {
             Some(reason)
         } else if !seen.insert((heading(&requirement.heading), duplicate_key)) {
             Some("Duplicate requirement; counted only once.")
@@ -611,6 +930,33 @@ Wir antworten innerhalb von drei Werktagen."#
                 .map(|r| r.text.as_str())
                 .collect::<Vec<_>>(),
             ["Du schreibst sauberes Deutsch.",]
+        );
+    }
+
+    #[test]
+    fn evaluation_keeps_unfamiliar_qualifications_but_not_glued_context() {
+        let posting = "Example GmbH\n\
+            Softwareentwickler\n\
+            Berlin · vor 2 Tagen · 10 Bewerbungen\n\
+            Du bist fit in Rust\n\
+            About the job\n\
+            About UsOur mission is to develop original software. We have decades of experience.\n\
+            ## SkillsMatrix\n\
+            Erfahrung mit APIs.\n\
+            WhatMakesThisRoleDifferent\n\
+            Was dich auszeichnetDeutsch auf C1-Niveau.\n\
+            You May Not Be a Good Fit ifYou must be told what to do.\n\
+            Benefits:\n\
+            Experience a fully paid sabbatical.";
+        let (selected, _) = prepare(posting);
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Du bist fit in Rust",
+                "Erfahrung mit APIs.",
+                "WhatMakesThisRoleDifferent",
+                "Deutsch auf C1-Niveau.",
+            ]
         );
     }
 
