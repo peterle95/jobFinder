@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+mod scorecard;
 mod technologies;
 
 pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";
@@ -2663,7 +2665,7 @@ Frontend developer with experience building React and TypeScript applications.
         }
     }
 
-    const INNOSOLV: &str = include_str!("fixtures/innosolv-linkedin-posting.txt");
+    const INNOSOLV: &str = include_str!("fixtures/examples/innosolv/posting.txt");
 
     const TECHNOLOGY_CV: &str = "# Alex Example
 

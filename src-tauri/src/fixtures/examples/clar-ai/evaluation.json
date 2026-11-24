@@ -1,0 +1,57 @@
+{
+  "score": 93,
+  "recommendation": "Strong match",
+  "criteria": [
+    {
+      "title": "Build and ship full-stack web applications with React, TypeScript and Node.js or Python",
+      "weight": 30,
+      "status": "meets",
+      "rationale": "The applicant shipped a customer portal using the named web stack.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools."}
+      ]
+    },
+    {
+      "title": "Design APIs and implement full-stack integrations",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "The applicant designed the portal's database-backed APIs.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts."}
+      ]
+    },
+    {
+      "title": "Own deployments, CI/CD pipelines and runtime monitoring",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "The applicant set up delivery and monitoring for a live application.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release."}
+      ]
+    },
+    {
+      "title": "Build AI agents with foundation models and retrieval",
+      "weight": 15,
+      "status": "partially_meets",
+      "rationale": "The applicant built an assistant with retrieval; the CV does not show voice or multi-agent work.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used."}
+      ]
+    },
+    {
+      "title": "Work directly with customers to map workflows and test changes",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "On-site interviews and workflow mapping led to a walkthrough with users.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them."}
+      ]
+    }
+  ],
+  "strengths": ["Full-stack delivery and direct user research"],
+  "gaps": [],
+  "uncertainty": ["Voice and multi-agent development are not documented."],
+  "conflicts": [],
+  "actions": [],
+  "sources": []
+}

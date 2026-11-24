@@ -1,0 +1,61 @@
+{
+  "topRequirements": [
+    {
+      "postingLine": "Du programmierst sicher, idealerweise in Python oder TypeScript, und kennst dich mit APIs und Datenbanken aus.",
+      "acceptedCvLines": [
+        "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts.",
+        "Automated calendar and CRM imports with Python and SQL, added duplicate detection, and recorded failed syncs so support could retry them without editing records by hand."
+      ]
+    },
+    {
+      "postingLine": "Du baust Dashboards, Automationen und Schnittstellen (CRM, Buchhaltung, Kalender, Werbekonten).",
+      "acceptedCvLines": [
+        "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily.",
+        "Automated calendar and CRM imports with Python and SQL, added duplicate detection, and recorded failed syncs so support could retry them without editing records by hand.",
+        "Added a Python job that reconciled calendar events with CRM records, flagged appointments with missing owners, and produced a daily report the support team could act on."
+      ]
+    },
+    {
+      "postingLine": "Du baust sicher mit KI, idealerweise mit Claude, Claude Code oder MCP.",
+      "acceptedCvLines": [
+        "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used."
+      ]
+    },
+    {
+      "postingLine": "Du entwickelst unser Kundenportal und unsere internen Tools weiter.",
+      "acceptedCvLines": [
+        "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools.",
+        "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."
+      ]
+    },
+    {
+      "postingLine": "Sehr gute Deutschkenntnisse (C1 oder höher).",
+      "acceptedCvLines": ["German: C1"]
+    }
+  ],
+  "relevantBulletsByJob": {
+    "Working Student Software Developer – Lattice Orchard": [
+      "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools.",
+      "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts.",
+      "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used.",
+      "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release.",
+      "Wrote technical documentation for the portal's access controls and retention rules, then walked the operations team through an example of correcting a customer's data.",
+      "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."
+    ],
+    "Software Development Intern – Harbour Kite": [
+      "Automated calendar and CRM imports with Python and SQL, added duplicate detection, and recorded failed syncs so support could retry them without editing records by hand.",
+      "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily.",
+      "Documented which CRM fields the calendar import could read and when its cached copies were deleted, then checked those rules with the support team before rollout.",
+      "Added a Python job that reconciled calendar events with CRM records, flagged appointments with missing owners, and produced a daily report the support team could act on."
+    ],
+    "Event Assistant – Lantern Hall": [],
+    "Library Assistant – Willow Reading Room": []
+  },
+  "relevantSkills": {
+    "Web": ["TypeScript"],
+    "APIs and data": ["Python", "REST APIs", "SQL", "PostgreSQL"],
+    "AI": ["Claude"],
+    "Collaboration": ["technical documentation"]
+  },
+  "fittingPreparedParagraphs": ["Working on internal tools", "Start date and demo"]
+}

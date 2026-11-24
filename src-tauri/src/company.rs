@@ -426,7 +426,7 @@ mod tests {
         from_posting(posting)
     }
 
-    const INNOSOLV: &str = include_str!("fixtures/innosolv-linkedin-posting.txt");
+    const INNOSOLV: &str = include_str!("fixtures/examples/innosolv/posting.txt");
 
     #[test]
     fn a_linkedin_copy_gives_the_company_from_line_one_and_the_role_from_line_two() {
