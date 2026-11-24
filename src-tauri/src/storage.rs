@@ -80,6 +80,8 @@ pub struct GenerateDocumentsRequest {
     pub generator: Option<String>,
     #[serde(default)]
     pub short_form: bool,
+    #[serde(default)]
+    pub document_language: Option<crate::documents::DocumentLanguage>,
     /// Company details the user confirmed for this generation only.
     #[serde(default)]
     pub company: Option<CompanyContext>,
@@ -175,6 +177,8 @@ pub struct DirectDocumentsRequest {
     pub generator: Option<String>,
     #[serde(default)]
     pub short_form: bool,
+    #[serde(default)]
+    pub document_language: Option<crate::documents::DocumentLanguage>,
     /// Company details the user confirmed for this generation only.
     #[serde(default)]
     pub company: Option<CompanyContext>,
@@ -1590,6 +1594,7 @@ mod tests {
     fn generated_document_requests_and_edits_are_bounded_and_redacted() {
         let request = GenerateDocumentsRequest {
             short_form: false,
+            document_language: None,
             evaluation_id: "1".into(),
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
@@ -1623,6 +1628,7 @@ mod tests {
     fn direct_document_requests_are_bounded_without_an_evaluation() {
         let request = DirectDocumentsRequest {
             short_form: false,
+            document_language: None,
             posting: "Junior frontend posting".into(),
             paths: vec![r"C:\career\cv.md".into()],
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],

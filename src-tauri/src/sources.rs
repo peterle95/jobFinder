@@ -29,9 +29,39 @@ fn error(code: &'static str, message: &'static str) -> SourceError {
     SourceError { code, message }
 }
 
+pub(crate) fn snapshot_evaluation(
+    config: &Config,
+    paths: Vec<String>,
+) -> Result<Vec<SourceSnapshot>, SourceError> {
+    let paths: Vec<_> = config
+        .primary_cv_paths()
+        .cloned()
+        .chain(paths)
+        .map(PathBuf::from)
+        .collect();
+    if config.uses_legacy_primary_cv() {
+        return snapshot(config, &paths);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut authorized = authorize(config, &paths)?;
+    if paths
+        .iter()
+        .zip(&authorized)
+        .take(config.primary_cv_paths().count())
+        .any(|(path, resolved)| !same_path(path, resolved))
+    {
+        return Err(primary_cv_path_changed());
+    }
+    authorized.retain(|path| seen.insert(display_path(path)));
+    if authorized.len() > 64 {
+        return Err(error("invalid", "Select at most 64 career-material files."));
+    }
+    capture(authorized)
+}
+
 pub(crate) fn authorize(config: &Config, paths: &[PathBuf]) -> Result<Vec<PathBuf>, SourceError> {
     let repository = Path::new(&config.repository);
-    let selected: Vec<_> = config.career_material_paths.iter().map(Path::new).collect();
+    let selected: Vec<_> = config.all_career_material_paths().map(Path::new).collect();
     let mut authorized = Vec::with_capacity(paths.len());
     for requested in paths {
         let canonical = source_file(&requested.to_string_lossy()).map_err(|diagnostic| {
@@ -48,7 +78,29 @@ pub(crate) fn authorize(config: &Config, paths: &[PathBuf]) -> Result<Vec<PathBu
 }
 
 pub fn snapshot(config: &Config, paths: &[PathBuf]) -> Result<Vec<SourceSnapshot>, SourceError> {
-    let authorized = authorize(config, paths)?;
+    capture(authorize(config, paths)?)
+}
+
+pub(crate) fn snapshot_primary_cv(
+    config: &Config,
+    path: &str,
+) -> Result<SourceSnapshot, SourceError> {
+    let path = Path::new(path);
+    let authorized = authorize(config, &[path.to_owned()])?;
+    if !same_path(path, &authorized[0]) {
+        return Err(primary_cv_path_changed());
+    }
+    Ok(capture(authorized)?.remove(0))
+}
+
+fn primary_cv_path_changed() -> SourceError {
+    error(
+        "denied",
+        "The Primary CV path now resolves to a different file. Review the file chosen in Settings.",
+    )
+}
+
+fn capture(authorized: Vec<PathBuf>) -> Result<Vec<SourceSnapshot>, SourceError> {
     let mut snapshots = Vec::with_capacity(authorized.len());
     for canonical in authorized {
         let file = File::open(&canonical).map_err(|_| {
@@ -186,6 +238,9 @@ mod tests {
             repository: repository.to_string_lossy().into_owned(),
             working_directory: working.to_string_lossy().into_owned(),
             career_material_paths: vec![selected_file.to_string_lossy().into_owned()],
+            english_primary_cv_path: None,
+            german_primary_cv_path: None,
+            primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,
             db_name: "disposable".into(),
@@ -245,6 +300,9 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             career_material_paths: Vec::new(),
+            english_primary_cv_path: None,
+            german_primary_cv_path: None,
+            primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,
             db_name: "disposable".into(),

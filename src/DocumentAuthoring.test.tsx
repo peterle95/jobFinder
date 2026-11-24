@@ -34,6 +34,32 @@ function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust eng
 beforeEach(() => vi.mocked(invoke).mockImplementation(async () => { throw new Error('Unexpected command'); }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
+test('built-in language override blocks a missing CV inline without affecting OpenCode', async () => {
+  const missing = 'No English Primary CV is set. Add one in Settings, or choose German. jobFinder does not translate documents.';
+  vi.mocked(invoke).mockImplementation(async name => {
+    if (name === 'document_language_options') return { detected: 'german', selected: 'german', english: missing, german: null };
+    if (name === 'generate_documents_direct') return directResult([{ kind: 'cv', content: '# Deutscher Lebenslauf' }]);
+    return {};
+  });
+  render(<AuthoringDesk posting="Wir suchen Entwickler für unsere Teams und für die Arbeit mit Rust." />);
+  await screen.findByText('Detected from the posting.');
+  const language = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Document Language' });
+  const cv = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored CV' });
+  expect(language.value).toBe('german');
+  expect(cv.disabled).toBe(false);
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored both' }).disabled).toBe(true);
+  fireEvent.change(language, { target: { value: 'english' } });
+  expect(screen.getByText(missing)).not.toBeNull();
+  expect(cv.disabled).toBe(true);
+  fireEvent.change(language, { target: { value: 'german' } });
+  fireEvent.click(cv);
+  await screen.findByDisplayValue('# Deutscher Lebenslauf');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: expect.objectContaining({ documentLanguage: 'german' }) });
+  fireEvent.change(screen.getByRole('combobox', { name: 'Generator for this document' }), { target: { value: 'opencode' } });
+  expect(screen.queryByRole('combobox', { name: 'Document Language' })).toBeNull();
+  expect(cv.disabled).toBe(false);
+});
+
 test.each(['direct', 'saved'] as const)('%s Short form is opt-in for one built-in CV request', async origin => {
   const saved = origin === 'saved';
   const command = saved ? 'generate_documents' : 'generate_documents_direct';

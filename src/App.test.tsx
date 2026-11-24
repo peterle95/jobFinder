@@ -52,6 +52,22 @@ async function openEvidence(title: string) {
   return (await screen.findByRole('heading', { name: title })).closest('section')!;
 }
 
+test('Settings shows the legacy first file as English and saves both Primary CV selections', async () => {
+  window.location.hash = '#/settings';
+  const other = 'C:\\disposable\\portfolio.pdf';
+  const german = 'C:\\disposable\\lebenslauf.md';
+  persisted = { ...config, careerMaterialPaths: [...config.careerMaterialPaths, other] };
+  render(<App />);
+  const english = await screen.findByLabelText<HTMLInputElement>('English Primary CV');
+  await waitFor(() => expect(english.value).toBe(config.careerMaterialPaths[0]));
+  expect(screen.getByLabelText<HTMLTextAreaElement>('Other career-material files').value).toBe(other);
+  fireEvent.change(screen.getByLabelText('German Primary CV'), { target: { value: german } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', {
+    config: expect.objectContaining({ englishPrimaryCvPath: config.careerMaterialPaths[0], germanPrimaryCvPath: german, careerMaterialPaths: [other] }),
+  }));
+});
+
 test('uses backend defaults and sends secrets only through dedicated setup commands', async () => {
   window.location.hash = '#/settings';
   let provisioned = false;
@@ -67,12 +83,12 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'JEV-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('One-time PostgreSQL setup');
   expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'JEV-SECRET' });
-  expect(invoke).toHaveBeenCalledWith('save_config', { config });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0] } });
   expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
   fireEvent.change(screen.getByLabelText('Administrator password'), { target: { value: 'ADMIN-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create local database' }));
@@ -106,7 +122,7 @@ test('new users start on Gemini and can explicitly configure the free-tier Provi
   fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: clefEndpoint } });
   expect(screen.getByText(/Free-tier hosted: selected career text/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'CLEF-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
@@ -303,7 +319,7 @@ test('Foundation separates sources from the engine and associates guidance with 
   const repository = within(sources).getByLabelText('General information repository') as HTMLInputElement;
   expect(repository.labels?.[0].htmlFor).toBe(repository.id);
   expect(repository.getAttribute('aria-describedby')).toBe('repository-help');
-  expect(within(sources).getByLabelText('Career-material files').getAttribute('aria-describedby')).toBe('career-material-help');
+  expect(within(sources).getByLabelText('Other career-material files').getAttribute('aria-describedby')).toBe('career-material-help');
   expect(within(sources).queryByRole('combobox')).toBeNull();
   const provider = within(engine).getByRole('combobox', { name: 'Decision-engine provider' });
   expect(provider.getAttribute('aria-describedby')).toBe('decision-privacy');
@@ -336,17 +352,17 @@ test('Settings chooses the default document generator and saves it with the conf
   expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
-  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode' } });
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode', careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0] } });
 });
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
   window.location.hash = '#/settings';
-  const expectedSaved = { ...config, decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };
+  const expectedSaved = { ...config, careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0], decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };
   const view = render(<App />);
   await screen.findByText(checks[4].message);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Database'), { target: { value: config.dbName } });
   fireEvent.change(screen.getByLabelText('User'), { target: { value: config.dbUser } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
@@ -378,7 +394,8 @@ test('reviews the saved source boundary before creating snapshots through the de
   });
   render(<App />);
   expect(await screen.findByRole('heading', { name: 'Saved source boundary' })).toBeTruthy();
-  expect(screen.getAllByText(config.careerMaterialPaths[0])).toHaveLength(2);
+  expect(screen.getByText(config.careerMaterialPaths[0])).not.toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('English Primary CV').value).toBe(config.careerMaterialPaths[0]);
   expect(invoke).not.toHaveBeenCalledWith('snapshot_sources', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Check selected sources' }));
   expect(await screen.findByText('cv.md - 2 bytes')).toBeTruthy();
@@ -2016,7 +2033,7 @@ test('saving in-app settings updates the Evaluation source boundary without an e
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   await screen.findByText(checks[4].message);
   const newPath = 'C:\\disposable\\new-cv.md';
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: newPath } });
+  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: newPath } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
   await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
@@ -2757,7 +2774,7 @@ test('local sidecar Provider shows local-only privacy, setup hint, and persists 
   expect(screen.getByText(/Restart the sidecar/)).toBeTruthy();
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(localEndpoint);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
-  fireEvent.change(screen.getByLabelText('Career-material files'), { target: { value: config.careerMaterialPaths[0] } });
+  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'local', decisionEndpoint: localEndpoint }) });

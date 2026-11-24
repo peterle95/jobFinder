@@ -28,6 +28,13 @@ pub struct Config {
     pub working_directory: String,
     #[serde(default)]
     pub career_material_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub english_primary_cv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub german_primary_cv_path: Option<String>,
+    /// Distinguishes two deliberately empty selections from a legacy list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_cvs_configured: bool,
     pub db_host: String,
     pub db_port: u16,
     pub db_name: String,
@@ -49,6 +56,24 @@ pub struct Config {
         skip_serializing_if = "is_default_document_generator"
     )]
     pub document_generator: String,
+}
+
+impl Config {
+    pub(crate) fn uses_legacy_primary_cv(&self) -> bool {
+        !self.primary_cvs_configured
+            && self.english_primary_cv_path.is_none()
+            && self.german_primary_cv_path.is_none()
+    }
+
+    pub(crate) fn primary_cv_paths(&self) -> impl Iterator<Item = &String> {
+        self.english_primary_cv_path
+            .iter()
+            .chain(&self.german_primary_cv_path)
+    }
+
+    pub(crate) fn all_career_material_paths(&self) -> impl Iterator<Item = &String> {
+        self.primary_cv_paths().chain(&self.career_material_paths)
+    }
 }
 
 /// The shipping default Document Generator (ADR 0011). It is what an absent
@@ -97,6 +122,33 @@ pub struct Store {
 
 fn config_error(status: &'static str, message: &'static str) -> Diagnostic {
     diagnostic("configuration", status, message)
+}
+
+fn saved_settings_message(config: &Config) -> &'static str {
+    use crate::documents::{primary_cv_text, DocumentLanguage};
+
+    let mismatch = |path: Option<&str>, language| {
+        path.and_then(|path| crate::sources::snapshot_primary_cv(config, path).ok())
+            .and_then(|snapshot| {
+                primary_cv_text(&snapshot.source_path, &snapshot.content, language, false).err()
+            })
+            .is_some_and(|error| error.code == "primary_cv_language_mismatch")
+    };
+    match (
+        mismatch(
+            config.english_primary_cv_path.as_deref(),
+            DocumentLanguage::English,
+        ),
+        mismatch(
+            config.german_primary_cv_path.as_deref(),
+            DocumentLanguage::German,
+        ),
+    ) {
+        (true, true) => "Settings saved. Warning: The English Primary CV looks German, and the German Primary CV looks English. Check the files chosen in Settings.",
+        (true, false) => "Settings saved. Warning: The English Primary CV looks German. Check the file chosen in Settings.",
+        (false, true) => "Settings saved. Warning: The German Primary CV looks English. Check the file chosen in Settings.",
+        (false, false) => "Settings saved atomically outside configured directories. Checks use these saved settings.",
+    }
 }
 
 /// Unsupported WebView2 profile overrides must fail closed before any window
@@ -188,15 +240,34 @@ fn normalize(
             "The read-only repository and writable OpenCode working directory must not overlap.",
         ));
     }
-    if config.career_material_paths.len() > 64 {
+    let mut normalized = config.clone();
+    for path in [
+        &mut normalized.english_primary_cv_path,
+        &mut normalized.german_primary_cv_path,
+    ] {
+        *path = path
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+    }
+    if normalized.all_career_material_paths().count() > 64 {
         return Err(config_error(
             "invalid",
             "Select at most 64 career-material files.",
         ));
     }
-    let mut sources: Vec<PathBuf> = Vec::with_capacity(config.career_material_paths.len());
-    for value in &config.career_material_paths {
-        let source = source_file(value)?;
+    let primary_count = normalized.primary_cv_paths().count();
+    let mut sources = Vec::new();
+    for (position, value) in normalized.all_career_material_paths().enumerate() {
+        let source = match source_file(value) {
+            Ok(source) => source,
+            // A saved Evaluation can still use its frozen bytes. Live reads
+            // must re-authorize this path and will fail if it is still missing.
+            Err(error) if !saving && position < primary_count && error.status == "missing" => {
+                PathBuf::from(value)
+            }
+            Err(error) => return Err(error),
+        };
         if !saving && !same_path(Path::new(value), &source) {
             return Err(config_error("invalid", "A selected source now resolves to a different target. Review and save the source boundary again."));
         }
@@ -206,9 +277,7 @@ fn normalize(
                 "Selected source files must stay outside the writable OpenCode working directory.",
             ));
         }
-        if !sources.iter().any(|saved| same_path(saved, &source)) {
-            sources.push(source);
-        }
+        sources.push(source);
     }
     for persistence in [storage, webview_storage] {
         let destination = resolved_destination(persistence).map_err(|_| config_error("unavailable", "Cannot resolve an app persistence folder. Check configuration and WebView2 folder permissions and restart jobFinder."))?;
@@ -235,15 +304,24 @@ fn normalize(
     let transport = Transport::from_config(config)
         .validated()
         .map_err(|error| config_error("invalid", error.message))?;
-    let mut normalized = config.clone();
     normalized.decision_provider = transport.provider;
     normalized.decision_endpoint = transport.endpoint;
     normalized.repository = display_path(&repository);
     normalized.working_directory = display_path(&working);
-    normalized.career_material_paths = sources
-        .into_iter()
-        .map(|path| display_path(&path))
-        .collect();
+    let mut sources = sources.iter().map(|path| display_path(path));
+    for path in [
+        &mut normalized.english_primary_cv_path,
+        &mut normalized.german_primary_cv_path,
+    ] {
+        if path.is_some() {
+            *path = sources.next();
+        }
+    }
+    let mut seen: std::collections::HashSet<_> = normalized.primary_cv_paths().cloned().collect();
+    normalized.career_material_paths = sources.filter(|path| seen.insert(path.clone())).collect();
+    normalized.primary_cvs_configured = normalized.primary_cvs_configured
+        && normalized.primary_cv_paths().next().is_none()
+        && !normalized.career_material_paths.is_empty();
     Ok(normalized)
 }
 
@@ -306,6 +384,9 @@ impl Store {
             repository: String::new(),
             working_directory: display_path(&self.directory.join("working")),
             career_material_paths: Vec::new(),
+            english_primary_cv_path: None,
+            german_primary_cv_path: None,
+            primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,
             db_name: "jobfinder".into(),
@@ -445,7 +526,7 @@ impl Store {
         }
         let result = self.write(&config);
         match result {
-            Ok(()) => config_error("ready", "Settings saved atomically outside configured directories. Checks use these saved settings."),
+            Ok(()) => config_error("ready", saved_settings_message(&config)),
             Err(_) => config_error("unavailable", "Settings could not be replaced. Previous settings were not truncated. Check app configuration folder permissions, available disk space, and file locks."),
         }
     }
