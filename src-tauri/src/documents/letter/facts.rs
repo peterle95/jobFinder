@@ -54,7 +54,10 @@ pub(super) fn job_slots(entry: &Entry) -> Option<[Slot; 3]> {
     let mut lines = metadata(entry);
     let period_line = lines.next()?;
     let period = emphasized(period_line.text()?);
-    period_bounds(period)?;
+    let (start, end) = period_bounds(period)?;
+    if end.is_some_and(|end| start.is_after(end)) {
+        return None;
+    }
     if lines.any(|line| {
         line.text()
             .is_some_and(|text| period_bounds(emphasized(text)).is_some())
@@ -84,7 +87,7 @@ pub(super) fn current_job(cv: &Cv) -> Option<(Role<'_>, &str)> {
                 if is_current(text) {
                     current = Some(line.markdown());
                 } else if let Some((_, end)) = period_bounds(text) {
-                    if is_current(end) {
+                    if end.is_none() {
                         current = Some(line.markdown());
                     } else {
                         ended = true;
@@ -115,11 +118,16 @@ fn emphasized(text: &str) -> &str {
         .trim()
 }
 
-fn period_bounds(text: &str) -> Option<(&str, &str)> {
+fn period_bounds(text: &str) -> Option<(Date, Option<Date>)> {
     RANGE.iter().find_map(|separator| {
         let (start, end) = text.split_once(separator)?;
-        let (start, end) = (start.trim(), end.trim());
-        (date(start) && (date(end) || is_current(end))).then_some((start, end))
+        let start = date(start.trim())?;
+        let end = end.trim();
+        if is_current(end) {
+            Some((start, None))
+        } else {
+            Some((start, Some(date(end)?)))
+        }
     })
 }
 
@@ -129,20 +137,44 @@ fn is_current(text: &str) -> bool {
         .any(|status| text.eq_ignore_ascii_case(status))
 }
 
-fn date(text: &str) -> bool {
-    let year = |value: &str| value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit());
-    let month =
-        |value: &str| value.len() <= 2 && value.parse::<u8>().is_ok_and(|m| (1..=12).contains(&m));
-    year(text)
-        || text
-            .split_once('/')
-            .is_some_and(|(m, y)| month(m) && year(y))
-        || text
-            .split_once('-')
-            .is_some_and(|(y, m)| year(y) && month(m))
-        || text
-            .split_once(' ')
-            .is_some_and(|(name, y)| year(y) && name.parse::<chrono::Month>().is_ok())
+struct Date {
+    year: u16,
+    month: Option<u8>,
+}
+
+impl Date {
+    fn is_after(self, other: Self) -> bool {
+        // A year-only endpoint provides no basis for ordering months in that year.
+        self.year > other.year
+            || (self.year == other.year && self.month.zip(other.month).is_some_and(|(a, b)| a > b))
+    }
+}
+
+fn date(text: &str) -> Option<Date> {
+    let year = |value: &str| {
+        (value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<u16>().ok())
+            .flatten()
+    };
+    let month = |value: &str| {
+        value
+            .parse::<u8>()
+            .ok()
+            .filter(|m| value.len() <= 2 && (1..=12).contains(m))
+    };
+    let (year, month) = if let Some((m, y)) = text.split_once('/') {
+        (year(y)?, Some(month(m)?))
+    } else if let Some((y, m)) = text.split_once('-') {
+        (year(y)?, Some(month(m)?))
+    } else if let Some((name, y)) = text.split_once(' ') {
+        (
+            year(y)?,
+            Some(name.parse::<chrono::Month>().ok()?.number_from_month() as u8),
+        )
+    } else {
+        (year(text)?, None)
+    };
+    Some(Date { year, month })
 }
 
 pub(super) struct Degree<'a> {
@@ -217,7 +249,8 @@ pub(super) fn highest_completed_degree(cv: &Cv) -> Option<Degree<'_>> {
                     || status
                         .strip_prefix(marker)
                         .and_then(|rest| rest.strip_prefix(" in "))
-                        .is_some_and(date)
+                        .and_then(date)
+                        .is_some()
             });
             candidates.push((
                 rank,

@@ -87,15 +87,15 @@ fn with_alternative<T>(
 
 type SnapshotRef<'a> = (&'a str, &'a [u8]);
 
-fn frozen_primary_cv<'a>(
+pub(crate) fn frozen_primary_cv<'a>(
     config: &Config,
     snapshots: &[SnapshotRef<'a>],
     language: DocumentLanguage,
 ) -> Result<SnapshotRef<'a>, storage::StorageError> {
     let legacy = language == English && config.uses_legacy_primary_cv();
     let (path, bytes) = if legacy {
-        // Historical Evaluations have no designated path; the first snapshot
-        // is the English Primary CV irrespective of other Settings changes.
+        // With no Primary CV fields in Settings (#81), the first frozen
+        // snapshot stays the English Primary CV even if the live list changes.
         snapshots
             .first()
             .copied()

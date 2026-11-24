@@ -1,6 +1,7 @@
 //! The English letter is rendered from in-memory wording sources. Only the
 //! older explanation projection crosses the storage/UI boundary.
 use super::*;
+use technologies::MatchedTechnology;
 
 mod facts;
 
@@ -13,10 +14,20 @@ pub(super) enum Slot {
     Role(String),
     Company(String),
     Date(NaiveDate),
-    Cv { value: String, line: String },
+    Cv {
+        value: String,
+        #[cfg_attr(not(test), allow(dead_code))]
+        line: String,
+    },
     Description(String),
-    Technologies(Vec<String>),
-    Concept(&'static str),
+    Technologies(Vec<MatchedTechnology>),
+    // The anchor and matched requirement are already the first evidence line
+    // and its requirement. The label itself comes from the approved vocabulary.
+    Concept {
+        #[cfg_attr(not(test), allow(dead_code))]
+        key: &'static str,
+        label: &'static str,
+    },
 }
 
 impl Slot {
@@ -27,8 +38,10 @@ impl Slot {
             | Self::Cv { value, .. }
             | Self::Description(value) => value.clone(),
             Self::Date(date) => date.format("%-d %B %Y").to_string(),
-            Self::Technologies(names) => join_inline(names),
-            Self::Concept(label) => (*label).into(),
+            Self::Technologies(matches) => {
+                join_inline(&matches.iter().map(|item| item.name).collect::<Vec<_>>())
+            }
+            Self::Concept { label, .. } => (*label).into(),
         }
     }
 }
@@ -95,9 +108,11 @@ impl TemplateId {
 #[derive(Debug)]
 pub(super) struct Template {
     pub(super) id: TemplateId,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) language: Language,
     pub(super) slots: Vec<Slot>,
     /// An explicit factual status that may be on a different CV line from its values.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) support: Option<String>,
 }
 
@@ -219,7 +234,9 @@ impl Letter {
         let mut form = "neutral";
         for slot in self.opening.iter().flat_map(|sentence| &sentence.slots) {
             match slot {
-                Slot::Technologies(names) => technologies.clone_from(names),
+                Slot::Technologies(matches) => {
+                    technologies = matches.iter().map(|item| item.name.to_owned()).collect();
+                }
                 Slot::Description(focus) => {
                     // Retain the old display's meaning, without selecting a
                     // quote just because it resembles the Company Description.
@@ -253,7 +270,7 @@ pub(super) fn compose(
     requirements: &[Requirement],
     matcher: &Matcher,
     request: &Request<'_>,
-    technologies: &[&str],
+    technologies: &[MatchedTechnology],
 ) -> Letter {
     use TemplateId::*;
     let name = cv.name();
@@ -304,9 +321,7 @@ pub(super) fn compose(
     if !technologies.is_empty() {
         opening.push(en(
             Technologies,
-            [Slot::Technologies(
-                technologies.iter().map(|&name| name.into()).collect(),
-            )],
+            [Slot::Technologies(technologies.to_vec())],
         ));
     }
     let mut signature = vec![en(SignOff, [])];
@@ -358,20 +373,25 @@ fn cv_slot(value: &str, line: &str) -> Slot {
     }
 }
 
-fn join_inline(items: &[String]) -> String {
+fn join_inline<S: std::borrow::Borrow<str>>(items: &[S]) -> String {
     match items {
         [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [only] => only.borrow().into(),
+        [rest @ .., last] => format!("{} and {}", rest.join(", "), last.borrow()),
     }
 }
 
 fn inline(text: &str) -> String {
     let text = text.strip_suffix('.').unwrap_or(text);
     let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        format!("{}{}", first.to_lowercase(), chars.as_str())
-    })
+    if let Some(first) = chars.next() {
+        let mut letters = chars.clone().take_while(|ch| ch.is_alphabetic()).peekable();
+        // Lowercase ordinary sentence-initial words, not acronyms or mixed-case names.
+        if letters.peek().is_some() && letters.all(char::is_lowercase) {
+            return first.to_lowercase().chain(chars).collect();
+        }
+    }
+    text.to_owned()
 }
 
 fn profile(cv: &Cv) -> Vec<String> {
@@ -400,16 +420,27 @@ fn select_evidence(
     matcher: &Matcher,
     profile: &[String],
 ) -> Vec<EvidenceParagraph> {
+    struct Candidate<'a> {
+        job: Option<String>,
+        text: &'a str,
+        tokens: Tokens,
+        entry: Option<&'a Entry>,
+    }
     let bullets: Vec<_> = letter_bullets(cv)
         .into_iter()
-        .map(|(job, text, entry)| (job, text, meaningful_tokens(text), entry))
+        .map(|(job, text, entry)| Candidate {
+            job,
+            text,
+            tokens: meaningful_tokens(text),
+            entry,
+        })
         .collect();
     let mut ranked = requirements
         .iter()
         .map(|requirement| {
             let mut lines: Vec<_> = bullets
                 .iter()
-                .filter_map(|line| Some((matcher.coverage(requirement, &line.2)?, line)))
+                .filter_map(|line| Some((matcher.coverage(requirement, &line.tokens)?, line)))
                 .collect();
             lines.sort_by(|(a, _), (b, _)| b.total_cmp(a));
             (requirement, lines)
@@ -425,7 +456,10 @@ fn select_evidence(
         if !requirements_seen.insert(requirement.title.to_lowercase()) {
             continue;
         }
-        if let Some((_, first)) = lines.iter().find(|(_, line)| seen.insert(inline(line.1))) {
+        if let Some((_, first)) = lines
+            .iter()
+            .find(|(_, line)| seen.insert(inline(line.text)))
+        {
             selected.push((*requirement, vec![*first], lines));
         }
         if selected.len() == EVIDENCE_PARAGRAPHS {
@@ -439,10 +473,10 @@ fn select_evidence(
             lines.extend(
                 candidates
                     .iter()
-                    .filter_map(|(_, line)| seen.insert(inline(line.1)).then_some(*line))
+                    .filter_map(|(_, line)| seen.insert(inline(line.text)).then_some(*line))
                     .take(LINES_PER_PARAGRAPH - 1),
             );
-            let anchor = &lines[0].2;
+            let anchor = &lines[0].tokens;
             let topic = requirement
                 .tokens
                 .keys
@@ -455,11 +489,16 @@ fn select_evidence(
                         .cmp(&requirement.tokens.exact_match(b, anchor))
                         .then_with(|| matcher.weight(a).total_cmp(&matcher.weight(b)))
                 })
-                .map(|(_, label)| en(TemplateId::Topic(index), [Slot::Concept(label)]));
-            let lead = lines[0].3.and_then(|entry| {
+                .and_then(|(key, label)| match key {
+                    Key::Concept(key) => {
+                        Some(en(TemplateId::Topic(index), [Slot::Concept { key, label }]))
+                    }
+                    _ => None,
+                });
+            let lead = lines[0].entry.and_then(|entry| {
                 if !lines
                     .iter()
-                    .all(|line| line.3.is_some_and(|other| std::ptr::eq(entry, other)))
+                    .all(|line| line.entry.is_some_and(|other| std::ptr::eq(entry, other)))
                 {
                     return None;
                 }
@@ -470,9 +509,9 @@ fn select_evidence(
                 lead: lead.unwrap_or_else(|| en(TemplateId::EvidenceSubject, [])),
                 lines: lines
                     .into_iter()
-                    .map(|(job, text, _, _)| LetterLine {
-                        job: job.clone(),
-                        text: (*text).into(),
+                    .map(|line| LetterLine {
+                        job: line.job.clone(),
+                        text: line.text.into(),
                         matched: "requirement",
                         requirement: Some(requirement.title.clone()),
                     })

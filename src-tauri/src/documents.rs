@@ -71,6 +71,7 @@ pub(crate) struct Output {
     pub coverage: Coverage,
     /// What went into the cover letter; `None` when no letter was composed.
     pub letter: Option<LetterEvidence>,
+    /// Structured sources are inspected by the Scorecard, never serialized.
     #[cfg_attr(not(test), allow(dead_code))]
     pub letter_parts: Option<letter::Letter>,
     pub prompt: String,
@@ -219,7 +220,10 @@ pub(crate) fn compose_for_language(
         bytes,
         &requirements,
         &coverage,
-        &technologies,
+        &technologies
+            .iter()
+            .map(|technology| technology.name)
+            .collect::<Vec<_>>(),
     );
     Ok(Output {
         documents,
@@ -2117,6 +2121,102 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(!content.contains("currently work"));
         assert!(!content.contains("As Developer"));
         assert!(!content.contains("I completed"));
+    }
+
+    #[test]
+    fn english_letter_records_technology_mentions_and_a_topic_concept() {
+        use letter::Slot;
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            - Maintained Postgres databases for the team.\n- Used AWS for backups.\n";
+        let posting = "About us:\nWe use AWS.\n\nRequirements:\n- Maintain PostgreSQL databases.";
+        let output = compose(&Request {
+            posting,
+            report: None,
+            snapshots: &[("cv.md", cv.as_bytes())],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+        })
+        .unwrap();
+        let parts = output.letter_parts.unwrap();
+        let matched = parts
+            .opening
+            .iter()
+            .flat_map(|sentence| &sentence.slots)
+            .find_map(|slot| match slot {
+                Slot::Technologies(matches) => Some(matches),
+                _ => None,
+            })
+            .unwrap();
+        let [technology] = matched.as_slice() else {
+            panic!("expected only PostgreSQL");
+        };
+        assert_eq!(technology.name, "PostgreSQL");
+        assert_eq!(
+            technology.posting_requirement,
+            "Maintain PostgreSQL databases."
+        );
+        assert_eq!(
+            &technology.posting_requirement[technology.posting_span.clone()],
+            "PostgreSQL"
+        );
+        assert_eq!(&cv[technology.cv_span.clone()], "Postgres");
+        assert_eq!(output.letter.unwrap().technologies, ["PostgreSQL"]);
+
+        let anchor = &parts.evidence[0].lines[0];
+        assert_eq!(
+            anchor.requirement.as_deref(),
+            Some("Maintain PostgreSQL databases.")
+        );
+        assert_eq!(anchor.text, "Maintained Postgres databases for the team.");
+        assert!(matches!(
+            parts.evidence[0].topic.as_ref().unwrap().slots.as_slice(),
+            [Slot::Concept {
+                key: "maintain",
+                label: "maintenance"
+            }]
+        ));
+    }
+
+    #[test]
+    fn english_letter_rejects_reversed_job_periods_without_rewording_evidence() {
+        let report =
+            json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
+        for period in ["2024 – 2022", "11/2024 – 2024-02"] {
+            let cv = format!(
+                "# Alex Example\n\n## Experience\n\n### Engineer - Elm Labs\n\
+                 {period}\nCurrent\n\n- Maintained Rust tools for a team.\n"
+            );
+            let (content, _) = letter_for(&cv, &report, None, None, None);
+            assert!(!content.contains("I currently work as"), "{content}");
+            assert!(!content.contains("As Engineer at Elm Labs"), "{content}");
+            assert!(content.contains("I maintained Rust tools for a team."));
+        }
+        let cv = "# Alex Example\n\n## Experience\n\n### Engineer - Elm Labs\n\
+                  11/2024 – 2024\n\n- Maintained Rust tools for a team.\n";
+        let (content, _) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("As Engineer at Elm Labs (11/2024 – 2024), I maintained Rust"));
+    }
+
+    #[test]
+    fn english_letter_preserves_leading_acronyms_in_evidence() {
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            ### Engineer - Elm Labs\n2022 - 2024\n\n\
+            - AWS infrastructure was my focus for the team.\n";
+        let report =
+            json!({"criteria": [{"title": "AWS infrastructure", "weight": 10, "status": "meets"}]});
+        let (content, evidence) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("AWS infrastructure was my focus for the team."));
+        assert!(!content.contains("aWS"));
+        assert_eq!(
+            evidence.lines[0].text,
+            "AWS infrastructure was my focus for the team."
+        );
     }
 
     #[test]

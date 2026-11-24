@@ -12,61 +12,65 @@ import tempfile
 from pypdf import PdfReader
 
 
-# LETTER_CHARACTER_BUDGET in src-tauri/src/documents.rs.
-LETTER_CHARACTER_BUDGET = 2_200
+# BODY_WORD_LIMIT in src-tauri/src/documents/letter.rs.
+BODY_WORD_LIMIT = 400
 
 
 def budget_letter():
-    """The longest built-in cover letter: the company-match form, which has the
-    most paragraphs, with three long CV lines that fill the character budget
-    exactly. Mirrors render_letter in src-tauri/src/documents.rs."""
-    company = "Northwind Payment Infrastructure Engineering and Regional Operations Services GmbH"
-    role = "Senior Embedded Software Engineer for Payment Terminal Firmware and Secure Device Platforms"
-    focus = ("builds secure payment terminals, card readers and the embedded firmware that runs on them "
-             "for retailers, hospitals and public transport operators across Europe and Asia")
-    def paragraphs(cv_lines):
-        return [
-            "Dear Hiring Team,",
-            # The tail is TECHNOLOGY_CLAIM in documents.rs; three long Matched Technologies.
-            f"I am applying for the {role} position at {company}. "
-            "Your focus on Spring Boot, GitHub Actions and Elasticsearch matches my experience.",
-            f"{company} {focus}. That is close to work I have already done:",
-            f"- {cv_lines[0]}",
-            "The requirements in the posting also match my experience:",
-            "\n".join(f"- {line}" for line in cv_lines[1:]),
-            f"I would welcome the chance to discuss how I can contribute at {company}.",
-            "Thank you for considering my application.",
-            "Kind regards,\nAlexandra Konstantinopoulou-Whitfield",
-        ]
-    words = ("Designed implemented and maintained secure firmware update pipelines for embedded payment "
-             "terminals with signed images rollback protection hardware security modules field diagnostics "
-             "and automated regression testing across several hardware generations and certification audits").split()
-    def cv_line(index, length):
-        text = f"Line {index + 1}:"
-        position = 0
-        while len(text) < length:
-            text += " " + words[position % len(words)]
-            position += 1
-        return text[:length].rstrip() + "."
-    fixed = sum(map(len, paragraphs(["", "", ""]))) + len("\n\n") * 8 + len("\n")
-    remaining = LETTER_CHARACTER_BUDGET - fixed
-    lengths = [remaining // 3] * 3
-    lengths[0] += remaining - sum(lengths)
-    lines = [cv_line(index, length - 1) for index, length in enumerate(lengths)]
-    # rstrip may have shortened a line: pad the last word of the first line back to the budget.
-    letter = "\n\n".join(paragraphs(lines)) + "\n"
-    lines[0] = lines[0][:-1] + "x" * (LETTER_CHARACTER_BUDGET - len(letter)) + "."
-    blocks = paragraphs(lines)
-    letter = "\n\n".join(blocks) + "\n"
-    assert len(letter) == LETTER_CHARACTER_BUDGET, len(letter)
-    html = ""
-    for block in blocks:
-        if block.startswith("- "):
-            html += "<ul>" + "".join(f"<li>{escape(item[2:])}</li>" for item in block.split("\n")) + "</ul>"
-        else:
-            html += "<p>" + "<br>".join(escape(line) for line in block.split("\n")) + "</p>"
-    expected = " ".join(word for word in letter.split() if word != "-")
-    return html, expected
+    """UK-style letter at the body-word target, with four evidence paragraphs."""
+    name = "Alexandra Konstantinopoulou-Whitfield"
+    company = "Northwind Payment Systems"
+    role = "Senior Software Engineer"
+    header = [name, "21 November 2026", company, f"Application for {role}", "Dear Hiring Manager,"]
+    opening = (
+        f"I am applying for the {role} position at {company}. "
+        f"{company} builds secure payment terminals for public transport operators. "
+        "I currently work as Software Engineer at Alder Systems. "
+        "I completed an MSc in Software Engineering at Fir University. "
+        "Your focus on Spring Boot, GitHub Actions and Elasticsearch matches my experience."
+    )
+    leads = [
+        "My strongest match is in deployment.",
+        "My experience also fits testing.",
+        "A third match is maintenance.",
+        "Finally, my experience fits documentation.",
+    ]
+    leads = [f"{lead} As Software Engineer at Alder Systems (2022 – present), I" for lead in leads]
+    profile = (
+        "Embedded software engineer with a background in payment systems. "
+        "I like work that lets me talk to the people who use a tool and fix the things that slow them down.\n"
+        f"I would like to bring this experience to {company}."
+    )
+    closing = ("I would welcome the opportunity to discuss my application in an interview. "
+               "Thank you for considering my application.")
+    footer = ["Yours faithfully", name, "Enclosure: CV"]
+
+    def count(blocks):
+        return sum(any(char.isalnum() for char in word) for block in blocks for word in block.split())
+
+    quotes = [
+        "ran each new build on a set of readers in the lab so the team could check the steps before a rollout, "
+        "set up a way to roll back to the last build if a device lost power, "
+        "and wrote a short guide so the staff at each site could check the build and tell us why a unit had stopped",
+        "made a set of test cards to check what a reader did when a card was put in or taken out too soon, "
+        "kept a log of faults with the task that led to each one, "
+        "and made the tests run at night so the team could start each day with a list of faults to check",
+        "fixed a bug that made the card reader reboot when a shop lost its link to the bank, "
+        "added checks to flag units that sent the same data more than once, "
+        "and kept a spare set of each type of reader so we could run tests on the build in use at each site",
+        "wrote a guide for staff who had to set up new readers at busy sites with no tech team on hand, "
+        "added a way to see which build was on each unit without a trip to the site, "
+        "and led a short call with the help desk so they could use the guide on their own",
+    ]
+    evidence = [f"{lead} {quote}." for lead, quote in zip(leads, quotes)]
+    body = [opening, *evidence, profile, closing]
+    assert count(body) == BODY_WORD_LIMIT, count(body)
+    blocks = [*header, *body, *footer]
+    html = "".join(
+        f"<p><strong>{escape(block)}</strong></p>" if index == 3 else f"<p>{escape(block)}</p>"
+        for index, block in enumerate(blocks)
+    )
+    return html, " ".join(blocks)
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -103,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix="jobfinder-print-") as directory:
         if label == "CV":
             assert len(pages) > 1, "The CV fixture must exercise page breaks"
         else:
-            assert len(pages) == 1, "A cover letter at the character budget must fit on one page"
+            assert len(pages) == 1, "The UK-style cover letter with a 400-word body must fit on one page"
         text = "\n".join(page.extract_text() for page in pages)
         assert "UNWANTED_BROWSER_TITLE" not in text, "Browser title leaked into PDF"
         assert "UNWANTED_APP_UI" not in text, "Application UI leaked into PDF"
