@@ -973,6 +973,7 @@ test('a German-looking role or company phrase shows an advisory hint that never 
   // The Company field never shows it: "GmbH" is part of the name.
   expect(field('Company').getAttribute('aria-describedby')).toBeNull();
   const letter = screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement;
+  await screen.findByText('Detected from the posting.');
   expect(letter.disabled).toBe(false);
   fireEvent.change(field('Role'), { target: { value: 'Software Developer' } });
   expect(screen.queryByText(germanHint)).toBeNull();
@@ -997,6 +998,7 @@ test('invalid company details show fixed messages and block only cover letters',
   mockCompany([contoso]);
   render(<AuthoringDesk saved />);
   await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  await screen.findByText('Detected from the posting.');
   const letter = screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement;
   const both = screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement;
   const cv = screen.getByRole('button', { name: 'Generate CV' }) as HTMLButtonElement;
@@ -1098,7 +1100,7 @@ test.each(['saved', 'direct'] as const)('%s authoring fetches a website only on 
     ? { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm', company } }
     : { request: { posting: 'Rust engineer', paths, kinds: ['cover_letter'], generator: 'algorithm', company } };
   const letter = screen.getByRole('button', { name: origin === 'saved' ? 'Generate cover letter' : 'Generate tailored cover letter' }) as HTMLButtonElement;
-  fireEvent.click(letter);
+  await clickGenerate(origin === 'saved' ? 'Generate cover letter' : 'Generate tailored cover letter');
   await waitFor(() => expect(invoke).toHaveBeenLastCalledWith(command, request(
     { name: 'Contoso Health', role: 'Data Engineer', focus: 'builds clinic software', source: 'website', sourceUrl: contosoSite.sourceUrl })));
   await waitFor(() => expect(letter.disabled).toBe(false));
@@ -1121,7 +1123,7 @@ test('a website result never overwrites a typed company or an edited phrase', as
   expect(lookups()).toEqual([['fetch_company_description', { url: 'https://www.contoso-health.com/' }]]);
   expect(field('Company').value).toBe('Contoso');
   expect(field('What the company does').value).toBe('runs data platforms for shops');
-  fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
+  await clickGenerate('Generate cover letter');
   await waitFor(() => expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false,
     generator: 'algorithm', company: { name: 'Contoso', role: 'Data Engineer', focus: 'runs data platforms for shops', source: 'user' } } }));
 });
@@ -1171,6 +1173,7 @@ test('a running website lookup keeps the panel busy and can be cancelled', async
   mockWebsite(contoso, () => new Promise((_, failed) => { reject = failed; }));
   render(<AuthoringDesk saved />);
   await waitFor(() => expect(field('Company').value).toBe('Contoso'));
+  await screen.findByText('Detected from the posting.');
   fireEvent.change(field('Company website'), { target: { value: 'contoso.com' } });
   fireEvent.click(fetchButton('contoso.com'));
   expect((await screen.findByRole('status')).textContent).toBe('Requesting the public page at contoso.com...');
