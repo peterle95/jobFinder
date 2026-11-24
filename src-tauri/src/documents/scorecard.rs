@@ -43,14 +43,6 @@ const CHECKS: &[&str] = &[
     TOP_REQUIREMENTS,
 ];
 const FULL_CHECK: &str = "prepared-paragraph";
-const LETTER_CHECKS: &[&str] = &[
-    CV_SLOT_REUSE,
-    LANGUAGE,
-    LETTER_FORM,
-    LETTER_LENGTH,
-    LETTER_SOURCES,
-    TOP_REQUIREMENTS,
-];
 
 struct Pair {
     id: &'static str,
@@ -152,11 +144,7 @@ fn run(pair: Pair) {
     } else {
         DocumentLanguage::English
     };
-    let english_letter = language == DocumentLanguage::English;
-    let mut kinds = vec!["cv".into()];
-    if english_letter {
-        kinds.push("cover_letter".into());
-    }
+    let kinds = ["cv".into(), "cover_letter".into()];
     let files = tempfile::tempdir().unwrap();
     let path = format!("cv-{}.md", pair.lang);
     // InnoSolv has both languages frozen. Put the other CV first so explicit
@@ -229,11 +217,10 @@ fn run(pair: Pair) {
                 kinds: &kinds,
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
-                company: english_letter.then_some(posting.company.as_str()),
-                role: english_letter.then_some(posting.role.as_str()),
-                focus: (english_letter && full)
-                    .then(|| posting.company_descriptions[pair.lang].as_str()),
-                source: (english_letter && full).then_some("user"),
+                company: Some(&posting.company),
+                role: Some(&posting.role),
+                focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),
+                source: full.then_some("user"),
                 source_url: None,
             };
             let output = selected.clone().and_then(|(path, bytes)| {
@@ -246,20 +233,11 @@ fn run(pair: Pair) {
                     full.then_some(pair.prepared.as_bytes()),
                 )
             });
-            if !english_letter {
-                for check in LETTER_CHECKS
-                    .iter()
-                    .copied()
-                    .chain((!prepared.is_empty()).then_some(FULL_CHECK))
-                {
-                    eprintln!("{run} / {check}: pending German cover letters (#104)");
-                }
-            }
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target/scorecard")
                 .join(format!("{}-{source}-{variant}", pair.id));
             let artifacts = match output {
-                Ok(output) => match documents(&output, english_letter) {
+                Ok(output) => match documents(&output) {
                     Some((cv_text, letter)) => {
                         score_cv(pair.cv, cv_text, pair.lang, &cv, &labels, &mut fail);
                         if let Some(letter) = letter {
@@ -340,12 +318,11 @@ fn expectations(pair: &str) -> BTreeSet<&'static str> {
         .collect()
 }
 
-fn documents(output: &Output, english_letter: bool) -> Option<(&str, Option<&str>)> {
+fn documents(output: &Output) -> Option<(&str, Option<&str>)> {
     match output.documents.as_slice() {
-        [cv, letter] if english_letter && cv.kind == "cv" && letter.kind == "cover_letter" => {
+        [cv, letter] if cv.kind == "cv" && letter.kind == "cover_letter" => {
             Some((&cv.content, Some(&letter.content)))
         }
-        [cv] if !english_letter && cv.kind == "cv" => Some((&cv.content, None)),
         _ => None,
     }
 }
@@ -913,7 +890,7 @@ fn score_sources(
                     .any(|line| {
                         let mut fields = line.split('|');
                         fields.next().map(|id| id.trim_start_matches('*')) == Some(key)
-                            && fields.next() == Some(label)
+                            && fields.nth(usize::from(pair.lang == "de")) == Some(label)
                     }),
             };
             if !valid {
@@ -959,7 +936,10 @@ fn score_sources(
         }
         let mut words = Vec::new();
         words.extend(paragraph.topic.iter().map(&mut verify_template));
-        words.push(verify_template(&paragraph.lead));
+        let lead = verify_template(&paragraph.lead);
+        if !lead.is_empty() {
+            words.push(lead);
+        }
         let mut lines = Vec::new();
         for line in &paragraph.lines {
             let source = quote_key(&line.text);
@@ -978,7 +958,14 @@ fn score_sources(
             requirement_quotes.insert(plain(&line.text));
             lines.push(line.text.strip_suffix('.').unwrap_or(&line.text));
         }
-        if let Some((last, preceding)) = lines.split_last() {
+        if pair.lang == "de" && !lines.is_empty() {
+            let text = lines.join("; ");
+            words.push(if text.ends_with(['!', '?', '.']) {
+                text
+            } else {
+                format!("{text}.")
+            });
+        } else if let Some((last, preceding)) = lines.split_last() {
             // Compare literal source wording, allowing only the case of a
             // regular sentence-initial word to differ. In particular "aWS"
             // cannot pass for "AWS", regardless of the production normalizer.
@@ -1112,8 +1099,7 @@ fn letter_form(
     require("applicant name", &|line| line == applicant)?;
     require("21 November 2026 date", &|line| {
         if lang == "de" {
-            let date = line.rsplit_once(", ").map_or(line, |(_, date)| date);
-            matches!(date, "21.11.2026" | "21. November 2026" | "2026-11-21")
+            line == "21.11.2026"
         } else {
             line == "21 November 2026"
         }

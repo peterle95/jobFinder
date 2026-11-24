@@ -12,10 +12,10 @@ These are the five pairs agreed in [#75](https://github.com/peterle95/jobFinder/
 
 ## Review inputs
 
-These are scenarios for the Scorecard in [#98](https://github.com/peterle95/jobFinder/issues/98). Both languages now exercise explicit Primary CV selection; German runs request only a CV until German letter composition lands in [#104](https://github.com/peterle95/jobFinder/issues/104).
+These are scenarios for the Scorecard in [#98](https://github.com/peterle95/jobFinder/issues/98). Both languages request a CV and cover letter and exercise explicit Primary CV selection.
 
 - **Direct draft:** use the pair's `posting.txt` as the requirement source. **Saved Evaluation:** use that posting's hand-written `evaluation.json` as the accepted report input to `compose_for_language`. InnoSolv uses the same German Criteria for both pairs, with both CVs frozen and the other language first. Only the selected Primary CV supplies wording.
-- **Bare:** score without a Company Description or Prepared Paragraphs. **Full:** English requests include the confirmed `companyDescriptions` phrase and the UTF-8 `prepared-en.md` input. The Scorecard checks each expected paragraph appears once, verbatim, with its source identity. `prepared-de.md` and German company details are fixtures for #104. English requests use the company and role from `posting.labels.json`, the fixed date 2026-11-21, and no contact person. InnoSolv asks applicants not to send a letter; the Scorecard generates one for the English override only as a test.
+- **Bare:** score without a Company Description or Prepared Paragraphs. **Full:** requests include the confirmed `companyDescriptions` phrase and the UTF-8 `prepared-<language>.md` input. The Scorecard checks each expected paragraph appears once, verbatim, with its source identity. Requests use the company and role from `posting.labels.json`, the fixed date 2026-11-21, and no contact person. InnoSolv asks applicants not to send a letter; the Scorecard generates one only as a test.
 
 ## Expected answers
 
@@ -36,6 +36,6 @@ cargo test --manifest-path src-tauri/Cargo.toml documents::scorecard -- --nocapt
 
 Use `scorecard_clar_ai` in place of `documents::scorecard` to run just one pair. Each test runs all four combinations even if one fails. It lists each failed check with details, then flags **new** failures and expectations that are **now passing**. The same tests run in CI through `cargo test`.
 
-`scorecard-expected.txt` tracks observed failures, not unimplemented checks. Now that German CVs compose, both German pairs pass completeness and integrity. Clean German also passes extraction; InnoSolv German passes bullet order and saved extraction. Clean German bullet order, skills order for both pairs, and direct InnoSolv extraction still fail and remain in the ratchet. German letter checks, including CV slot reuse and Prepared Paragraphs, are reported separately as pending #104, not as passing checks. The English failure baseline is unchanged.
+`scorecard-expected.txt` tracks observed failures. Both languages pass Prepared Paragraph checks for direct and saved letters. The remaining ratchet entries cover CV bullet order, skills order, and direct InnoSolv extraction.
 
 Rendered drafts are written to `src-tauri/target/scorecard/<pair>-<source>-<variant>/`. Failed composition writes `composition-error.txt` instead.
