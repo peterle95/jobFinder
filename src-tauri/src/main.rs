@@ -432,7 +432,7 @@ async fn generate_documents(
         }
         let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
-        }, &kinds, company.as_ref(), &operation).await?;
+        }, &kinds, company.as_ref(), request.short_form, &operation).await?;
         storage::persist_generation(
             &pool,
             &request.evaluation_id,
@@ -482,6 +482,7 @@ async fn generate_documents_direct(
         },
         &kinds,
         company.as_ref(),
+        request.short_form,
         &operation,
     )
     .await?;

@@ -78,6 +78,8 @@ pub struct GenerateDocumentsRequest {
     /// Document Generator for this generation only; absent uses the default.
     #[serde(default)]
     pub generator: Option<String>,
+    #[serde(default)]
+    pub short_form: bool,
     /// Company details the user confirmed for this generation only.
     #[serde(default)]
     pub company: Option<CompanyContext>,
@@ -171,6 +173,8 @@ pub struct DirectDocumentsRequest {
     /// Document Generator for this generation only; absent uses the default.
     #[serde(default)]
     pub generator: Option<String>,
+    #[serde(default)]
+    pub short_form: bool,
     /// Company details the user confirmed for this generation only.
     #[serde(default)]
     pub company: Option<CompanyContext>,
@@ -1585,6 +1589,7 @@ mod tests {
     #[test]
     fn generated_document_requests_and_edits_are_bounded_and_redacted() {
         let request = GenerateDocumentsRequest {
+            short_form: false,
             evaluation_id: "1".into(),
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],
             replace_existing: false,
@@ -1617,6 +1622,7 @@ mod tests {
     #[test]
     fn direct_document_requests_are_bounded_without_an_evaluation() {
         let request = DirectDocumentsRequest {
+            short_form: false,
             posting: "Junior frontend posting".into(),
             paths: vec![r"C:\career\cv.md".into()],
             kinds: vec!["cv".into(), "cv".into(), "cover_letter".into()],

@@ -125,6 +125,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   // Per-generation override, kept per authoring context like drafts and notices.
   // Component state only: never saved and never in browser storage.
   const [generatorChoices, setGeneratorChoices] = useState<Record<string, DocumentGenerator>>({});
+  const [shortForms, setShortForms] = useState<string[]>([]);
   // Confirmed company details, per authoring context like the generator choice.
   const [companies, setCompanies] = useState<Record<string, CompanyDetails>>({});
   const suggestionRequests = useRef(new Set<string>());
@@ -137,6 +138,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const busy = pending !== null;
   const workBusy = blocked || busy;
   const generator = generatorChoices[contextKey] ?? defaultGenerator;
+  const shortForm = shortForms.includes(contextKey);
+  const setShortForm = (checked: boolean) => setShortForms(previous =>
+    checked ? [...previous, contextKey] : previous.filter(key => key !== contextKey));
   // Same precedence as before the generator choice: the desktop requirement of
   // direct tailoring, then OpenCode readiness, then the remaining gates.
   const gate = origin === 'direct' && !availability.desktop ? availability.direct
@@ -255,6 +259,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     setNotices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setReplacements({});
     setGeneratorChoices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
+    setShortForms(previous => scope === 'all' ? [] : previous.filter(key => key.startsWith('direct:')));
     setCompanies(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     if (scope === 'all') setDirectResults({});
   }
@@ -280,6 +285,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     const request = begin('generate');
     if (!request) return;
     const requested = generator;
+    const cvOptions = requested === 'algorithm' && kinds.includes('cv') && shortForm ? { shortForm: true } : {};
+    if (shortForm) setShortForm(false);
     // Pressing Generate with the fields visible confirms them; only a letter uses them.
     const confirmed = letter ? companyPayload() : undefined;
     const companyRequest = confirmed ? { company: confirmed } : {};
@@ -289,7 +296,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       : replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
       if (origin === 'saved') {
-        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...companyRequest } });
+        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...cvOptions, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
         clearUnchangedDrafts(documents, startingDrafts);
@@ -299,7 +306,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...companyRequest } });
+        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...cvOptions, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         const documents = result.documents.map(document => ({ ...document, explanation: result.explanation }));
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(fresh => fresh.kind === document.kind)), ...documents] }));
@@ -406,6 +413,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   }
 
   const gateId = origin === 'saved' ? 'document-gate' : 'direct-document-gate';
+  const shortFormHint = `${gateId}-short-form`;
   const companyId = origin === 'saved' ? 'company' : 'direct-company';
   const companyInvalid = companyProblems.length > 0;
   const germanRole = looksGerman(company.values.role);
@@ -457,10 +465,19 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     <h3>{origin === 'saved' ? 'Generated documents' : 'Tailor a CV / cover letter — no evaluation needed'}</h3>
     {origin === 'saved' && <p className="helper">{generator === 'opencode' ? 'OpenCode is required only for documents.' : 'Documents are composed on this device from your Primary CV.'} Generate from this Evaluation’s accepted report and frozen snapshots. Documents stay editable here; generation never writes source material.</p>}
     <label className="document-generator">Generator for this document<select aria-label="Generator for this document" value={generator} disabled={workBusy}
-      onChange={event => setGeneratorChoices(previous => ({ ...previous, [contextKey]: event.target.value as DocumentGenerator }))}>
+      onChange={event => {
+        const value = event.target.value as DocumentGenerator;
+        if (value !== 'algorithm' && shortForm) setShortForm(false);
+        setGeneratorChoices(previous => ({ ...previous, [contextKey]: value }));
+      }}>
       {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
     </select></label>
     {companyFieldset}
+    {generator === 'algorithm' && <div className="document-short-form">
+      <label><input type="checkbox" checked={shortForm} disabled={!!gate || !availability.desktop || workBusy}
+        aria-describedby={shortFormHint} onChange={event => setShortForm(event.target.checked)} /> Short form</label>
+      <p className="helper" id={shortFormHint}>Keeps at least one line per job and removes unmatched bullets, projects, and skills.</p>
+    </div>}
     {gate && <p className="helper" id={gateId}>{gate}.{origin === 'saved' ? ' The accepted report and Confirmations remain available.' : ''}</p>}
     <div className="actions" title={gate}>
       {([['cv'], ['cover_letter'], ['cv', 'cover_letter']] as DocumentKind[][]).map((kinds, index) => <button type="button" key={index}

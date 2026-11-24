@@ -128,6 +128,7 @@ pub(crate) async fn execute(
     origin: Origin<'_>,
     kinds: &[String],
     company: Option<&storage::CompanyContext>,
+    short_form: bool,
     operation: &Operation<'_>,
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
@@ -164,7 +165,7 @@ pub(crate) async fn execute(
         started,
     };
     let produced = match generator {
-        Generator::Algorithm => algorithm_attempt(&inputs),
+        Generator::Algorithm => algorithm_attempt(&inputs, short_form),
         Generator::OpenCode => {
             opencode_attempt(config, &origin, &inputs, prefix, operation).await?
         }
@@ -283,12 +284,13 @@ pub(crate) fn explanation(attempt: &storage::GenerationAttempt) -> Option<serde_
 
 /// Compose on this device from the Primary CV. A composition error is a failed
 /// generation, recorded like any other rejected attempt.
-fn algorithm_attempt(inputs: &Inputs<'_>) -> Produced {
+fn algorithm_attempt(inputs: &Inputs<'_>, short_form: bool) -> Produced {
     let request = documents::Request {
         posting: inputs.posting,
         report: inputs.report,
         snapshots: inputs.snapshots,
         kinds: inputs.kinds,
+        short_form,
         company: inputs.company.and_then(|company| company.name.as_deref()),
         role: inputs.company.and_then(|company| company.role.as_deref()),
         focus: inputs.company.and_then(|company| company.focus.as_deref()),

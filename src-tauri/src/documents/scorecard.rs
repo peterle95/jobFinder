@@ -160,6 +160,7 @@ fn run(pair: Pair) {
                 report: saved.then_some(&evaluation),
                 snapshots: if saved { &snapshots } else { &snapshots[..1] },
                 kinds: &kinds,
+                short_form: false,
                 company: Some(&posting.company),
                 role: Some(&posting.role),
                 focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),

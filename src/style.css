@@ -199,6 +199,9 @@ input::placeholder, textarea::placeholder { color: #63728a; }
 .document-explanation ul { margin: 0 0 12px; padding-left: 20px; }
 .document-explanation li { margin-bottom: 6px; }
 .document-generator { max-width: 320px; }
+.document-short-form label { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.document-short-form input { width: auto; margin: 0; }
+.document-short-form .helper { margin-top: 0; }
 .company-details { max-width: 560px; }
 .company-details .field-error { margin: -8px 0 14px; font-size: 13px; color: #9b1c1c; }
 .company-details blockquote { margin: 0 0 14px; padding: 8px 12px; border-left: 3px solid #8294ac; white-space: pre-wrap; }
