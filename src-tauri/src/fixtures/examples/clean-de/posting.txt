@@ -1,0 +1,19 @@
+Softwareentwicklerin für interne Tools bei Kieselwerk Energie
+Freiburg im Breisgau · Vollzeit
+
+Über uns
+Kieselwerk Energie entwickelt Software für kommunale Energieteams.
+
+Deine Aufgaben
+Du automatisierst Kalender- und CRM-Importe mit Python und SQL.
+Du entwickelst REST-APIs mit PostgreSQL und prüfst die Zugriffsrechte.
+Du entwickelst interne KI-Assistenten mit Claude und Dokumentenabruf.
+Du dokumentierst Zugriffskontrollen und Regeln für die Aufbewahrung von Kundendaten.
+
+Dein Profil
+Du hast sehr gute Deutschkenntnisse (C1 oder höher).
+Erfahrung mit Kubernetes ist wünschenswert.
+
+Was wir bieten
+55.000 bis 63.000 Euro brutto pro Jahr
+Wir bieten ein Jobticket und ein Weiterbildungsbudget.

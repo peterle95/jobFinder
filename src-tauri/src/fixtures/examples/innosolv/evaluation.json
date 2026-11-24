@@ -1,0 +1,80 @@
+{
+  "score": 93,
+  "recommendation": "Strong match",
+  "criteria": [
+    {
+      "title": "Mit Python oder TypeScript programmieren und mit APIs und Datenbanken arbeiten",
+      "weight": 25,
+      "status": "meets",
+      "rationale": "Die Bewerberin hat Python-Importe sowie APIs mit einer relationalen Datenbank entwickelt.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten."},
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Automated calendar and CRM imports with Python and SQL, added duplicate detection, and recorded failed syncs so support could retry them without editing records by hand."}
+      ]
+    },
+    {
+      "title": "Dashboards, Automationen und Schnittstellen für CRM und Kalender entwickeln",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "Ein Support-Dashboard und automatisierte Kalender- und CRM-Importe sind belegt.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwickelte ein Dashboard mit React und TypeScript für den Support, verbesserte anschließend die Tastaturnavigation und testete die wichtigsten Abläufe mit den täglichen Nutzern."},
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Automated calendar and CRM imports with Python and SQL, added duplicate detection, and recorded failed syncs so support could retry them without editing records by hand."}
+      ]
+    },
+    {
+      "title": "Mit KI bauen, idealerweise mit Claude, Claude Code oder MCP",
+      "weight": 15,
+      "status": "partially_meets",
+      "rationale": "Die Bewerberin hat mit Claude entwickelt; der Einsatz von Claude Code oder MCP ist nicht belegt.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built an internal Claude assistant with document retrieval, checked its answers against a small evaluation dataset, and gave reviewers links to the passages it used."}
+      ]
+    },
+    {
+      "title": "Ein Kundenportal und interne Werkzeuge weiterentwickeln",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "Die Bewerberin hat ein Kundenportal veröffentlicht und dessen Anfrageformular verbessert.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwickelte und veröffentlichte ein Full-Stack-Kundenportal mit React, TypeScript und Node.js, damit das Versandteam offene Anfragen sehen und ihren Status ohne Werkzeugwechsel aktualisieren konnte."},
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Überarbeitete das Anfrageformular im React-Portal, damit Nutzer mit der Tastatur Validierungsmeldungen erreichen, ohne Maus weiterarbeiten und nach einem Übermittlungsfehler ihren Entwurf wiederherstellen konnten."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Reworked the React portal's request form so keyboard users could reach validation messages, continue without a mouse, and recover their draft after a submission error."}
+      ]
+    },
+    {
+      "title": "Sehr gute Deutschkenntnisse (C1 oder höher)",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "Im Lebenslauf steht Deutsch auf Niveau C1.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Deutsch: C1"},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "German: C1"}
+      ]
+    },
+    {
+      "title": "Systeme stabil und sicher betreiben und die Arbeit dokumentieren",
+      "weight": 10,
+      "status": "meets",
+      "rationale": "Laufzeitüberwachung sowie Dokumentation von Zugriffs- und Aufbewahrungsregeln sind belegt.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Richtete CI/CD mit GitHub Actions und eine Laufzeitüberwachung ein, damit das Team fehlgeschlagene Bereitstellungen erkennen und einer Veröffentlichung zuordnen konnte."},
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Schrieb die technische Dokumentation zu Zugriffskontrollen und Aufbewahrungsregeln im Portal und zeigte dem Betriebsteam anhand eines Beispiels, wie es Kundendaten korrigieren konnte."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release."},
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Wrote technical documentation for the portal's access controls and retention rules, then walked the operations team through an example of correcting a customer's data."}
+      ]
+    }
+  ],
+  "strengths": ["Kundenportal, CRM-Importe und ein interner KI-Assistent"],
+  "gaps": [],
+  "uncertainty": ["Claude Code und MCP sind nicht belegt."],
+  "conflicts": [],
+  "actions": [],
+  "sources": []
+}

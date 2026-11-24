@@ -1,0 +1,64 @@
+{
+  "score": 95,
+  "recommendation": "Strong match",
+  "criteria": [
+    {
+      "title": "Make frontend dashboards accessible with keyboard navigation",
+      "weight": 25,
+      "status": "meets",
+      "rationale": "The applicant fixed keyboard navigation in a production dashboard.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built a React and TypeScript dashboard for support staff, then fixed keyboard navigation and tested the main flows with the people who used it daily."}
+      ]
+    },
+    {
+      "title": "Build and ship full-stack web applications with React, TypeScript and Node.js",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "The applicant released a full-stack portal with all three technologies.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests and update their status without switching tools."}
+      ]
+    },
+    {
+      "title": "Design REST APIs with PostgreSQL and enforce access controls",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "The portal APIs used PostgreSQL and checked record ownership.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Designed REST APIs backed by PostgreSQL for the portal, including input validation and access checks so customers could only read records from their own accounts."}
+      ]
+    },
+    {
+      "title": "Set up CI/CD with GitHub Actions and runtime monitoring",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "The applicant set up pipelines and monitoring for the portal.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Set up CI/CD with GitHub Actions and added runtime monitoring so the team could spot failed deployments and trace failures back to a release."}
+      ]
+    },
+    {
+      "title": "Interview customers to map workflows and validate changes",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "The applicant interviewed coordinators and walked through changes with users.",
+      "evidence": [
+        {"kind": "local", "source": "cv-en.md", "excerpt": "Interviewed warehouse coordinators on site and mapped the handoffs between intake and dispatch, then walked through the proposed changes with the people who would use them."}
+      ]
+    },
+    {
+      "title": "Experience with Kubernetes",
+      "weight": 5,
+      "status": "unknown",
+      "rationale": "Neither the experience nor the Skills section names Kubernetes.",
+      "evidence": []
+    }
+  ],
+  "strengths": ["Accessible dashboard work and full-stack delivery"],
+  "gaps": [],
+  "uncertainty": ["Kubernetes is not documented."],
+  "conflicts": [],
+  "actions": [],
+  "sources": []
+}

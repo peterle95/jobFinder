@@ -1,0 +1,64 @@
+{
+  "score": 95,
+  "recommendation": "Strong match",
+  "criteria": [
+    {
+      "title": "Kalender- und CRM-Importe mit Python und SQL automatisieren",
+      "weight": 25,
+      "status": "meets",
+      "rationale": "Die Bewerberin hat beide Importe automatisiert.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Automatisierte Kalender- und CRM-Importe mit Python und SQL, erkannte Duplikate und protokollierte fehlgeschlagene Synchronisierungen, damit der Support sie ohne manuelle Änderungen erneut starten konnte."}
+      ]
+    },
+    {
+      "title": "REST-APIs mit PostgreSQL und Zugriffskontrollen entwickeln",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "Die Portal-APIs prüfen den Zugriff auf Kundendatensätze.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwarf REST-APIs mit PostgreSQL für das Portal und ergänzte Datenvalidierung und Zugriffskontrollen, damit Kunden nur Datensätze aus ihren eigenen Konten lesen konnten."}
+      ]
+    },
+    {
+      "title": "Interne KI-Assistenten mit Claude und Dokumentenabruf entwickeln",
+      "weight": 20,
+      "status": "meets",
+      "rationale": "Ein interner Claude-Assistent mit Dokumentenabruf ist belegt.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Entwickelte einen internen Assistenten mit Claude und Dokumentenabruf, prüfte seine Antworten anhand eines kleinen Evaluationsdatensatzes und verlinkte die verwendeten Textstellen für die Prüfer."}
+      ]
+    },
+    {
+      "title": "Zugriffskontrollen und Aufbewahrungsregeln für Kundendaten dokumentieren",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "Die Bewerberin hat beide Regeln für das Kundenportal dokumentiert.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Schrieb die technische Dokumentation zu Zugriffskontrollen und Aufbewahrungsregeln im Portal und zeigte dem Betriebsteam anhand eines Beispiels, wie es Kundendaten korrigieren konnte."}
+      ]
+    },
+    {
+      "title": "Deutschkenntnisse auf Niveau C1 oder höher",
+      "weight": 15,
+      "status": "meets",
+      "rationale": "Im Lebenslauf steht Deutsch auf Niveau C1.",
+      "evidence": [
+        {"kind": "local", "source": "cv-de.md", "excerpt": "Deutsch: C1"}
+      ]
+    },
+    {
+      "title": "Erfahrung mit Kubernetes",
+      "weight": 5,
+      "status": "unknown",
+      "rationale": "Kubernetes wird im Lebenslauf nicht genannt.",
+      "evidence": []
+    }
+  ],
+  "strengths": ["Automatisierte Importe und dokumentierte Zugriffskontrollen"],
+  "gaps": [],
+  "uncertainty": ["Kubernetes ist nicht belegt."],
+  "conflicts": [],
+  "actions": [],
+  "sources": []
+}

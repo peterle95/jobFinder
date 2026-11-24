@@ -179,7 +179,7 @@ fn boundary(neighbour: Option<char>) -> bool {
 mod tests {
     use super::*;
 
-    const INNOSOLV: &str = include_str!("../fixtures/innosolv-linkedin-posting.txt");
+    const INNOSOLV: &str = include_str!("../fixtures/examples/innosolv/posting.txt");
 
     /// The requirement sentences the evaluation filter selects, as the letter
     /// reads them.
