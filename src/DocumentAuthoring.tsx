@@ -5,6 +5,8 @@ import DocumentPreview from './DocumentPreview';
 import DocumentExplanation, { decodeExplanation } from './DocumentExplanation';
 
 type DocumentKind = 'cv' | 'cover_letter';
+type DocumentLanguage = 'english' | 'german';
+type LanguageOptions = { detected: DocumentLanguage | null; selected: DocumentLanguage; english: string | null; german: string | null };
 /** The component that writes a CV or cover letter (ADR 0011). */
 export type DocumentGenerator = 'algorithm' | 'opencode';
 export const generatorLabels: Record<DocumentGenerator, string> = { algorithm: 'Built-in (on this device)', opencode: 'OpenCode' };
@@ -35,7 +37,8 @@ type Options = {
 
 const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
 // Fixed native messages of the built-in generator (documents.rs); shown as they are.
-const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
+const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'primary_cv_not_in_evaluation', 'primary_cv_language_mismatch', 'primary_cv_unavailable', 'german_cover_letter_unsupported', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
+const germanCoverLetterUnsupported = 'The built-in generator can make a German CV, but not a German cover letter yet.';
 const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover letter';
 
 // Company details the user confirms for one cover letter (ADR 0011). They live
@@ -126,6 +129,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   // Component state only: never saved and never in browser storage.
   const [generatorChoices, setGeneratorChoices] = useState<Record<string, DocumentGenerator>>({});
   const [shortForms, setShortForms] = useState<string[]>([]);
+  const [languageChoice, setLanguageChoice] = useState<{ key: string; language: DocumentLanguage }>();
+  const [languageCheck, setLanguageCheck] = useState<{ key: string; options?: LanguageOptions | null }>();
+  const [languageRetry, setLanguageRetry] = useState(0);
   // Confirmed company details, per authoring context like the generator choice.
   const [companies, setCompanies] = useState<Record<string, CompanyDetails>>({});
   const suggestionRequests = useRef(new Set<string>());
@@ -145,7 +151,42 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   // direct tailoring, then OpenCode readiness, then the remaining gates.
   const gate = origin === 'direct' && !availability.desktop ? availability.direct
     : generator === 'opencode' && !availability.opencodeReady ? (origin === 'saved' ? 'Connect OpenCode to generate documents' : 'Connect OpenCode to tailor documents')
+    : generator === 'opencode' && origin === 'direct' && !paths?.length ? 'Open Settings to configure your career materials first'
     : availability[origin];
+  const languageKey = `${contextKey}@${version}`;
+  const evaluationId = origin === 'saved' ? evaluation!.id : undefined;
+  const checkLanguage = generator === 'algorithm' && availability.desktop && !gate && !!posting.trim();
+  const options = languageCheck?.key === languageKey ? languageCheck.options : undefined;
+  const preflightGate = checkLanguage && !options
+    ? options === null ? 'Primary CV availability could not be checked.' : 'Checking posting language and Primary CVs…'
+    : '';
+  const override = languageChoice?.key === languageKey ? languageChoice.language : undefined;
+  const language = override ?? options?.selected;
+  const cvGate = language ? options?.[language] : undefined;
+  const letterGate = generator === 'algorithm' && language === 'german' ? germanCoverLetterUnsupported : '';
+  useEffect(() => {
+    if (!checkLanguage) return;
+    let current = true;
+    let revision = 0;
+    function check() {
+      const requested = ++revision;
+      setLanguageCheck({ key: languageKey });
+      void invoke<LanguageOptions>('document_language_options', { posting, evaluationId }).then(
+        options => {
+          if (current && requested === revision) setLanguageCheck({
+            key: languageKey, options: options?.selected === 'english' || options?.selected === 'german' ? options : null,
+          });
+        },
+        () => {
+          if (current && requested === revision) setLanguageCheck({ key: languageKey, options: null });
+        },
+      );
+    }
+    // Don't read current CV files for each keystroke in a pasted posting.
+    const timer = window.setTimeout(check, evaluationId ? 0 : 250);
+    window.addEventListener('focus', check);
+    return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', check); };
+  }, [checkLanguage, evaluationId, languageKey, languageRetry, posting]);
   const documents: (DirectResult | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
   const notice = notices[contextKey] ?? '';
   const keyFor = (document: DirectDocument | GeneratedDocument) => `${contextKey}:${origin === 'saved' && 'id' in document ? document.id : document.kind}`;
@@ -260,6 +301,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     setReplacements({});
     setGeneratorChoices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setShortForms(previous => scope === 'all' ? [] : previous.filter(key => key.startsWith('direct:')));
+    setLanguageChoice(previous => scope === 'saved' && previous?.key.startsWith('direct:') ? previous : undefined);
     setCompanies(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     if (scope === 'all') setDirectResults({});
   }
@@ -280,12 +322,14 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   }
 
   async function generate(kinds: DocumentKind[], replaceExisting = false) {
+    if (generationEligibility(kinds).disabled) return;
     const letter = kinds.includes('cover_letter');
-    if (workBusy || (origin === 'saved' ? !evaluation : !paths || !posting.trim()) || (letter && companyProblems.length)) return;
     const request = begin('generate');
     if (!request) return;
     const requested = generator;
     const cvOptions = requested === 'algorithm' && kinds.includes('cv') && shortForm ? { shortForm: true } : {};
+    const languageRequest = requested === 'algorithm' && override ? { documentLanguage: override } : {};
+    let keepLanguage = false;
     if (shortForm) setShortForm(false);
     // Pressing Generate with the fields visible confirms them; only a letter uses them.
     const confirmed = letter ? companyPayload() : undefined;
@@ -296,7 +340,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       : replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
       if (origin === 'saved') {
-        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...cvOptions, ...companyRequest } });
+        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
         clearUnchangedDrafts(documents, startingDrafts);
@@ -306,7 +350,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...cvOptions, ...companyRequest } });
+        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         const documents = result.documents.map(document => ({ ...document, explanation: result.explanation }));
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(fresh => fresh.kind === document.kind)), ...documents] }));
@@ -329,6 +373,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       } else if (code === 'cancelled') {
         failureNotice = origin === 'saved' ? 'Document generation cancelled. Existing content remains unchanged.' : 'Document tailoring cancelled. Existing drafts remain unchanged.';
       } else if (origin === 'saved' && code === 'document_exists' && !replaceExisting) {
+        keepLanguage = true;
         setReplaceKinds(kinds);
         failureNotice = 'Existing generated content is protected. Choose Replace only to explicitly replace saved edits.';
       } else if (origin === 'saved' && code === 'unavailable') {
@@ -353,7 +398,10 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
           }
         }
       }
-    } finally { finish(request); }
+    } finally {
+      if (!keepLanguage && requested === 'algorithm') setLanguageChoice(current => current?.key === languageKey ? undefined : current);
+      finish(request);
+    }
   }
 
   async function cancel() {
@@ -416,8 +464,20 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const shortFormHint = `${gateId}-short-form`;
   const companyId = origin === 'saved' ? 'company' : 'direct-company';
   const companyInvalid = companyProblems.length > 0;
-  const germanRole = looksGerman(company.values.role);
-  const germanFocus = looksGerman(company.values.focus);
+  function generationEligibility(kinds: DocumentKind[]) {
+    const letter = kinds.includes('cover_letter');
+    const blockedCv = generator === 'algorithm' && !!cvGate;
+    const blockedLetter = letter && !!letterGate;
+    return {
+      disabled: workBusy || !availability.desktop || !!gate || !!preflightGate || blockedCv || blockedLetter
+        || (origin === 'saved' ? !evaluation : !paths || !posting.trim()) || (letter && companyInvalid),
+      'aria-describedby': describedBy(!!gate && gateId, !!preflightGate && `${gateId}-language`,
+        blockedCv && `${gateId}-cv`, blockedLetter && `${gateId}-letter`),
+    };
+  }
+  const englishLetter = generator === 'algorithm' && language !== 'german';
+  const germanRole = englishLetter && looksGerman(company.values.role);
+  const germanFocus = englishLetter && looksGerman(company.values.focus);
   const suggestion = company.suggestion;
   const websiteResult = company.websiteResult;
   const candidates = suggestion?.websiteCandidates ?? [];
@@ -425,7 +485,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const companyFieldset = <fieldset className="company-details">
     <legend>Company details for the cover letter</legend>
     <p className="helper">Suggested from the posting; edit anything that is wrong. Generating a cover letter uses these values for that letter only. They are not saved in your settings.</p>
-    {suggestion?.germanSection && <p className="helper">The built-in letter is English only.</p>}
+    {englishLetter && suggestion?.germanSection && <p className="helper">The built-in letter is English only.</p>}
     <label>Company<input value={company.values.name} disabled={workBusy} aria-invalid={companyProblems.includes('name')}
       aria-describedby={companyProblems.includes('name') ? `${companyId}-name-error` : undefined} onChange={event => setCompanyField('name', event.target.value)} /></label>
     {companyProblems.includes('name') && <p className="field-error" id={`${companyId}-name-error`}>{companyErrors.name}</p>}
@@ -468,26 +528,46 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       onChange={event => {
         const value = event.target.value as DocumentGenerator;
         if (value !== 'algorithm' && shortForm) setShortForm(false);
+        if (value !== 'algorithm') {
+          setLanguageChoice(undefined);
+          setLanguageCheck(undefined);
+        }
         setGeneratorChoices(previous => ({ ...previous, [contextKey]: value }));
       }}>
       {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
     </select></label>
-    {companyFieldset}
+    {generator === 'algorithm' && <div>
+      <label>Document Language<select value={language ?? ''} disabled={workBusy || !checkLanguage || !options}
+        aria-describedby={describedBy(`${gateId}-language`, !!cvGate && `${gateId}-cv`)}
+        onChange={event => setLanguageChoice({ key: languageKey, language: event.target.value === 'german' ? 'german' : 'english' })}>
+        {!language && <option value="" disabled>Select a language</option>}
+        <option value="english">English</option><option value="german">German</option>
+      </select></label>
+      <p className="helper" id={`${gateId}-language`}>{preflightGate ||
+        (options ? options.detected ? 'Detected from the posting.' : 'Not detected.' : 'Paste a posting to detect its language.')}</p>
+      {checkLanguage && options === null && <button type="button" disabled={workBusy} onClick={() => {
+        setLanguageCheck({ key: languageKey });
+        setLanguageRetry(retry => retry + 1);
+      }}>Recheck Primary CVs</button>}
+      {cvGate && <p className="field-error" id={`${gateId}-cv`}>{cvGate}</p>}
+      {letterGate && <p className="helper" id={`${gateId}-letter`}>{letterGate}</p>}
+    </div>}
+    {!letterGate && companyFieldset}
     {generator === 'algorithm' && <div className="document-short-form">
-      <label><input type="checkbox" checked={shortForm} disabled={!!gate || !availability.desktop || workBusy}
+      <label><input type="checkbox" checked={shortForm} disabled={!!gate || !!cvGate || !availability.desktop || workBusy}
         aria-describedby={shortFormHint} onChange={event => setShortForm(event.target.checked)} /> Short form</label>
       <p className="helper" id={shortFormHint}>Keeps at least one line per job and removes unmatched bullets, projects, and skills.</p>
     </div>}
     {gate && <p className="helper" id={gateId}>{gate}.{origin === 'saved' ? ' The accepted report and Confirmations remain available.' : ''}</p>}
     <div className="actions" title={gate}>
       {([['cv'], ['cover_letter'], ['cv', 'cover_letter']] as DocumentKind[][]).map((kinds, index) => <button type="button" key={index}
-        aria-describedby={index === 0 && gate ? gateId : undefined} title={gate} onClick={() => void generate(kinds)} disabled={!!gate || !availability.desktop || workBusy || (kinds.includes('cover_letter') && companyInvalid)}>
+        {...generationEligibility(kinds)} title={gate} onClick={() => void generate(kinds)}>
         Generate {origin === 'direct' ? 'tailored ' : ''}{kinds.length === 2 ? 'both' : documentName(kinds[0])}
       </button>)}
       {pending?.contextKey === contextKey && pending.version === version && pending.action === 'generate' && <button type="button" onClick={() => void cancel()} disabled={!availability.desktop}>Cancel {origin === 'saved' ? 'generation' : 'tailoring'}</button>}
     </div>
     {origin === 'saved' && replaceKinds.length > 0 && <div className="document-replace"><p className="history-notice" role="status">{notice}</p>
-      <button type="button" title={gate} onClick={() => void generate(replaceKinds, true)} disabled={!!gate || !availability.desktop || workBusy || (replaceKinds.includes('cover_letter') && companyInvalid)}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
+      <button type="button" {...generationEligibility(replaceKinds)} title={gate} onClick={() => void generate(replaceKinds, true)}>Replace {replaceKinds.length === 2 ? 'both' : documentName(replaceKinds[0])}</button></div>}
     {notice && (origin === 'direct' || replaceKinds.length === 0) && <p className="helper" role="status">{notice}</p>}
     {documents.map(document => {
       const draft = draftFor(document);

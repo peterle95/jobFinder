@@ -7,10 +7,12 @@
 //! (ADR 0011).
 
 use crate::storage::{GeneratedDocumentInput, StorageError};
+use chrono::NaiveDate;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod letter;
 mod matching;
 #[cfg(test)]
 mod scorecard;
@@ -29,22 +31,14 @@ pub(crate) const PROVIDER: &str = "local";
 pub(crate) const ENDPOINT: &str = "local";
 
 const COVERAGE_THRESHOLD: f32 = 0.2;
-/// The most CV lines a cover letter quotes.
-const LETTER_CV_LINES: usize = 3;
-/// The longest cover letter, in characters, that still prints on one page.
-/// `scripts/check-cv-pdf.py` prints a letter of exactly this length in its
-/// longest form and asserts one A4 page; with the current print stylesheet
-/// about 3,000 characters still fit.
-const LETTER_CHARACTER_BUDGET: usize = 2_200;
 /// The most Matched Technologies the cover letter's opening names.
 const LETTER_TECHNOLOGIES: usize = 3;
-/// The claim the opening makes about the Matched Technologies. The Primary CV
-/// names each of them, so it supports "matches my experience" and nothing
-/// stronger (ADR 0011).
-const TECHNOLOGY_CLAIM: &str = "matches my experience";
 /// A CV line matches the company phrase when it shares this many distinct
 /// tokens with it.
 const COMPANY_MATCH_TOKENS: usize = 2;
+
+#[cfg(test)]
+const LETTER_TEST_DATE: NaiveDate = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
 
 pub(crate) struct Request<'a> {
     pub posting: &'a str,
@@ -52,6 +46,7 @@ pub(crate) struct Request<'a> {
     pub snapshots: &'a [(&'a str, &'a [u8])],
     pub kinds: &'a [String],
     pub short_form: bool,
+    pub letter_date: NaiveDate,
     /// Confirmed company details (`storage::validate_company_context`).
     pub company: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -76,6 +71,9 @@ pub(crate) struct Output {
     pub coverage: Coverage,
     /// What went into the cover letter; `None` when no letter was composed.
     pub letter: Option<LetterEvidence>,
+    /// Structured sources are inspected by the Scorecard, never serialized.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub letter_parts: Option<letter::Letter>,
     pub prompt: String,
 }
 
@@ -137,11 +135,41 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
         "Add an English Primary CV in Settings. The first career-material file is the Primary CV.",
     )
     })?;
-    let text = primary_cv_text(path, bytes)?;
-    let cv = parse_cv(&text);
+    compose_for_language(request, path, bytes, DocumentLanguage::English, true)
+}
+
+pub(crate) fn compose_for_language(
+    request: &Request<'_>,
+    path: &str,
+    bytes: &[u8],
+    language: DocumentLanguage,
+    legacy: bool,
+) -> Result<Output, StorageError> {
+    if request.kinds.is_empty() {
+        return Err(error("invalid", "At least one document kind is required."));
+    }
+    let text = primary_cv_text(path, bytes, language, legacy)?;
+    let has_letter = request.kinds.iter().any(|kind| kind == "cover_letter");
+    if language == DocumentLanguage::German && has_letter {
+        return Err(error(
+            "german_cover_letter_unsupported",
+            "The built-in generator can make a German CV, but not a German cover letter yet.",
+        ));
+    }
+    let cv = parse_cv(text, language);
+    let direct_letter = (has_letter && request.report.is_none())
+        .then(|| direct_letter_requirements(request.posting));
     let requirements = match request.report {
         Some(report) => requirements_from_report(report)?,
-        None => requirements_from_posting(request.posting)?,
+        // Preserve CV ranking with its existing requirements, but don't
+        // block a letter on a duties-only posting the CV path doesn't use.
+        None => requirements_from_posting(request.posting).or_else(|error| {
+            direct_letter
+                .as_ref()
+                .filter(|requirements| !requirements.is_empty())
+                .cloned()
+                .ok_or(error)
+        })?,
     };
     if !requirements
         .iter()
@@ -161,29 +189,22 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
     );
     // Read from the posting's requirement sentences on both paths; the saved
     // report's criteria never name technologies.
-    let technologies = if request.kinds.iter().any(|kind| kind == "cover_letter") {
-        technologies::matched(&selected_text(request.posting), &text, LETTER_TECHNOLOGIES)
+    let technologies = if has_letter {
+        technologies::matched(&selected_text(request.posting), text, LETTER_TECHNOLOGIES)
     } else {
         Vec::new()
     };
     let mut documents = Vec::with_capacity(request.kinds.len());
-    let mut letter = None;
+    let mut letter_parts = None;
     for kind in request.kinds {
         let content = match kind.as_str() {
             "cv" => cv_content.clone(),
             "cover_letter" => {
-                let (content, evidence) = compose_cover_letter(
-                    &cv,
-                    &requirements,
-                    &matcher,
-                    LetterCompany {
-                        name: request.company,
-                        role: request.role,
-                        focus: request.focus,
-                    },
-                    &technologies,
-                );
-                letter = Some(evidence);
+                let letter_requirements = direct_letter.as_deref().unwrap_or(&requirements);
+                let parts =
+                    letter::compose(&cv, letter_requirements, &matcher, request, &technologies);
+                let content = parts.render();
+                letter_parts = Some(parts);
                 content
             }
             _ => return Err(error("invalid", "Unknown Generated Document kind.")),
@@ -199,12 +220,16 @@ pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
         bytes,
         &requirements,
         &coverage,
-        &technologies,
+        &technologies
+            .iter()
+            .map(|technology| technology.name)
+            .collect::<Vec<_>>(),
     );
     Ok(Output {
         documents,
         coverage,
-        letter,
+        letter: letter_parts.as_ref().map(letter::Letter::explanation),
+        letter_parts,
         prompt,
     })
 }
@@ -217,7 +242,12 @@ fn error(code: &'static str, message: &'static str) -> StorageError {
 // Primary CV loading and language gate
 // ---------------------------------------------------------------------------
 
-fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+pub(crate) fn primary_cv_text<'a>(
+    path: &str,
+    bytes: &'a [u8],
+    selected: DocumentLanguage,
+    legacy: bool,
+) -> Result<&'a str, StorageError> {
     let extension = std::path::Path::new(path)
         .extension()
         .and_then(|value| value.to_str())
@@ -235,12 +265,69 @@ fn primary_cv_text(path: &str, bytes: &[u8]) -> Result<String, StorageError> {
         "The Primary CV is not valid UTF-8 text. Save it as UTF-8 Markdown or text, then retry.",
     )
     })?;
-    match language(text) {
-        Language::English => Ok(text.to_owned()),
-        Language::German | Language::Unknown => Err(error(
+    if legacy && language(text) != Language::English {
+        return Err(error(
             "primary_cv_not_english",
             "The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.",
-        )),
+        ));
+    }
+    if !legacy && selected.contradicts(explicit_cv_language(text)) {
+        let message = match selected {
+            DocumentLanguage::English => "The English Primary CV looks German. Check the file chosen in Settings. jobFinder does not translate documents.",
+            DocumentLanguage::German => "The German Primary CV looks English. Check the file chosen in Settings. jobFinder does not translate documents.",
+        };
+        return Err(error("primary_cv_language_mismatch", message));
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DocumentLanguage {
+    English,
+    German,
+}
+
+impl DocumentLanguage {
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::English => Self::German,
+            Self::German => Self::English,
+        }
+    }
+
+    fn contradicts(self, detected: Option<Self>) -> bool {
+        detected == Some(self.other())
+    }
+}
+
+/// Detect the whole posting, independent of CV headings and requirement extraction.
+pub(crate) fn posting_language(text: &str) -> Option<DocumentLanguage> {
+    let (mut english, mut german) = (0usize, 0usize);
+    for word in text.split(|character: char| !character.is_alphabetic()) {
+        let word = word
+            .to_lowercase()
+            .replace('ä', "a")
+            .replace('ö', "o")
+            .replace('ü', "u");
+        if matches!(word.as_str(), "in" | "an") {
+            continue;
+        }
+        match (
+            ENGLISH_STOPWORDS.contains(&word.as_str()),
+            GERMAN_STOPWORDS.contains(&word.as_str()),
+        ) {
+            (true, false) => english += 1,
+            (false, true) => german += 1,
+            _ => {}
+        }
+    }
+    if english >= 5 && english >= 2 * german {
+        Some(DocumentLanguage::English)
+    } else if german >= 5 && german >= 2 * english {
+        Some(DocumentLanguage::German)
+    } else {
+        None
     }
 }
 
@@ -252,15 +339,7 @@ pub(crate) enum Language {
 }
 
 pub(crate) fn language(text: &str) -> Language {
-    let headings: Vec<String> = section_headings(text);
-    let german = headings
-        .iter()
-        .filter(|heading| GERMAN_HEADINGS.contains(&heading.as_str()))
-        .count();
-    let english = headings
-        .iter()
-        .filter(|heading| ENGLISH_HEADINGS.contains(&heading.as_str()))
-        .count();
+    let (english, german) = cv_heading_counts(text);
     if german > 0 && german >= english {
         return Language::German;
     }
@@ -291,6 +370,31 @@ pub(crate) fn language(text: &str) -> Language {
         Language::English
     } else {
         Language::Unknown
+    }
+}
+
+fn cv_heading_counts(text: &str) -> (usize, usize) {
+    let headings = section_headings(text);
+    let german = headings
+        .iter()
+        .filter(|heading| GERMAN_HEADINGS.contains(&heading.as_str()))
+        .count();
+    let english = headings
+        .iter()
+        .filter(|heading| ENGLISH_HEADINGS.contains(&heading.as_str()))
+        .count();
+    (english, german)
+}
+
+fn explicit_cv_language(text: &str) -> Option<DocumentLanguage> {
+    let (english, german) = cv_heading_counts(text);
+    match (english, german) {
+        (0, 0) => posting_language(text),
+        (english, 0) if english > 0 => Some(DocumentLanguage::English),
+        (0, _) => Some(DocumentLanguage::German),
+        (english, german) if english >= 2 * german => Some(DocumentLanguage::English),
+        (english, german) if german >= 2 * english => Some(DocumentLanguage::German),
+        _ => None,
     }
 }
 
@@ -516,6 +620,8 @@ enum Content {
 
 struct Entry {
     heading: Option<Line>,
+    period: Option<Line>,
+    unparsed_german: bool,
     lines: Vec<Line>,
 }
 
@@ -526,7 +632,7 @@ struct SkillGroup<'a> {
     emphasis: &'a str,
 }
 
-fn parse_cv(text: &str) -> Cv {
+fn parse_cv(text: &str, language: DocumentLanguage) -> Cv {
     let lines = parse_lines(text);
     let mut first_section = None;
     let mut seen_name = false;
@@ -565,7 +671,16 @@ fn parse_cv(text: &str) -> Cv {
             }
             end += 1;
         }
-        let content = parse_content(kind, &lines[content_start..end]);
+        let section_lines = &lines[content_start..end];
+        let content = if language == DocumentLanguage::German && kind == SectionKind::Experience {
+            if normalize_heading(heading) == "berufserfahrung" {
+                parse_content(kind, section_lines, true)
+            } else {
+                Content::Free(section_lines.to_vec())
+            }
+        } else {
+            parse_content(kind, section_lines, false)
+        };
         sections.push(Section {
             heading: lines[index].clone(),
             kind,
@@ -618,7 +733,7 @@ fn classify_section(heading: &str) -> SectionKind {
     }
 }
 
-fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
+fn parse_content(kind: SectionKind, lines: &[Line], german_experience: bool) -> Content {
     match kind {
         SectionKind::Skills => Content::Skills {
             lines: lines.to_vec(),
@@ -633,11 +748,14 @@ fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
             let (prelude, _) = lines.split_at(first);
             let mut entries = Vec::new();
             let mut intro = Vec::new();
-            if prelude.iter().any(|line| matches!(line, Line::Bullet(..)))
-                || (first == lines.len() && prelude.iter().any(|line| line.text().is_some()))
+            if !german_experience
+                && (prelude.iter().any(|line| matches!(line, Line::Bullet(..)))
+                    || (first == lines.len() && prelude.iter().any(|line| line.text().is_some())))
             {
                 entries.push(Entry {
                     heading: None,
+                    period: None,
+                    unparsed_german: false,
                     lines: prelude.to_vec(),
                 });
             } else {
@@ -645,15 +763,51 @@ fn parse_content(kind: SectionKind, lines: &[Line]) -> Content {
             }
             while let Some(start) = starts.next() {
                 let end = starts.peek().copied().unwrap_or(lines.len());
+                let heading = &lines[start];
+                let german_job = german_experience
+                    && matches!(heading, Line::Heading(3, title, _) if german_job_heading(title));
+                let body = &lines[start + 1..end];
+                let period = body.first().filter(|line| {
+                    german_job && matches!(line, Line::Text(text) if german_period(text.trim()))
+                });
                 entries.push(Entry {
-                    heading: Some(lines[start].clone()),
-                    lines: lines[start + 1..end].to_vec(),
+                    heading: Some(heading.clone()),
+                    period: period.cloned(),
+                    unparsed_german: german_experience && !german_job,
+                    lines: body[usize::from(period.is_some())..].to_vec(),
                 });
             }
             Content::Entries { intro, entries }
         }
         _ => Content::Free(lines.to_vec()),
     }
+}
+
+fn german_job_heading(title: &str) -> bool {
+    title.split_once(" – ").is_some_and(|(role, employer)| {
+        !role.trim().is_empty() && !employer.trim().is_empty() && !employer.contains(" – ")
+    })
+}
+
+fn german_period(text: &str) -> bool {
+    fn month_year(text: &str) -> Option<(u16, u8)> {
+        let (month, year) = text.split_once('/')?;
+        if month.len() != 2
+            || year.len() != 4
+            || !month
+                .bytes()
+                .chain(year.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (month, year) = (month.parse().ok()?, year.parse().ok()?);
+        ((1..=12).contains(&month) && year > 0).then_some((year, month))
+    }
+    text.split_once(" – ").is_some_and(|(start, end)| {
+        month_year(start)
+            .is_some_and(|start| end == "heute" || month_year(end).is_some_and(|end| start <= end))
+    })
 }
 
 fn parse_skill_group(text: &str) -> SkillGroup<'_> {
@@ -807,15 +961,29 @@ fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageE
     Ok(requirements)
 }
 
-/// The requirement sentences the evaluation filter selects from the posting,
-/// one per line.
+/// The requirement sentences the direct-draft filter selects from the posting,
+/// one per line, also used to find Matched Technologies for saved letters.
 fn selected_text(posting: &str) -> String {
-    crate::evaluation::filter::prepare(posting)
-        .0
+    crate::evaluation::filter::direct_requirements(posting)
         .into_iter()
         .map(|requirement| requirement.text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn direct_letter_requirements(posting: &str) -> Vec<Requirement> {
+    use crate::evaluation::filter;
+    filter::direct_requirements(posting)
+        .into_iter()
+        .map(|candidate| Requirement {
+            weight: filter::direct_weight(&candidate),
+            tokens: meaningful_tokens(&candidate.text),
+            title: candidate.text,
+            status: "direct".into(),
+            eligible: true,
+            multiplier: 1.0,
+        })
+        .collect()
 }
 
 fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
@@ -1152,6 +1320,16 @@ fn render_entry(
     short_form: bool,
     is_project: bool,
 ) -> Option<(Rank, String)> {
+    if entry.unparsed_german {
+        let rendered = entry
+            .heading
+            .iter()
+            .chain(&entry.lines)
+            .map(Line::markdown)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some((Rank::default(), rendered.trim_matches('\n').to_owned()));
+    }
     let job = entry
         .heading
         .as_ref()
@@ -1201,6 +1379,7 @@ fn render_entry(
     }
     let mut rendered = Vec::new();
     rendered.extend(entry.heading.iter());
+    rendered.extend(entry.period.iter());
     let mut reordered = bullets.into_iter().map(|(_, lines)| lines);
     let mut last = 0;
     for slot in bullet_slots {
@@ -1260,170 +1439,6 @@ fn render_lines(lines: &[Line]) -> String {
         .join("\n")
 }
 
-/// The confirmed company details as the cover letter sees them.
-struct LetterCompany<'a> {
-    name: Option<&'a str>,
-    role: Option<&'a str>,
-    focus: Option<&'a str>,
-}
-
-/// Composes the cover letter in one of three forms, chosen by the data present
-/// (plan section 2.3). Without a confirmed phrase (or without a company name)
-/// and without Matched Technologies the letter is the v1 neutral letter, byte
-/// for byte, as long as it fits the budget. Matched Technologies add one
-/// sentence to the opening paragraph in every form. CV lines are quoted verbatim as list items and never shortened; to
-/// stay within `LETTER_CHARACTER_BUDGET` the lowest-ranked requirement lines
-/// are dropped while more than one CV line remains.
-fn compose_cover_letter(
-    cv: &Cv,
-    requirements: &[Requirement],
-    matcher: &Matcher,
-    company: LetterCompany<'_>,
-    technologies: &[&str],
-) -> (String, LetterEvidence) {
-    fn present(value: Option<&str>) -> Option<&str> {
-        value.map(str::trim).filter(|value| !value.is_empty())
-    }
-    let name = present(company.name);
-    let role = present(company.role);
-    let opening = match (role, name) {
-        (Some(role), Some(company)) => {
-            format!("I am applying for the {role} position at {company}.")
-        }
-        (Some(role), None) => format!("I am applying for the {role} position."),
-        (None, Some(company)) => format!("I am applying for a position at {company}."),
-        (None, None) => "I am applying for the advertised position.".to_owned(),
-    };
-    let opening = match technology_sentence(technologies) {
-        Some(sentence) => format!("{opening} {sentence}"),
-        None => opening,
-    };
-    let phrase = name.zip(present(company.focus));
-    let company_line = phrase.and_then(|(_, focus)| company_line(cv, matcher, focus));
-    let limit = LETTER_CV_LINES - usize::from(company_line.is_some());
-    let mut lines = top_bullets(
-        cv,
-        requirements,
-        matcher,
-        limit,
-        company_line.as_ref().map(|line| line.text.as_str()),
-    );
-    let signature = cv.name();
-    let summary = summary_text(cv);
-    let mut dropped = 0;
-    loop {
-        let letter = render_letter(
-            &opening,
-            phrase,
-            company_line.as_ref(),
-            &lines,
-            summary.as_deref(),
-            signature.as_deref(),
-        );
-        let quoted = lines.len() + usize::from(company_line.is_some());
-        if letter.chars().count() <= LETTER_CHARACTER_BUDGET || quoted <= 1 || lines.is_empty() {
-            let form = match (phrase, &company_line) {
-                (Some(_), Some(_)) => "company_match",
-                (Some(_), None) => "company",
-                (None, _) => "neutral",
-            };
-            return (
-                letter,
-                LetterEvidence {
-                    form,
-                    lines: company_line.into_iter().chain(lines).collect(),
-                    dropped,
-                    technologies: technologies.iter().map(|name| (*name).to_owned()).collect(),
-                },
-            );
-        }
-        lines.pop();
-        dropped += 1;
-    }
-}
-
-/// "Your focus on a, b and c matches my experience." for the first
-/// `LETTER_TECHNOLOGIES` names; `None` without any.
-fn technology_sentence(names: &[&str]) -> Option<String> {
-    let names = &names[..names.len().min(LETTER_TECHNOLOGIES)];
-    let list = match names {
-        [] => return None,
-        [only] => (*only).to_owned(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
-    Some(format!("Your focus on {list} {TECHNOLOGY_CLAIM}."))
-}
-
-fn render_letter(
-    opening: &str,
-    phrase: Option<(&str, &str)>,
-    company_line: Option<&LetterLine>,
-    lines: &[LetterLine],
-    summary: Option<&str>,
-    signature: Option<&str>,
-) -> String {
-    let list = |lines: &[&LetterLine]| {
-        lines
-            .iter()
-            .map(|line| format!("- {}", line.text))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let requirement_lines = lines.iter().collect::<Vec<_>>();
-    let mut paragraphs = vec!["Dear Hiring Team,".to_owned(), opening.to_owned()];
-    match phrase {
-        Some((company, focus)) => {
-            let subject = paragraph_start(company);
-            match company_line {
-                Some(line) => {
-                    paragraphs.push(format!(
-                        "{subject} {focus}. That is close to work I have already done:"
-                    ));
-                    paragraphs.push(list(&[line]));
-                    if !requirement_lines.is_empty() {
-                        paragraphs.push(
-                            "The requirements in the posting also match my experience:".to_owned(),
-                        );
-                        paragraphs.push(list(&requirement_lines));
-                    }
-                }
-                None => {
-                    paragraphs.push(format!(
-                        "{subject} {focus}, and I would like to contribute to that work."
-                    ));
-                    if !requirement_lines.is_empty() {
-                        paragraphs.push(
-                            "The requirements in the posting match my experience:".to_owned(),
-                        );
-                        paragraphs.push(list(&requirement_lines));
-                    } else if let Some(summary) = summary {
-                        paragraphs.push(summary.to_owned());
-                    }
-                }
-            }
-            paragraphs.push(format!(
-                "I would welcome the chance to discuss how I can contribute at {company}."
-            ));
-        }
-        None => {
-            if requirement_lines.is_empty() {
-                if let Some(summary) = summary {
-                    paragraphs.push(summary.to_owned());
-                }
-            } else {
-                paragraphs.push("My experience includes:".to_owned());
-                paragraphs.push(list(&requirement_lines));
-            }
-        }
-    }
-    paragraphs.push("Thank you for considering my application.".to_owned());
-    match signature {
-        Some(name) => paragraphs.push(format!("Kind regards,\n{name}")),
-        None => paragraphs.push("Kind regards,".to_owned()),
-    }
-    format!("{}\n", paragraphs.join("\n\n"))
-}
-
 /// A company name that opens a paragraph would start an ordered list when it
 /// begins like one ("1. FC Example"); the marker is escaped so it stays text.
 fn paragraph_start(company: &str) -> String {
@@ -1439,7 +1454,7 @@ fn paragraph_start(company: &str) -> String {
 
 /// The Experience and Projects bullets in CV order, with the entry they belong
 /// to. These are the only lines a cover letter quotes.
-fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str)> {
+fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str, Option<&Entry>)> {
     let mut bullets = Vec::new();
     for section in &cv.sections {
         if !matches!(
@@ -1456,9 +1471,14 @@ fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str)> {
                     .and_then(Line::text)
                     .or_else(|| section.heading.text())
                     .map(str::to_owned);
+                let mut began_bullets = false;
+                let mut associated = section.kind == SectionKind::Experience;
                 for line in &entry.lines {
                     if let Line::Bullet(bullet, _) = line {
-                        bullets.push((job.clone(), bullet.as_str()));
+                        began_bullets = true;
+                        bullets.push((job.clone(), bullet.as_str(), associated.then_some(entry)));
+                    } else if began_bullets && matches!(line, Line::Text(..)) {
+                        associated = false;
                     }
                 }
             }
@@ -1467,133 +1487,13 @@ fn letter_bullets(cv: &Cv) -> Vec<(Option<String>, &str)> {
     bullets
 }
 
-/// The CV line that shares at least `COMPANY_MATCH_TOKENS` distinct tokens with
-/// the company phrase and the highest summed token weight; ties go to the line
-/// that comes first in the CV.
-fn company_line(cv: &Cv, matcher: &Matcher, focus: &str) -> Option<LetterLine> {
-    let phrase = meaningful_tokens(focus);
-    let mut best: Option<(f32, LetterLine)> = None;
-    for (job, text) in letter_bullets(cv) {
-        let tokens = meaningful_tokens(text);
-        let shared = tokens.keys.intersection(&phrase.keys).collect::<Vec<_>>();
-        if shared.len() < COMPANY_MATCH_TOKENS {
-            continue;
-        }
-        let weight: f32 = shared.into_iter().map(|token| matcher.weight(token)).sum();
-        if best.as_ref().is_none_or(|(top, _)| weight > *top) {
-            best = Some((
-                weight,
-                LetterLine {
-                    text: text.to_owned(),
-                    job,
-                    matched: "company",
-                    requirement: None,
-                },
-            ));
-        }
-    }
-    best.map(|(_, line)| line)
-}
-
-/// The best requirement-matched CV lines, highest score first and ties in CV
-/// order, without duplicates and without the company-matched line.
-fn top_bullets(
-    cv: &Cv,
-    requirements: &[Requirement],
-    matcher: &Matcher,
-    limit: usize,
-    exclude: Option<&str>,
-) -> Vec<LetterLine> {
-    let mut selected: Vec<(f32, usize, LetterLine)> = Vec::new();
-    for (order, (job, text)) in letter_bullets(cv).into_iter().enumerate() {
-        let tokens = meaningful_tokens(text);
-        let (score, matches) = score_block(requirements, matcher, &tokens);
-        if matches.is_empty() {
-            continue;
-        }
-        let requirement = best_requirement(requirements, matcher, &tokens, &matches);
-        selected.push((
-            score,
-            order,
-            LetterLine {
-                text: text.to_owned(),
-                job,
-                matched: "requirement",
-                requirement: Some(requirements[requirement].title.clone()),
-            },
-        ));
-    }
-    selected.sort_by(|left, right| {
-        right
-            .0
-            .partial_cmp(&left.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.1.cmp(&right.1))
-    });
-    let mut seen = BTreeSet::new();
-    if let Some(exclude) = exclude {
-        seen.insert(exclude.to_owned());
-    }
-    selected
-        .into_iter()
-        .filter(|(_, _, line)| seen.insert(line.text.clone()))
-        .map(|(_, _, line)| line)
-        .take(limit)
-        .collect()
-}
-
-/// Of the requirements a line matches, the one contributing most to its
-/// score; the first in requirement order on a tie.
-fn best_requirement(
-    requirements: &[Requirement],
-    matcher: &Matcher,
-    tokens: &Tokens,
-    matches: &[usize],
-) -> usize {
-    let score = |index: usize| {
-        matcher
-            .score(&requirements[index], tokens)
-            .unwrap_or_default()
-    };
-    let mut best = matches[0];
-    let mut top = score(best);
-    for &index in &matches[1..] {
-        let candidate = score(index);
-        if candidate > top {
-            best = index;
-            top = candidate;
-        }
-    }
-    best
-}
-
-fn summary_text(cv: &Cv) -> Option<String> {
-    for section in &cv.sections {
-        if section.kind != SectionKind::Summary {
-            continue;
-        }
-        if let Content::Free(lines) = &section.content {
-            let text = lines
-                .iter()
-                .filter_map(Line::text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some(text.to_owned());
-            }
-        }
-    }
-    None
-}
-
 impl Cv {
-    fn name(&self) -> Option<String> {
+    fn name(&self) -> Option<(&str, &str)> {
         for line in &self.header {
             if let Line::Heading(1, value, _) = line {
                 let value = value.trim();
                 if !value.is_empty() {
-                    return Some(value.to_owned());
+                    return Some((value, line.markdown()));
                 }
             }
         }
@@ -1601,7 +1501,7 @@ impl Cv {
             Line::Text(value)
                 if !value.contains('@') && !value.contains("http") && !value.contains(':') =>
             {
-                Some(value.trim().to_owned())
+                Some((value.trim(), line.markdown()))
             }
             _ => None,
         })
@@ -1794,6 +1694,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: Some("Acme"),
             role: Some("Frontend Developer"),
             focus: None,
@@ -1868,6 +1769,7 @@ Frontend developer with experience building React and TypeScript applications.
                 snapshots: &[("cv.md", primary.as_bytes())],
                 kinds: &["cv".into()],
                 short_form: false,
+                letter_date: LETTER_TEST_DATE,
                 company: None,
                 role: None,
                 focus: None,
@@ -1936,6 +1838,7 @@ Frontend developer with experience building React and TypeScript applications.
                 snapshots: &[("cv.md", primary.as_bytes())],
                 kinds: &["cv".into(), "cover_letter".into()],
                 short_form: true,
+                letter_date: LETTER_TEST_DATE,
                 company: None,
                 role: None,
                 focus: None,
@@ -1951,6 +1854,7 @@ Frontend developer with experience building React and TypeScript applications.
             assert_eq!(lines, expected);
             let full = compose(&Request {
                 short_form: false,
+                letter_date: LETTER_TEST_DATE,
                 ..request
             })
             .unwrap();
@@ -2055,6 +1959,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &[("cv.txt", primary.as_bytes())],
             kinds: &["cv".into()],
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2070,33 +1975,27 @@ Frontend developer with experience building React and TypeScript applications.
     fn cover_letter_uses_templates_and_selected_evidence() {
         let output = compose_with(&report(), &["cover_letter"]);
         let letter = &output.documents[0].content;
-        assert!(letter.contains("Dear Hiring Team,"));
+        assert!(letter.starts_with(
+            "Alex Example\n\n21 November 2026\n\nAcme\n\n**Application for Frontend Developer**\n\nDear Hiring Manager,"
+        ), "{letter}");
         assert!(letter.contains("I am applying for the Frontend Developer position at Acme."));
-        assert!(letter.contains("- Built reusable React and TypeScript components"));
+        assert!(letter.contains("built reusable React and TypeScript components"));
         assert!(letter.contains("Thank you for considering my application."));
-        assert!(letter.contains("Kind regards,\nAlex Example"));
+        assert!(letter.ends_with("Yours faithfully\n\nAlex Example\n\nEnclosure: CV\n"));
         assert!(!letter.contains("Kubernetes"));
         assert!(!letter.contains("Experience building React applications"));
-        let evidence: Vec<_> = letter
-            .lines()
-            .filter_map(|line| line.strip_prefix("- "))
-            .collect();
+        let evidence = output.letter.unwrap().lines;
         assert_eq!(evidence.len(), 3);
         assert!(
-            evidence.iter().all(|sentence| CV.contains(sentence)),
+            evidence.iter().all(|line| CV.contains(&line.text)),
             "evidence wording is verbatim"
         );
     }
 
     #[test]
-    fn neutral_letter_is_byte_identical_to_v1() {
-        // Captured from the v1 generator before the company forms existed.
-        const V1: &str = "Dear Hiring Team,\n\nI am applying for the Frontend Developer position at Acme.\n\nMy experience includes:\n\n- Built reusable React and TypeScript components for a customer portal.\n- Integrated REST APIs into backend microservices.\n- Wrote Playwright end-to-end tests.\n\nThank you for considering my application.\n\nKind regards,\nAlex Example\n";
-        // The usual posting names React and TypeScript, which the CV names
-        // too; a posting without listed technologies gives no technology
-        // sentence, and the letter is the v1 letter.
+    fn a_neutral_letter_keeps_the_historical_explanation_shape() {
         let output = compose_with_posting(&report(), &["cover_letter"], "");
-        assert_eq!(output.documents[0].content, V1);
+        assert!(!output.documents[0].content.contains("Your focus on"));
         let letter = output.letter.unwrap();
         assert_eq!(letter.form, "neutral");
         assert_eq!(letter.dropped, 0);
@@ -2140,11 +2039,8 @@ Frontend developer with experience building React and TypeScript applications.
             Some("builds React tools"),
         );
         assert_eq!(letter.form, "neutral");
-        assert_eq!(
-            content,
-            V1.replace(" position at Acme.", " position."),
-            "no company name, no company paragraph"
-        );
+        assert!(content.contains("I am applying for the Frontend Developer position."));
+        assert!(!content.contains("builds React tools"));
     }
 
     fn letter_for(
@@ -2173,6 +2069,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company,
             role,
             focus,
@@ -2185,6 +2082,212 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
+    fn english_letter_only_states_explicitly_associated_job_and_degree_facts() {
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            ### Developer - Cedar Works\n**03/2025 – present**\n\n- Built Rust tools.\n\
+            ### Engineer - Elm Labs\n2022 - 2024\n\n- Maintained PostgreSQL services.\n\n\
+            ## Education\n\nBSc in Computing, Pine College, completed in 2021.\n\
+            MSc in Software Engineering, Fir University, completed in 2023.\n\
+            PhD in Computer Science, Oak University, in progress.\n";
+        let report = json!({"criteria": [
+            {"title": "Rust tools", "weight": 10, "status": "meets"},
+            {"title": "PostgreSQL services", "weight": 20, "status": "meets"}
+        ]});
+        let (content, evidence) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("I currently work as Developer at Cedar Works."));
+        assert!(content.contains("I completed an MSc in Software Engineering at Fir University."));
+        assert!(content
+            .contains("As Engineer at Elm Labs (2022 - 2024), I maintained PostgreSQL services."));
+        assert!(content
+            .contains("As Developer at Cedar Works (03/2025 – present), I built Rust tools."));
+        assert_eq!(
+            evidence.lines[0].requirement.as_deref(),
+            Some("PostgreSQL services")
+        );
+        assert!(!content.contains("Oak University"));
+
+        let ambiguous = cv.replace("2022 - 2024", "2024 - current").replace(
+            "PhD in Computer Science, Oak University, in progress.",
+            "MSc in Computing, Oak University, completed in 2024.",
+        );
+        let (content, _) = letter_for(&ambiguous, &report, None, None, None);
+        assert!(!content.contains("currently work"));
+        assert!(!content.contains("I completed"));
+
+        let undated = cv
+            .replace("**03/2025 – present**", "")
+            .replace("completed in 2023", "2023");
+        let (content, _) = letter_for(&undated, &report, None, None, None);
+        assert!(!content.contains("currently work"));
+        assert!(!content.contains("As Developer"));
+        assert!(!content.contains("I completed"));
+    }
+
+    #[test]
+    fn english_letter_records_technology_mentions_and_a_topic_concept() {
+        use letter::Slot;
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            - Maintained Postgres databases for the team.\n- Used AWS for backups.\n";
+        let posting = "About us:\nWe use AWS.\n\nRequirements:\n- Maintain PostgreSQL databases.";
+        let output = compose(&Request {
+            posting,
+            report: None,
+            snapshots: &[("cv.md", cv.as_bytes())],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+        })
+        .unwrap();
+        let parts = output.letter_parts.unwrap();
+        let matched = parts
+            .opening
+            .iter()
+            .flat_map(|sentence| &sentence.slots)
+            .find_map(|slot| match slot {
+                Slot::Technologies(matches) => Some(matches),
+                _ => None,
+            })
+            .unwrap();
+        let [technology] = matched.as_slice() else {
+            panic!("expected only PostgreSQL");
+        };
+        assert_eq!(technology.name, "PostgreSQL");
+        assert_eq!(
+            technology.posting_requirement,
+            "Maintain PostgreSQL databases."
+        );
+        assert_eq!(
+            &technology.posting_requirement[technology.posting_span.clone()],
+            "PostgreSQL"
+        );
+        assert_eq!(&cv[technology.cv_span.clone()], "Postgres");
+        assert_eq!(output.letter.unwrap().technologies, ["PostgreSQL"]);
+
+        let anchor = &parts.evidence[0].lines[0];
+        assert_eq!(
+            anchor.requirement.as_deref(),
+            Some("Maintain PostgreSQL databases.")
+        );
+        assert_eq!(anchor.text, "Maintained Postgres databases for the team.");
+        assert!(matches!(
+            parts.evidence[0].topic.as_ref().unwrap().slots.as_slice(),
+            [Slot::Concept {
+                key: "maintain",
+                label: "maintenance"
+            }]
+        ));
+    }
+
+    #[test]
+    fn english_letter_rejects_reversed_job_periods_without_rewording_evidence() {
+        let report =
+            json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
+        for period in ["2024 – 2022", "11/2024 – 2024-02"] {
+            let cv = format!(
+                "# Alex Example\n\n## Experience\n\n### Engineer - Elm Labs\n\
+                 {period}\nCurrent\n\n- Maintained Rust tools for a team.\n"
+            );
+            let (content, _) = letter_for(&cv, &report, None, None, None);
+            assert!(!content.contains("I currently work as"), "{content}");
+            assert!(!content.contains("As Engineer at Elm Labs"), "{content}");
+            assert!(content.contains("I maintained Rust tools for a team."));
+        }
+        let cv = "# Alex Example\n\n## Experience\n\n### Engineer - Elm Labs\n\
+                  11/2024 – 2024\n\n- Maintained Rust tools for a team.\n";
+        let (content, _) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("As Engineer at Elm Labs (11/2024 – 2024), I maintained Rust"));
+    }
+
+    #[test]
+    fn english_letter_preserves_leading_acronyms_in_evidence() {
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            ### Engineer - Elm Labs\n2022 - 2024\n\n\
+            - AWS infrastructure was my focus for the team.\n";
+        let report =
+            json!({"criteria": [{"title": "AWS infrastructure", "weight": 10, "status": "meets"}]});
+        let (content, evidence) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("AWS infrastructure was my focus for the team."));
+        assert!(!content.contains("aWS"));
+        assert_eq!(
+            evidence.lines[0].text,
+            "AWS infrastructure was my focus for the team."
+        );
+    }
+
+    #[test]
+    fn a_short_english_letter_uses_profile_not_extra_or_repeated_evidence() {
+        let cv = "# Alex Example\n\n## Profile\n\nSystems developer.\n\nI enjoy solving small problems carefully.\n\n\
+            ## Experience\n\n### Developer - Cedar Works\n2023 - present\n\n\
+            - Built Rust tools for accounting.\n- Trained colleagues in procurement.\n\n\
+            ### Developer - Fir Labs\n2020 - 2022\n\n\
+            - Built Rust tools for accounting.\n- Built Rust tools for inventory.\n";
+        let report = json!({"criteria": [
+            {"title": "Rust tools", "weight": 30, "status": "meets"},
+            {"title": "Accounting tools", "weight": 10, "status": "misses"}
+        ]});
+        let (content, evidence) = letter_for(cv, &report, Some("Elm Labs"), None, None);
+        assert_eq!(evidence.lines.len(), 2);
+        assert!(content
+            .contains("I built Rust tools for accounting and built Rust tools for inventory."));
+        assert!(
+            !content.contains("As Developer"),
+            "mixed jobs have no lead-in"
+        );
+        assert!(!content.contains("procurement"));
+        assert_eq!(
+            content.matches("built Rust tools for accounting").count(),
+            1
+        );
+        assert!(content.contains("Systems developer.\n\nI enjoy solving small problems carefully."));
+        assert!(content.contains("I would like to bring this experience to Elm Labs."));
+        assert!(content.split_whitespace().count() < 250);
+    }
+
+    #[test]
+    fn english_opening_can_use_explicit_current_role_and_markdown_degree_entries() {
+        let cv = "# Alex Example\n\n## Work Experience\n\n\
+            ### Developer at Cedar Works\nCurrent\n\n- Built Rust tools.\n\n\
+            ## Academic Background\n\n### BSc Computing - Pine College\n**Completed in 2020**\n\n\
+            ### MSc Software Engineering - Fir University\n**In progress**\n";
+        let report =
+            json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
+        let (content, _) = letter_for(cv, &report, None, None, None);
+        assert!(content.contains("I currently work as Developer at Cedar Works."));
+        assert!(
+            !content.contains("As Developer at Cedar Works"),
+            "no explicit period for a lead-in"
+        );
+        assert!(content.contains("I completed a BSc Computing at Pine College."));
+        assert!(!content.contains("Fir University"));
+    }
+
+    #[test]
+    fn direct_english_letter_can_use_a_posting_with_only_duties() {
+        let output = compose(&Request {
+            posting: "Responsibilities:\nBuild reusable React components for portals.",
+            report: None,
+            snapshots: &[("cv.md", CV.as_bytes())],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+        })
+        .unwrap();
+        let letter = &output.documents[0].content;
+        assert!(letter.starts_with("Alex Example\n\n5 November 2026\n\n**Application for"));
+        assert!(letter.contains("built reusable React and TypeScript components"));
+    }
+
+    #[test]
     fn company_phrase_with_a_matching_cv_line_quotes_it_once() {
         let (content, letter) = letter_for(
             CV,
@@ -2193,19 +2296,14 @@ Frontend developer with experience building React and TypeScript applications.
             Some("Frontend Developer"),
             Some("builds React and TypeScript tools for customer portals"),
         );
+        assert!(content.contains("I am applying for the Frontend Developer position at Acme. Acme builds React and TypeScript tools for customer portals."));
         assert_eq!(
-            content,
-            "Dear Hiring Team,\n\n\
-             I am applying for the Frontend Developer position at Acme.\n\n\
-             Acme builds React and TypeScript tools for customer portals. That is close to work I have already done:\n\n\
-             - Built reusable React and TypeScript components for a customer portal.\n\n\
-             The requirements in the posting also match my experience:\n\n\
-             - Integrated REST APIs into backend microservices.\n\
-             - Wrote Playwright end-to-end tests.\n\n\
-             I would welcome the chance to discuss how I can contribute at Acme.\n\n\
-             Thank you for considering my application.\n\n\
-             Kind regards,\nAlex Example\n"
+            content
+                .matches("built reusable React and TypeScript components")
+                .count(),
+            1
         );
+        assert!(content.contains("I would like to bring this experience to Acme."));
         assert_eq!(letter.form, "company_match");
         assert_eq!(letter.dropped, 0);
         assert_eq!(
@@ -2220,9 +2318,9 @@ Frontend developer with experience building React and TypeScript applications.
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "company",
+                    "requirement",
                     "Built reusable React and TypeScript components for a customer portal.",
-                    None
+                    Some("Experience building React applications with TypeScript")
                 ),
                 (
                     "requirement",
@@ -2235,13 +2333,13 @@ Frontend developer with experience building React and TypeScript applications.
                     Some(API_AND_TESTING)
                 ),
             ],
-            "the company-matched line, the strongest requirement line, is not repeated"
+            "the company description leaves requirement selection intact"
         );
         assert_eq!(
             letter.lines[0].job.as_deref(),
             Some("Frontend Developer - Acme")
         );
-        // A company line need not match any requirement.
+        // A company description must never select otherwise unmatched evidence.
         let (content, letter) = letter_for(
             CV,
             &report(),
@@ -2249,14 +2347,9 @@ Frontend developer with experience building React and TypeScript applications.
             None,
             Some("turns sales data into decisions"),
         );
-        assert!(content.contains(
-            "Acme turns sales data into decisions. That is close to work I have already done:\n\n- Analysed sales data with SQL.\n\n"
-        ));
+        assert!(content.contains("Acme turns sales data into decisions."));
+        assert!(!content.contains("analysed sales data"));
         assert_eq!(letter.lines.len(), 3);
-        assert_eq!(
-            letter.lines[0].job.as_deref(),
-            Some("Business Analyst - Beta")
-        );
     }
 
     #[test]
@@ -2268,20 +2361,9 @@ Frontend developer with experience building React and TypeScript applications.
             Some("Frontend Developer"),
             Some("makes accounting software for small firms"),
         );
-        assert_eq!(
-            content,
-            "Dear Hiring Team,\n\n\
-             I am applying for the Frontend Developer position at Acme.\n\n\
-             Acme makes accounting software for small firms, and I would like to contribute to that work.\n\n\
-             The requirements in the posting match my experience:\n\n\
-             - Built reusable React and TypeScript components for a customer portal.\n\
-             - Integrated REST APIs into backend microservices.\n\
-             - Wrote Playwright end-to-end tests.\n\n\
-             I would welcome the chance to discuss how I can contribute at Acme.\n\n\
-             Thank you for considering my application.\n\n\
-             Kind regards,\nAlex Example\n"
-        );
+        assert!(content.contains("Acme makes accounting software for small firms."));
         assert_eq!(letter.form, "company");
+        assert_eq!(letter.lines.len(), 3);
         assert!(letter
             .lines
             .iter()
@@ -2310,11 +2392,11 @@ Frontend developer with experience building React and TypeScript applications.
             Some("offers company platform services and systems"),
         );
         assert_eq!(letter.form, "company");
-        assert!(!content.contains("Maintained the company platform"));
+        assert!(!content.contains("maintained the company platform"));
     }
 
     #[test]
-    fn equally_strong_company_matches_resolve_by_cv_order() {
+    fn equally_strong_requirement_matches_resolve_by_cv_order() {
         let first = "- Maintained data pipelines for finance.";
         let second = "- Migrated data pipelines to the cloud.";
         let report =
@@ -2354,7 +2436,7 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn long_letters_drop_the_lowest_ranked_requirement_lines() {
-        let padding = "with careful reviews and clear notes ".repeat(20);
+        let padding = "with careful reviews and clear notes ".repeat(31);
         let bullets = (1..=3)
             .map(|index| format!("- Built React dashboards for team {index} {padding}"))
             .collect::<Vec<_>>()
@@ -2374,16 +2456,12 @@ Frontend developer with experience building React and TypeScript applications.
         ] {
             let (content, letter) = letter_for(&cv, &report, company, None, focus);
             assert_eq!(letter.form, form);
-            assert!(content.chars().count() <= LETTER_CHARACTER_BUDGET, "{form}");
-            assert_eq!(
-                letter.lines.len() + letter.dropped,
-                LETTER_CV_LINES,
-                "{form}"
-            );
+            assert!(content.split_whitespace().count() <= 400, "{form}");
+            assert_eq!(letter.lines.len() + letter.dropped, 3, "{form}");
             assert!(letter.dropped > 0, "{form}");
             for line in &letter.lines {
                 assert!(
-                    content.contains(&format!("- {}\n", line.text)),
+                    content.contains(&line.text.replacen("Built", "built", 1)),
                     "{form}: CV lines are never shortened"
                 );
             }
@@ -2397,14 +2475,14 @@ Frontend developer with experience building React and TypeScript applications.
                 "{form}: the lowest-ranked lines go first"
             );
         }
-        // A single line over the budget is kept whole rather than shortened.
+        // An oversized line is dropped whole rather than shortened.
         let cv = format!(
             "# Alex Example\n\n## Experience\n\n### Engineer - Initech\n\n- Built React dashboards {}\n",
             padding.repeat(3)
         );
         let (content, letter) = letter_for(&cv, &report, None, None, None);
-        assert!(content.chars().count() > LETTER_CHARACTER_BUDGET);
-        assert_eq!((letter.lines.len(), letter.dropped), (1, 0));
+        assert!(!content.contains("built React dashboards"));
+        assert_eq!((letter.lines.len(), letter.dropped), (0, 1));
     }
 
     #[test]
@@ -2422,7 +2500,8 @@ Frontend developer with experience building React and TypeScript applications.
             None,
             Some("makes accounting software"),
         );
-        assert!(content.contains("\n\n1\\. FC Example makes accounting software, and"));
+        assert!(content.contains("\n\n1\\. FC Example\n\n"));
+        assert!(content.contains("1. FC Example makes accounting software."));
         assert!(content.contains("I am applying for a position at 1. FC Example."));
     }
 
@@ -2468,6 +2547,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &["cv".into(), "cover_letter".into()],
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2498,6 +2578,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2522,6 +2603,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2542,6 +2624,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &[],
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2565,6 +2648,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: None,
             role: None,
             focus: None,
@@ -2649,6 +2733,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: Some("Contoso"),
             role: Some("Data Engineer"),
             focus: Some("builds analytics for retailers"),
@@ -2677,35 +2762,6 @@ Frontend developer with experience building React and TypeScript applications.
         let prompt: Value = serde_json::from_str(&neutral.prompt).unwrap();
         assert_eq!(prompt["focus"], Value::Null);
         assert_eq!(prompt["sourceUrl"], Value::Null);
-    }
-
-    #[test]
-    fn the_technology_sentence_names_up_to_three() {
-        assert_eq!(technology_sentence(&[]), None);
-        for (names, sentence) in [
-            (
-                &["Python"][..],
-                "Your focus on Python matches my experience.",
-            ),
-            (
-                &["Python", "TypeScript"][..],
-                "Your focus on Python and TypeScript matches my experience.",
-            ),
-            (
-                &["Python", "TypeScript", "Claude Code"][..],
-                "Your focus on Python, TypeScript and Claude Code matches my experience.",
-            ),
-            (
-                &["Python", "TypeScript", "Claude Code", "MCP"][..],
-                "Your focus on Python, TypeScript and Claude Code matches my experience.",
-            ),
-        ] {
-            assert_eq!(
-                technology_sentence(names).as_deref(),
-                Some(sentence),
-                "{names:?}"
-            );
-        }
     }
 
     const INNOSOLV: &str = include_str!("fixtures/examples/innosolv/posting.txt");
@@ -2738,6 +2794,7 @@ Frontend developer with experience building React and TypeScript applications.
             snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
+            letter_date: LETTER_TEST_DATE,
             company: Some("InnoSolv GmbH"),
             role: Some("Software Developer"),
             focus: None,
@@ -2752,7 +2809,7 @@ Frontend developer with experience building React and TypeScript applications.
         let output = innosolv(None, &["cover_letter"]);
         let content = &output.documents[0].content;
         assert_eq!(
-            content.split("\n\n").nth(1),
+            content.split("\n\n").nth(5),
             Some(
                 "I am applying for the Software Developer position at InnoSolv GmbH. \
                  Your focus on Python, TypeScript and Claude Code matches my experience."
@@ -2795,34 +2852,15 @@ Frontend developer with experience building React and TypeScript applications.
         let report =
             json!({"criteria": [{"title": "React dashboards", "weight": 10, "status": "meets"}]});
         let posting = "Requirements:\n- Spring Boot, GitHub Actions and Elasticsearch";
-        let cv_with = |extra: usize| {
-            let padding = "with careful reviews and clear notes ".repeat(12);
-            let padding = padding.trim_end();
-            let bullets = (1..=3)
-                .map(|index| {
-                    let tail = if index == 3 {
-                        "s".repeat(extra)
-                    } else {
-                        String::new()
-                    };
-                    format!("- Built React dashboards for team {index} {padding}{tail}")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "# Alex Example\n\n## Skills\n\n- Spring Boot, GitHub Actions, Elasticsearch\n\n\
-                 ## Experience\n\n### Engineer - Initech\n\n{bullets}\n"
-            )
-        };
-        let (short, letter) = letter_from(&cv_with(0), &report, "", None, None, None);
-        assert_eq!(letter.dropped, 0);
-        let length = short.chars().count();
-        assert!(length < LETTER_CHARACTER_BUDGET);
-        // Pad the last quoted line so the letter without technologies is
-        // exactly at the budget.
-        let cv = cv_with(LETTER_CHARACTER_BUDGET - length);
-        let (without, letter) = letter_from(&cv, &report, "", None, None, None);
-        assert_eq!(without.chars().count(), LETTER_CHARACTER_BUDGET);
+        let detail = "with careful reviews and clear notes ".repeat(19);
+        let cv = format!(
+            "# Alex Example\n\n## Skills\n\n- Spring Boot, GitHub Actions, Elasticsearch\n\n\
+            ## Experience\n\n### Engineer - Initech\n\n\
+            - Built React dashboards for team one {detail}\n\
+            - Built React dashboards for team two {detail}\n\
+            - Built React dashboards for team three {detail}"
+        );
+        let (_, letter) = letter_from(&cv, &report, "", None, None, None);
         assert_eq!((letter.dropped, letter.technologies.len()), (0, 0));
         let (with, letter) = letter_from(&cv, &report, posting, None, None, None);
         assert_eq!(
@@ -2832,7 +2870,7 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(with.contains(
             "Your focus on Spring Boot, GitHub Actions and Elasticsearch matches my experience."
         ));
-        assert!(with.chars().count() <= LETTER_CHARACTER_BUDGET);
+        assert!(with.split_whitespace().count() <= 400);
         assert_eq!(letter.dropped, 1);
     }
 }

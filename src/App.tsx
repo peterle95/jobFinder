@@ -16,6 +16,9 @@ export type Config = {
   repository: string;
   workingDirectory: string;
   careerMaterialPaths: string[];
+  englishPrimaryCvPath?: string;
+  germanPrimaryCvPath?: string;
+  primaryCvsConfigured?: true;
   dbHost: string;
   dbPort: number;
   dbName: string;
@@ -72,6 +75,16 @@ const defaults: Config = {
 };
 // Mirror of DEFAULT_DOCUMENT_GENERATOR (setup.rs): the saved configuration omits the default.
 const defaultDocumentGenerator: DocumentGenerator = 'algorithm';
+
+function careerMaterialPaths(config: Config) {
+  return [...new Set([config.englishPrimaryCvPath, config.germanPrimaryCvPath, ...config.careerMaterialPaths].filter((path): path is string => !!path))];
+}
+
+function editPrimaryCvs(config: Config): Config {
+  if (config.englishPrimaryCvPath || config.germanPrimaryCvPath || config.primaryCvsConfigured) return config;
+  const [englishPrimaryCvPath, ...others] = config.careerMaterialPaths;
+  return { ...config, englishPrimaryCvPath, careerMaterialPaths: others };
+}
 
 // Mirror of backend provider_privacy (setup.rs): shown before picking and alongside Runs.
 const jevEndpointDefault = 'https://api.typesafe.ai/v1/systemone';
@@ -365,7 +378,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     async function load() {
       try {
         const loaded = await invoke<Loaded>('load_config');
-        if (loaded.config) { setConfig(loaded.config); setSavedConfig(loaded.config); }
+        if (loaded.config) { setConfig(editPrimaryCvs(loaded.config)); setSavedConfig(loaded.config); }
         else if (loaded.defaults) setConfig(loaded.defaults);
         setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
         await refreshFromEffect();
@@ -392,7 +405,12 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'gemini', key: secret });
         if (result.status !== 'ready') { setNotice(result.message); return; }
       }
-      const result = await invoke<Diagnostic>('save_config', { config });
+      const englishPrimaryCvPath = config.englishPrimaryCvPath?.trim() || undefined;
+      const germanPrimaryCvPath = config.germanPrimaryCvPath?.trim() || undefined;
+      const result = await invoke<Diagnostic>('save_config', { config: {
+        ...config, englishPrimaryCvPath, germanPrimaryCvPath,
+        primaryCvsConfigured: !englishPrimaryCvPath && !germanPrimaryCvPath && config.careerMaterialPaths.length ? true : undefined,
+      } });
       setNotice(result.message);
       if (result.status === 'ready') {
         setSavedConfig(null);
@@ -401,7 +419,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         catch { setNotice('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.'); }
         try {
           const saved = await invoke<Loaded>('load_config');
-          if (saved.config) { setConfig(saved.config); setSavedConfig(saved.config); }
+          if (saved.config) { setConfig(editPrimaryCvs(saved.config)); setSavedConfig(saved.config); }
           if (saved.config) { onChanged(); await notifyHistoryChanged(); }
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
         } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
@@ -437,7 +455,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     if (!savedConfig) return;
     setBusy(true);
     try {
-      const captured = await invoke<SourceSnapshot[]>('snapshot_sources', { paths: savedConfig.careerMaterialPaths });
+      const captured = await invoke<SourceSnapshot[]>('snapshot_sources', { paths: careerMaterialPaths(savedConfig) });
       setSnapshots(captured);
       setNotice(`${captured.length} selected source${captured.length === 1 ? '' : 's'} read successfully into frozen snapshots.`);
     } catch {
@@ -446,7 +464,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     } finally { setBusy(false); }
   }
 
-  function textField(key: Exclude<keyof Config, 'dbPort' | 'careerMaterialPaths' | 'schemaVersion' | 'passwordEnv' | 'communityConsentEndpoint'>, label: string, placeholder?: string) {
+  function textField(key: 'workingDirectory' | 'dbHost' | 'dbName' | 'dbUser', label: string, placeholder?: string) {
     return <label>{label}<input required={key !== 'workingDirectory'} value={config[key]} placeholder={placeholder}
       autoComplete="off" spellCheck={false}
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
@@ -477,9 +495,13 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
                 autoComplete="off" spellCheck={false}
                 aria-describedby="repository-help"
                 onChange={event => setConfig({ ...config, repository: event.target.value })} /></div>
-              <label>Career-material files<textarea className="setup-path" aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\CV.md\nC:\\Users\\you\\portfolio.pdf'}
+              <label>English Primary CV<input className="setup-path" value={config.englishPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder={'C:\\Users\\you\\CV.md'}
+                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, englishPrimaryCvPath: event.target.value })} /></label>
+              <label>German Primary CV<input className="setup-path" value={config.germanPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder={'C:\\Users\\you\\Lebenslauf.md'}
+                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, germanPrimaryCvPath: event.target.value })} /></label>
+              <label>Other career-material files<textarea className="setup-path" aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\portfolio.pdf'}
                 autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
-              <p className="helper" id="career-material-help">One absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
+              <p className="helper" id="career-material-help">Primary CVs are optional UTF-8 Markdown or text files and also count as Evaluation evidence. Enter one absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
             </fieldset>
             <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
               <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="6" width="12" height="12" rx="3" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /><rect x="10" y="10" width="4" height="4" rx="1" /></svg></span>Decision engine
@@ -550,8 +572,8 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
             <p className="source-path"><strong>General information repository</strong><span>{savedConfig.repository}</span></p>
             <h3>Explicit career materials</h3>
-            {savedConfig.careerMaterialPaths.length ? <ul className="source-list">{savedConfig.careerMaterialPaths.map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
-            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || savedConfig.careerMaterialPaths.length === 0}>Check selected sources</button>
+            {careerMaterialPaths(savedConfig).length ? <ul className="source-list">{careerMaterialPaths(savedConfig).map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
+            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || careerMaterialPaths(savedConfig).length === 0}>Check selected sources</button>
             {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
             <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
           </section>}
@@ -669,14 +691,15 @@ function EvaluationApp() {
   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const postgresReady = storageReady(diagnostics);
   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
+  const paths = savedConfig ? careerMaterialPaths(savedConfig) : undefined;
   // OpenCode readiness gates documents only when OpenCode is the chosen generator; the authoring hook applies it.
   const documentGate = !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
   const directGate = !desktop ? 'Open the desktop app to tailor documents'
-    : !savedConfig || savedConfig.careerMaterialPaths.length === 0 ? 'Open Settings to configure your career materials first'
+    : !savedConfig ? 'Open Settings to configure your career materials first'
     : !posting.trim() ? 'Paste the job posting above first' : '';
   const externalWorkBusy = evalBusy || recalculateBusy || historyDeleteBusy;
   const authoring = useDocumentAuthoring({
-    evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths: savedConfig?.careerMaterialPaths,
+    evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths,
     availability: { saved: documentGate, direct: directGate, desktop, opencodeReady },
     defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy,
     onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
@@ -842,7 +865,7 @@ function EvaluationApp() {
   async function startEvaluation() {
     if (!savedConfig || !posting.trim()) return;
     setEvaluation(null); authoring.reset();
-    await runEvaluation('start_evaluation', { posting, paths: savedConfig.careerMaterialPaths });
+    await runEvaluation('start_evaluation', { posting, paths: careerMaterialPaths(savedConfig) });
   }
 
   async function retryEvaluation(priorRun = latestEvaluationRun) {
@@ -919,7 +942,7 @@ function EvaluationApp() {
 
    const billingSwitch = diagnostics.find(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
    const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
-   const canStart = !busy && !workBusy && desktop && engineReady && !!savedConfig && !!posting.trim() && savedConfig.careerMaterialPaths.length > 0;
+   const canStart = !busy && !workBusy && desktop && engineReady && !!posting.trim() && !!paths?.length;
   const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run));
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';

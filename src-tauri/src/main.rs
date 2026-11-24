@@ -204,14 +204,7 @@ async fn create_evaluation(
         code: "configuration",
         message: "Save a valid source boundary before creating an Evaluation.",
     })?;
-    let snapshots = sources::snapshot(
-        &config,
-        &paths
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect::<Vec<_>>(),
-    )
-    .map_err(|error| storage::StorageError {
+    let snapshots = sources::snapshot_evaluation(&config, paths).map_err(|error| storage::StorageError {
         code: error.code,
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
     })?;
@@ -266,13 +259,7 @@ async fn start_evaluation(
         message: "Save a valid source boundary before starting an Evaluation.",
     })?;
     let operation = active_runs.begin()?;
-    let snapshots = sources::snapshot(
-        &config,
-        &paths
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect::<Vec<_>>(),
-    ).map_err(|error| storage::StorageError {
+    let snapshots = sources::snapshot_evaluation(&config, paths).map_err(|error| storage::StorageError {
         code: error.code,
         message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no Evaluation was stored.",
     })?;
@@ -385,6 +372,33 @@ async fn recalculate_evaluation(
 }
 
 #[tauri::command]
+async fn document_language_options(
+    posting: String,
+    evaluation_id: Option<String>,
+    store: tauri::State<'_, Store>,
+    session: tauri::State<'_, Session>,
+) -> Result<frozen_documents::LanguageOptions, storage::StorageError> {
+    let config = store.load().config.ok_or(storage::StorageError {
+        code: "configuration",
+        message: "Save a valid local configuration before generating documents.",
+    })?;
+    if let Some(id) = evaluation_id {
+        let backend = CommandStore::resolve(&store, &session).await?;
+        let evaluation = backend.load(&id).await;
+        backend.close().await;
+        let evaluation = evaluation?;
+        Ok(frozen_documents::language_options(
+            &config,
+            &evaluation.posting,
+            Some(&evaluation.snapshots),
+        ))
+    } else {
+        storage::validate_submission(&posting, 0)?;
+        Ok(frozen_documents::language_options(&config, &posting, None))
+    }
+}
+
+#[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
     store: tauri::State<'_, Store>,
@@ -432,7 +446,7 @@ async fn generate_documents(
         }
         let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
-        }, &kinds, company.as_ref(), request.short_form, &operation).await?;
+        }, &kinds, company.as_ref(), request.short_form, request.document_language, &operation).await?;
         storage::persist_generation(
             &pool,
             &request.evaluation_id,
@@ -464,14 +478,23 @@ async fn generate_documents_direct(
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    let snapshots = sources::snapshot(
-        &config,
-        &request.paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
-    )
-    .map_err(|error| storage::StorageError {
-        code: error.code,
-        message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
-    })?;
+    let snapshots = match generator {
+        frozen_documents::Generator::Algorithm => {
+            let language = frozen_documents::document_language(
+                &config,
+                &request.posting,
+                request.document_language,
+            );
+            vec![frozen_documents::capture_direct_primary_cv(&config, language)?]
+        }
+        frozen_documents::Generator::OpenCode => sources::snapshot(
+            &config,
+            &request.paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
+        ).map_err(|error| storage::StorageError {
+            code: error.code,
+            message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
+        })?,
+    };
     let operation = active_runs.begin()?;
     let attempt = frozen_documents::execute(
         &config,
@@ -483,6 +506,7 @@ async fn generate_documents_direct(
         &kinds,
         company.as_ref(),
         request.short_form,
+        request.document_language,
         &operation,
     )
     .await?;
@@ -618,6 +642,7 @@ fn main() {
             cancel_active_evaluation,
             retry_evaluation,
             recalculate_evaluation,
+            document_language_options,
             generate_documents,
             generate_documents_direct,
             save_generated_document,

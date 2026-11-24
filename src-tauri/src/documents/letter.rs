@@ -1,0 +1,522 @@
+//! The English letter is rendered from in-memory wording sources. Only the
+//! older explanation projection crosses the storage/UI boundary.
+use super::*;
+use technologies::MatchedTechnology;
+
+mod facts;
+
+const EVIDENCE_PARAGRAPHS: usize = 4;
+const LINES_PER_PARAGRAPH: usize = 3;
+const BODY_WORD_LIMIT: usize = 400;
+
+#[derive(Debug)]
+pub(super) enum Slot {
+    Role(String),
+    Company(String),
+    Date(NaiveDate),
+    Cv {
+        value: String,
+        #[cfg_attr(not(test), allow(dead_code))]
+        line: String,
+    },
+    Description(String),
+    Technologies(Vec<MatchedTechnology>),
+    // The anchor and matched requirement are already the first evidence line
+    // and its requirement. The label itself comes from the approved vocabulary.
+    Concept {
+        #[cfg_attr(not(test), allow(dead_code))]
+        key: &'static str,
+        label: &'static str,
+    },
+}
+
+impl Slot {
+    fn render(&self) -> String {
+        match self {
+            Self::Role(value)
+            | Self::Company(value)
+            | Self::Cv { value, .. }
+            | Self::Description(value) => value.clone(),
+            Self::Date(date) => date.format("%-d %B %Y").to_string(),
+            Self::Technologies(matches) => {
+                join_inline(&matches.iter().map(|item| item.name).collect::<Vec<_>>())
+            }
+            Self::Concept { label, .. } => (*label).into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TemplateId {
+    Name,
+    Date,
+    Recipient,
+    Subject,
+    NeutralSubject,
+    Salutation,
+    RoleCompanyOpening,
+    RoleOpening,
+    CompanyOpening,
+    NeutralOpening,
+    CompanyDescription,
+    CurrentJob,
+    CompletedDegree { uses_an: bool },
+    Technologies,
+    Topic(usize),
+    EvidenceSubject,
+    JobLead,
+    CompanyMotivation,
+    Interview,
+    Thanks,
+    SignOff,
+    Enclosure,
+}
+
+impl TemplateId {
+    fn pattern(self) -> &'static str {
+        match self {
+            Self::Name | Self::Date | Self::Recipient => "{}",
+            Self::Subject => "**Application for {}**",
+            Self::NeutralSubject => "**Application for the advertised position**",
+            Self::Salutation => "Dear Hiring Manager,",
+            Self::RoleCompanyOpening => "I am applying for the {} position at {}.",
+            Self::RoleOpening => "I am applying for the {} position.",
+            Self::CompanyOpening => "I am applying for a position at {}.",
+            Self::NeutralOpening => "I am applying for the advertised position.",
+            Self::CompanyDescription => "{} {}.",
+            Self::CurrentJob => "I currently work as {} at {}.",
+            Self::CompletedDegree { uses_an: true } => "I completed an {} at {}.",
+            Self::CompletedDegree { .. } => "I completed a {} at {}.",
+            Self::Technologies => "Your focus on {} matches my experience.",
+            Self::Topic(0) => "My strongest match is in {}.",
+            Self::Topic(1) => "My experience also fits {}.",
+            Self::Topic(2) => "A third match is {}.",
+            Self::Topic(_) => "Finally, my experience fits {}.",
+            Self::EvidenceSubject => "I",
+            Self::JobLead => "As {} at {} ({}), I",
+            Self::CompanyMotivation => "I would like to bring this experience to {}.",
+            Self::Interview => {
+                "I would welcome the opportunity to discuss my application in an interview."
+            }
+            Self::Thanks => "Thank you for considering my application.",
+            Self::SignOff => "Yours faithfully",
+            Self::Enclosure => "Enclosure: CV",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Template {
+    pub(super) id: TemplateId,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) language: Language,
+    pub(super) slots: Vec<Slot>,
+    /// An explicit factual status that may be on a different CV line from its values.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) support: Option<String>,
+}
+
+impl Template {
+    pub(super) fn render(&self) -> String {
+        let mut pieces = self.id.pattern().split("{}");
+        let mut text = pieces.next().unwrap_or_default().to_owned();
+        for slot in &self.slots {
+            let value = slot.render();
+            if matches!(self.id, TemplateId::Recipient) {
+                text.push_str(&paragraph_start(&value));
+            } else {
+                text.push_str(&value);
+            }
+            text.push_str(pieces.next().expect("one placeholder per slot"));
+        }
+        assert!(pieces.next().is_none(), "missing template slot");
+        text
+    }
+}
+
+fn en(id: TemplateId, slots: impl Into<Vec<Slot>>) -> Template {
+    Template {
+        id,
+        language: Language::English,
+        slots: slots.into(),
+        support: None,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct EvidenceParagraph {
+    pub(super) topic: Option<Template>,
+    pub(super) lead: Template,
+    pub(super) lines: Vec<LetterLine>,
+}
+
+impl EvidenceParagraph {
+    pub(super) fn render(&self) -> String {
+        let text = join_inline(
+            &self
+                .lines
+                .iter()
+                .map(|line| inline(&line.text))
+                .collect::<Vec<_>>(),
+        );
+        let topic = self
+            .topic
+            .as_ref()
+            .map_or_else(String::new, |topic| format!("{} ", topic.render()));
+        let end = if text.ends_with(['!', '?', '.']) {
+            ""
+        } else {
+            "."
+        };
+        format!("{topic}{} {text}{end}", self.lead.render())
+    }
+}
+
+pub(crate) struct Letter {
+    pub(super) header: Vec<Template>,
+    pub(super) salutation: Template,
+    pub(super) opening: Vec<Template>,
+    pub(super) evidence: Vec<EvidenceParagraph>,
+    /// Profile fallback: original Markdown lines, including paragraph breaks.
+    pub(super) profile: Vec<String>,
+    pub(super) motivation: Option<Template>,
+    pub(super) closing: Vec<Template>,
+    pub(super) signature: Vec<Template>,
+    dropped: usize,
+}
+
+impl Letter {
+    pub(super) fn render(&self) -> String {
+        let blocks = self
+            .header
+            .iter()
+            .map(Template::render)
+            .chain([self.salutation.render(), self.render_body()])
+            .chain(self.signature.iter().map(Template::render))
+            .collect::<Vec<_>>();
+        format!("{}\n", blocks.join("\n\n"))
+    }
+
+    pub(super) fn render_body(&self) -> String {
+        fn sentences(templates: &[Template]) -> String {
+            templates
+                .iter()
+                .map(Template::render)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        let mut motivation = self.profile.join("\n");
+        if let Some(template) = self
+            .motivation
+            .as_ref()
+            .filter(|_| !self.profile.is_empty() || !self.evidence.is_empty())
+        {
+            if !motivation.is_empty() {
+                motivation.push('\n');
+            }
+            motivation.push_str(&template.render());
+        }
+        std::iter::once(sentences(&self.opening))
+            .chain(self.evidence.iter().map(EvidenceParagraph::render))
+            .chain([motivation, sentences(&self.closing)])
+            .filter(|block| !block.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    pub(super) fn explanation(&self) -> LetterEvidence {
+        let lines: Vec<_> = self
+            .evidence
+            .iter()
+            .flat_map(|p| p.lines.iter().cloned())
+            .collect();
+        let mut technologies = Vec::new();
+        let mut form = "neutral";
+        for slot in self.opening.iter().flat_map(|sentence| &sentence.slots) {
+            match slot {
+                Slot::Technologies(matches) => {
+                    technologies = matches.iter().map(|item| item.name.to_owned()).collect();
+                }
+                Slot::Description(focus) => {
+                    // Retain the old display's meaning, without selecting a
+                    // quote just because it resembles the Company Description.
+                    let phrase = meaningful_tokens(focus);
+                    form = if lines.iter().any(|line| {
+                        meaningful_tokens(&line.text)
+                            .keys
+                            .intersection(&phrase.keys)
+                            .count()
+                            >= COMPANY_MATCH_TOKENS
+                    }) {
+                        "company_match"
+                    } else {
+                        "company"
+                    };
+                }
+                _ => {}
+            }
+        }
+        LetterEvidence {
+            form,
+            lines,
+            dropped: self.dropped,
+            technologies,
+        }
+    }
+}
+
+pub(super) fn compose(
+    cv: &Cv,
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    request: &Request<'_>,
+    technologies: &[MatchedTechnology],
+) -> Letter {
+    use TemplateId::*;
+    let name = cv.name();
+    let company = present(request.company);
+    let role = present(request.role);
+    let company_slot = |company: &str| Slot::Company(company.into());
+    let role_slot = |role: &str| Slot::Role(role.into());
+    let cv_name = |(value, line): (&str, &str)| en(Name, [cv_slot(value, line)]);
+    let mut header: Vec<_> = name.map(cv_name).into_iter().collect();
+    header.push(en(Date, [Slot::Date(request.letter_date)]));
+    header.extend(company.map(|company| en(Recipient, [company_slot(company)])));
+    header.push(role.map_or_else(
+        || en(NeutralSubject, []),
+        |role| en(Subject, [role_slot(role)]),
+    ));
+    let mut opening = vec![match (role, company) {
+        (Some(role), Some(company)) => {
+            en(RoleCompanyOpening, [role_slot(role), company_slot(company)])
+        }
+        (Some(role), None) => en(RoleOpening, [role_slot(role)]),
+        (None, Some(company)) => en(CompanyOpening, [company_slot(company)]),
+        (None, None) => en(NeutralOpening, []),
+    }];
+    if let Some((company, focus)) = company.zip(present(request.focus)) {
+        let focus = focus.strip_suffix('.').unwrap_or(focus);
+        opening.push(en(
+            CompanyDescription,
+            [company_slot(company), Slot::Description(focus.into())],
+        ));
+    }
+    if let Some((role, marker)) = facts::current_job(cv) {
+        opening.push(Template {
+            support: Some(marker.into()),
+            ..en(CurrentJob, role.slots())
+        });
+    }
+    if let Some(degree) = facts::highest_completed_degree(cv) {
+        opening.push(Template {
+            support: Some(degree.status_line.into()),
+            ..en(
+                CompletedDegree {
+                    uses_an: degree.uses_an,
+                },
+                degree.slots(),
+            )
+        });
+    }
+    if !technologies.is_empty() {
+        opening.push(en(
+            Technologies,
+            [Slot::Technologies(technologies.to_vec())],
+        ));
+    }
+    let mut signature = vec![en(SignOff, [])];
+    signature.extend(name.map(cv_name));
+    signature.push(en(Enclosure, []));
+    let profile = profile(cv);
+    let evidence = select_evidence(cv, requirements, matcher, &profile);
+    let mut letter = Letter {
+        header,
+        salutation: en(Salutation, []),
+        opening,
+        evidence,
+        profile,
+        motivation: company.map(|company| en(CompanyMotivation, [company_slot(company)])),
+        closing: vec![en(Interview, []), en(Thanks, [])],
+        signature,
+        dropped: 0,
+    };
+    // Preserve whole CV lines. Remove third lines, then seconds, from the
+    // last paragraph backwards. If needed, drop whole paragraphs last.
+    while letter
+        .render_body()
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
+        > BODY_WORD_LIMIT
+    {
+        if let Some(paragraph) = (2..=LINES_PER_PARAGRAPH)
+            .rev()
+            .find_map(|size| letter.evidence.iter().rposition(|p| p.lines.len() == size))
+        {
+            letter.evidence[paragraph].lines.pop();
+        } else if letter.evidence.pop().is_none() {
+            break;
+        }
+        letter.dropped += 1;
+    }
+    letter
+}
+
+fn present(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn cv_slot(value: &str, line: &str) -> Slot {
+    Slot::Cv {
+        value: value.into(),
+        line: line.into(),
+    }
+}
+
+fn join_inline<S: std::borrow::Borrow<str>>(items: &[S]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.borrow().into(),
+        [rest @ .., last] => format!("{} and {}", rest.join(", "), last.borrow()),
+    }
+}
+
+fn inline(text: &str) -> String {
+    let text = text.strip_suffix('.').unwrap_or(text);
+    let mut chars = text.chars();
+    if let Some(first) = chars.next() {
+        let mut letters = chars.clone().take_while(|ch| ch.is_alphabetic()).peekable();
+        // Lowercase ordinary sentence-initial words, not acronyms or mixed-case names.
+        if letters.peek().is_some() && letters.all(char::is_lowercase) {
+            return first.to_lowercase().chain(chars).collect();
+        }
+    }
+    text.to_owned()
+}
+
+fn profile(cv: &Cv) -> Vec<String> {
+    cv.sections
+        .iter()
+        .filter(|section| section.kind == SectionKind::Summary)
+        .find_map(|section| {
+            let Content::Free(lines) = &section.content else {
+                return None;
+            };
+            let start = lines.iter().position(|line| line.text().is_some())?;
+            let end = lines.iter().rposition(|line| line.text().is_some())?;
+            Some(
+                lines[start..=end]
+                    .iter()
+                    .map(|line| line.markdown().to_owned())
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn select_evidence(
+    cv: &Cv,
+    requirements: &[Requirement],
+    matcher: &Matcher,
+    profile: &[String],
+) -> Vec<EvidenceParagraph> {
+    struct Candidate<'a> {
+        job: Option<String>,
+        text: &'a str,
+        tokens: Tokens,
+        entry: Option<&'a Entry>,
+    }
+    let bullets: Vec<_> = letter_bullets(cv)
+        .into_iter()
+        .map(|(job, text, entry)| Candidate {
+            job,
+            text,
+            tokens: meaningful_tokens(text),
+            entry,
+        })
+        .collect();
+    let mut ranked = requirements
+        .iter()
+        .map(|requirement| {
+            let mut lines: Vec<_> = bullets
+                .iter()
+                .filter_map(|line| Some((matcher.coverage(requirement, &line.tokens)?, line)))
+                .collect();
+            lines.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+            (requirement, lines)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(requirement, _)| std::cmp::Reverse(requirement.weight));
+    let mut seen: BTreeSet<_> = profile.iter().map(|line| inline(line.trim())).collect();
+    let mut requirements_seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    // Give each top requirement its own line before spending others on
+    // supporting detail for any one paragraph.
+    for (requirement, lines) in &ranked {
+        if !requirements_seen.insert(requirement.title.to_lowercase()) {
+            continue;
+        }
+        if let Some((_, first)) = lines
+            .iter()
+            .find(|(_, line)| seen.insert(inline(line.text)))
+        {
+            selected.push((*requirement, vec![*first], lines));
+        }
+        if selected.len() == EVIDENCE_PARAGRAPHS {
+            break;
+        }
+    }
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(index, (requirement, mut lines, candidates))| {
+            lines.extend(
+                candidates
+                    .iter()
+                    .filter_map(|(_, line)| seen.insert(inline(line.text)).then_some(*line))
+                    .take(LINES_PER_PARAGRAPH - 1),
+            );
+            let anchor = &lines[0].tokens;
+            let topic = requirement
+                .tokens
+                .keys
+                .intersection(&anchor.keys)
+                .filter_map(|key| Some((key, matching::english_label(key)?)))
+                .max_by(|(a, _), (b, _)| {
+                    requirement
+                        .tokens
+                        .exact_match(a, anchor)
+                        .cmp(&requirement.tokens.exact_match(b, anchor))
+                        .then_with(|| matcher.weight(a).total_cmp(&matcher.weight(b)))
+                })
+                .and_then(|(key, label)| match key {
+                    Key::Concept(key) => {
+                        Some(en(TemplateId::Topic(index), [Slot::Concept { key, label }]))
+                    }
+                    _ => None,
+                });
+            let lead = lines[0].entry.and_then(|entry| {
+                if !lines
+                    .iter()
+                    .all(|line| line.entry.is_some_and(|other| std::ptr::eq(entry, other)))
+                {
+                    return None;
+                }
+                Some(en(TemplateId::JobLead, facts::job_slots(entry)?))
+            });
+            EvidenceParagraph {
+                topic,
+                lead: lead.unwrap_or_else(|| en(TemplateId::EvidenceSubject, [])),
+                lines: lines
+                    .into_iter()
+                    .map(|line| LetterLine {
+                        job: line.job.clone(),
+                        text: line.text.into(),
+                        matched: "requirement",
+                        requirement: Some(requirement.title.clone()),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}

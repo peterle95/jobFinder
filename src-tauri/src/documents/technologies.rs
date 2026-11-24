@@ -105,6 +105,7 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
 /// "Claude Code" never also counts as "Claude" and "Spring Boot" never as
 /// "Spring". A match needs a boundary on both sides: the text's start or end,
 /// or a character that is neither alphanumeric nor `+` or `#`.
+#[cfg(test)]
 pub(crate) fn mentioned(text: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for (_, name) in mentions(text) {
@@ -159,13 +160,41 @@ pub(super) fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, &'stat
     })
 }
 
-/// Up to `limit` technologies the posting names that the CV also names, in
-/// posting order.
-pub(crate) fn matched(posting_text: &str, cv_text: &str, limit: usize) -> Vec<&'static str> {
-    let cv = mentioned(cv_text);
-    mentioned(posting_text)
-        .into_iter()
-        .filter(|name| cv.contains(name))
+#[derive(Clone, Debug)]
+pub(super) struct MatchedTechnology {
+    pub(super) name: &'static str,
+    // Provenance for the in-memory letter, not the persisted explanation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) posting_requirement: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) posting_span: Range<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) cv_span: Range<usize>,
+}
+
+/// Up to `limit` common technologies in posting order, with the first mention
+/// in each source. Each input requirement is a separate line.
+pub(super) fn matched(
+    posting_requirements: &str,
+    cv_text: &str,
+    limit: usize,
+) -> Vec<MatchedTechnology> {
+    let mut cv_spans = std::collections::BTreeMap::new();
+    for (span, name) in mentions(cv_text) {
+        cv_spans.entry(name).or_insert(span);
+    }
+    posting_requirements
+        .lines()
+        .flat_map(|line| mentions(line).map(move |(span, name)| (line, span, name)))
+        .filter_map(|(line, posting_span, name)| {
+            let cv_span = cv_spans.remove(name)?;
+            Some(MatchedTechnology {
+                name,
+                posting_requirement: line.to_owned(),
+                posting_span,
+                cv_span,
+            })
+        })
         .take(limit)
         .collect()
 }
@@ -180,6 +209,13 @@ mod tests {
     use super::*;
 
     const INNOSOLV: &str = include_str!("../fixtures/examples/innosolv/posting.txt");
+
+    fn matched_names(posting: &str, cv: &str, limit: usize) -> Vec<&'static str> {
+        matched(posting, cv, limit)
+            .into_iter()
+            .map(|technology| technology.name)
+            .collect()
+    }
 
     /// The requirement sentences the evaluation filter selects, as the letter
     /// reads them.
@@ -205,16 +241,16 @@ mod tests {
         let posting = selected(INNOSOLV);
         let cv = "Built Python and TypeScript services.\nAutomated reviews with Claude Code and MCP servers.";
         assert_eq!(
-            matched(&posting, cv, 3),
+            matched_names(&posting, cv, 3),
             ["Python", "TypeScript", "Claude Code"],
             "the CV's only \"Claude\" is inside \"Claude Code\""
         );
         assert_eq!(
-            matched(&posting, "I use claude code every day.", 3),
+            matched_names(&posting, "I use claude code every day.", 3),
             ["Claude Code"]
         );
-        assert!(matched("Experience with Claude Code.", "Claude", 3).is_empty());
-        assert!(matched("Experience with Claude.", "Claude Code", 3).is_empty());
+        assert!(matched_names("Experience with Claude Code.", "Claude", 3).is_empty());
+        assert!(matched_names("Experience with Claude.", "Claude Code", 3).is_empty());
     }
 
     #[test]
@@ -296,8 +332,8 @@ mod tests {
     fn posting_order_and_the_limit_decide() {
         let cv = "Python, Kotlin and Rust";
         let posting = "Rust, Kotlin and Python";
-        assert_eq!(matched(posting, cv, 3), ["Rust", "Kotlin", "Python"]);
-        assert_eq!(matched(posting, cv, 2), ["Rust", "Kotlin"]);
+        assert_eq!(matched_names(posting, cv, 3), ["Rust", "Kotlin", "Python"]);
+        assert_eq!(matched_names(posting, cv, 2), ["Rust", "Kotlin"]);
         assert_eq!(mentioned("Rust, rust and RUST"), ["Rust"]);
     }
 }

@@ -113,6 +113,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
             list_evaluations,
             remember_qualification,
             list_remembered_qualifications,
+            document_language_options,
             generate_documents,
             generate_documents_direct,
             save_generated_document,
@@ -3459,6 +3460,178 @@ fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
 }
 
 #[test]
+fn direct_german_cv_uses_current_primary_cv_and_preserves_job_dates() {
+    let mut fixture = Fixture::new();
+    let english = primary_cv(&mut fixture, ENGLISH_CV);
+    let german = english.with_file_name("lebenslauf.md");
+    let cv = include_str!("fixtures/examples/cv-de.md");
+    std::fs::write(&german, cv).unwrap();
+    let mut config = serde_json::to_value(&fixture.config).unwrap();
+    config["englishPrimaryCvPath"] = json!(english);
+    config["germanPrimaryCvPath"] = json!(german);
+    config["careerMaterialPaths"] = json!([]);
+    assert_eq!(
+        fixture
+            .call("save_config", json!({"config": config}))
+            .unwrap()["status"],
+        "ready"
+    );
+    let posting = include_str!("fixtures/examples/clean-de/posting.txt");
+    let mut request = json!({"request": {"posting": posting, "paths": [english], "kinds": ["cv"]}});
+    let generated = fixture
+        .call("generate_documents_direct", request.clone())
+        .unwrap();
+    let content = generated["documents"][0]["content"].as_str().unwrap();
+    assert!(content
+        .contains("### Werkstudentin Softwareentwicklung – Lattice Orchard\n03/2025 – heute"));
+    assert!(
+        content.contains("### Praktikantin Softwareentwicklung – Harbour Kite\n08/2024 – 02/2025")
+    );
+    assert!(!content.contains("Alex Example"));
+
+    std::fs::write(&german, cv.replace("Nora Linden", "Nora Updated")).unwrap();
+    let generated = fixture
+        .call("generate_documents_direct", request.clone())
+        .unwrap();
+    assert!(generated["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Nora Updated"));
+
+    request["request"]["kinds"] = json!(["cv", "cover_letter"]);
+    assert_eq!(
+        fixture
+            .call("generate_documents_direct", request.clone())
+            .unwrap_err()["code"],
+        "german_cover_letter_unsupported"
+    );
+    request["request"]["kinds"] = json!(["cv"]);
+    request["request"]["documentLanguage"] = json!("english");
+    let generated = fixture.call("generate_documents_direct", request).unwrap();
+    assert!(generated["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Alex Example"));
+}
+
+#[test]
+fn language_options_detect_posting_text_and_gate_only_confident_cv_mismatches() {
+    let mut fixture = Fixture::new();
+    let de = std::path::Path::new(&fixture.config.repository).join("german.md");
+    std::fs::write(&de, "# Nora Linden\n- Rust, TypeScript\n").unwrap();
+    fixture.config.german_primary_cv_path = Some(de.to_string_lossy().into_owned());
+    fixture.save_config();
+    let options = |posting: &str| {
+        fixture
+            .call("document_language_options", json!({"posting": posting}))
+            .unwrap()
+    };
+    let short = options("Rust in in an an (m/w/d)");
+    assert_eq!(short["detected"], Value::Null);
+    assert_eq!(short["selected"], "german");
+    assert_eq!(
+        short["german"],
+        Value::Null,
+        "Unknown CV language passes when explicit"
+    );
+    assert_eq!(short["english"], "No English Primary CV is set. Add one in Settings, or choose German. jobFinder does not translate documents.");
+    let mixed = options("Developer (m/w/d)\nDetails für das Team\nYou will work with the team and use our tools for this role.");
+    assert_eq!(mixed["detected"], "english");
+    assert_eq!(
+        mixed["selected"], "english",
+        "Do not swap a confident detection"
+    );
+    assert_eq!(options("für über während und mit")["detected"], "german");
+    assert_eq!(
+        options("the and with for of der und mit")["detected"],
+        Value::Null
+    );
+
+    std::fs::write(&de, ENGLISH_CV).unwrap();
+    let mismatch = options("Rust");
+    assert_eq!(mismatch["german"], "The German Primary CV looks English. Check the file chosen in Settings. jobFinder does not translate documents.");
+    assert_eq!(mismatch["english"], "No English Primary CV is set. Add one in Settings. jobFinder does not translate documents.");
+}
+
+#[test]
+fn postgres_german_generation_and_replace_use_only_the_matching_frozen_cv() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let repository = std::path::Path::new(&fixture.config.repository);
+    let en = repository.join("english.md");
+    let de = repository.join("german.md");
+    let other = repository.join("portfolio.md");
+    let cv = include_str!("fixtures/examples/cv-de.md");
+    std::fs::write(&en, ENGLISH_CV).unwrap();
+    std::fs::write(&de, cv).unwrap();
+    std::fs::write(&other, "Supplementary evidence").unwrap();
+    fixture.config.english_primary_cv_path = Some(en.to_string_lossy().into_owned());
+    fixture.config.german_primary_cv_path = Some(de.to_string_lossy().into_owned());
+    fixture.save_config();
+
+    let mut start = submit();
+    start["paths"] = json!([other, de, en]);
+    let evaluation = fixture.call("start_evaluation", start).unwrap();
+    assert_eq!(evaluation["lifecycle"], "accepted");
+    let frozen_paths: Vec<_> = evaluation["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|snapshot| snapshot["sourcePath"].clone())
+        .collect();
+    assert_eq!(frozen_paths, vec![json!(en), json!(de), json!(other)]);
+    let mut request = json!({"request": {
+        "evaluationId": evaluation["id"], "kinds": ["cv"], "replaceExisting": false, "documentLanguage": "german"
+    }});
+    let generate_content = |fixture: &Fixture, request| {
+        fixture.call("generate_documents", request).unwrap()[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
+    std::fs::write(&de, cv.replace("Nora Linden", "Unfrozen edit")).unwrap();
+    request["request"]["replaceExisting"] = json!(true);
+    assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
+    std::fs::remove_file(&de).unwrap();
+    assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
+    let options = fixture
+        .call(
+            "document_language_options",
+            json!({"posting": "Ignored", "evaluationId": evaluation["id"]}),
+        )
+        .unwrap();
+    assert_eq!(options["german"], Value::Null);
+
+    let updated = de.with_file_name("new-german.md");
+    std::fs::write(&updated, cv).unwrap();
+    fixture.config.german_primary_cv_path = Some(updated.to_string_lossy().into_owned());
+    fixture.save_config();
+    let error = fixture.call("generate_documents", request).unwrap_err();
+    assert_eq!(error["code"], "primary_cv_not_in_evaluation");
+    assert_eq!(error["message"], "This Evaluation was started without the German Primary CV now set in Settings. Start a new Evaluation to use it, or choose English.");
+    let options = fixture
+        .call(
+            "document_language_options",
+            json!({"posting": "Ignored", "evaluationId": evaluation["id"]}),
+        )
+        .unwrap();
+    assert_eq!(options["german"], error["message"]);
+    let loaded = fixture
+        .call(
+            "load_evaluation",
+            json!({"evaluation_id": evaluation["id"]}),
+        )
+        .unwrap();
+    assert!(loaded["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Nora Linden"));
+}
+
+#[test]
 fn direct_short_form_changes_only_the_cv() {
     let mut fixture = Fixture::new();
     let source = primary_cv(&mut fixture, ENGLISH_CV);
@@ -3522,7 +3695,10 @@ fn algorithm_generates_direct_documents_without_opencode() {
             .to_owned()
     };
     assert!(content("cv").contains("- Built Rust systems experience into production services."));
-    assert!(content("cover_letter").starts_with("Dear Hiring Team,"));
+    let letter = content("cover_letter");
+    let today = chrono::Local::now().format("%-d %B %Y").to_string();
+    assert!(letter.starts_with(&format!("Alex Example\n\n{today}\n\n")));
+    assert!(letter.contains("\n\nDear Hiring Manager,\n\n"));
     assert!(
         std::fs::read_dir(&fixture.config.working_directory)
             .unwrap()
@@ -3751,7 +3927,7 @@ fn confirmed_company_details_reach_the_built_in_letter_or_are_rejected() {
     ));
     // The posting and the CV both name Rust.
     assert!(confirmed.contains(
-        "\n\nI am applying for the Data Engineer position at Contoso. \
+        "\n\nI am applying for the Data Engineer position at Contoso. Contoso builds analytics for retailers. \
          Your focus on Rust matches my experience.\n\n"
     ));
     assert!(!neutral.contains("Contoso"));
@@ -3955,7 +4131,7 @@ fn the_built_in_generator_is_the_default_without_opencode() {
     assert!(documents[1]["content"]
         .as_str()
         .unwrap()
-        .starts_with("Dear Hiring Team,"));
+        .contains("\n\nDear Hiring Manager,\n\n"));
 }
 
 #[test]
