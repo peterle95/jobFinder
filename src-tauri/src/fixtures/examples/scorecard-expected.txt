@@ -12,10 +12,12 @@ clar-ai / saved / full / skills-order
 clean-de / direct / bare / bullet-order
 clean-de / direct / bare / skills-order
 clean-de / direct / full / bullet-order
+clean-de / direct / full / prepared-paragraph
 clean-de / direct / full / skills-order
 clean-de / saved / bare / bullet-order
 clean-de / saved / bare / skills-order
 clean-de / saved / full / bullet-order
+clean-de / saved / full / prepared-paragraph
 clean-de / saved / full / skills-order
 clean-en / direct / bare / bullet-order
 clean-en / direct / bare / skills-order
@@ -28,8 +30,10 @@ clean-en / saved / full / skills-order
 innosolv-de / direct / bare / extraction
 innosolv-de / direct / bare / skills-order
 innosolv-de / direct / full / extraction
+innosolv-de / direct / full / prepared-paragraph
 innosolv-de / direct / full / skills-order
 innosolv-de / saved / bare / skills-order
+innosolv-de / saved / full / prepared-paragraph
 innosolv-de / saved / full / skills-order
 innosolv-en / direct / bare / extraction
 innosolv-en / direct / bare / skills-order

@@ -203,9 +203,11 @@ fn concept_rows() -> impl Iterator<Item = [&'static str; 6]> {
         })
 }
 
-pub(super) fn english_label(key: &Key) -> Option<&'static str> {
+pub(super) fn concept_label(key: &Key, german: bool) -> Option<&'static str> {
     let Key::Concept(key) = key else { return None };
-    concept_rows().find_map(|[id, label, ..]| (id.trim_start_matches('*') == *key).then_some(label))
+    concept_rows().find_map(|[id, en, de, ..]| {
+        (id.trim_start_matches('*') == *key).then_some(if german { de } else { en })
+    })
 }
 
 fn forms(field: &str) -> impl Iterator<Item = &str> {

@@ -37,8 +37,7 @@ type Options = {
 
 const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
 // Fixed native messages of the built-in generator (documents.rs); shown as they are.
-const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'primary_cv_not_in_evaluation', 'primary_cv_language_mismatch', 'primary_cv_unavailable', 'german_cover_letter_unsupported', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
-const germanCoverLetterUnsupported = 'The built-in generator can make a German CV, but not a German cover letter yet.';
+const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'primary_cv_not_in_evaluation', 'primary_cv_language_mismatch', 'primary_cv_unavailable', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
 const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover letter';
 
 // Company details the user confirms for one cover letter (ADR 0011). They live
@@ -58,7 +57,7 @@ const companyErrors: Record<CompanyField, string> = {
   role: `Role: use at most 120 characters ${plainLine}.`,
   focus: `What the company does: use at most 200 characters ${plainLine}. Describe the company in the third person (not starting with we, our or I) and leave out links.`,
 };
-const germanHint = 'This looks German. The built-in letter is English only, so edit it to English before generating.';
+const germanHint = 'This looks German. English is selected for this letter; edit the wording to English if needed.';
 const noCompanyDescription = 'No company description was found in the posting. Type one, look up the company website, or generate a neutral letter without it.';
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 function parseSuggestion(value: unknown): CompanySuggestion {
@@ -97,7 +96,7 @@ function companyValueValid(field: CompanyField, value: string) {
   const lower = value.toLowerCase();
   return !['we', 'our', 'i'].includes(lower.match(/^[\p{Alphabetic}\p{N}]*/u)![0]) && !lower.includes('http') && !lower.includes('www.');
 }
-// The built-in letter is English only (ADR 0011). A prefilled Role or company
+// For an English letter, a prefilled Role or company
 // phrase in the posting's language gets an advisory hint; it never blocks.
 const germanWords = new Set(['und', 'für', 'mit', 'der', 'die', 'das', 'im', 'bei', 'oder', 'zur', 'zum']);
 const germanStems = ['entwickler', 'ingenieur', 'leiter', 'berater', 'mitarbeiter', 'sachbearbeiter', 'referent', 'kaufmann', 'kauffrau',
@@ -163,7 +162,6 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const override = languageChoice?.key === languageKey ? languageChoice.language : undefined;
   const language = override ?? options?.selected;
   const cvGate = language ? options?.[language] : undefined;
-  const letterGate = generator === 'algorithm' && language === 'german' ? germanCoverLetterUnsupported : '';
   useEffect(() => {
     if (!checkLanguage) return;
     let current = true;
@@ -467,12 +465,11 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   function generationEligibility(kinds: DocumentKind[]) {
     const letter = kinds.includes('cover_letter');
     const blockedCv = generator === 'algorithm' && !!cvGate;
-    const blockedLetter = letter && !!letterGate;
     return {
-      disabled: workBusy || !availability.desktop || !!gate || !!preflightGate || blockedCv || blockedLetter
+      disabled: workBusy || !availability.desktop || !!gate || !!preflightGate || blockedCv
         || (origin === 'saved' ? !evaluation : !paths || !posting.trim()) || (letter && companyInvalid),
       'aria-describedby': describedBy(!!gate && gateId, !!preflightGate && `${gateId}-language`,
-        blockedCv && `${gateId}-cv`, blockedLetter && `${gateId}-letter`),
+        blockedCv && `${gateId}-cv`),
     };
   }
   const englishLetter = generator === 'algorithm' && language !== 'german';
@@ -485,7 +482,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const companyFieldset = <fieldset className="company-details">
     <legend>Company details for the cover letter</legend>
     <p className="helper">Suggested from the posting; edit anything that is wrong. Generating a cover letter uses these values for that letter only. They are not saved in your settings.</p>
-    {englishLetter && suggestion?.germanSection && <p className="helper">The built-in letter is English only.</p>}
+    {englishLetter && suggestion?.germanSection && <p className="helper">English is selected for this letter.</p>}
     <label>Company<input value={company.values.name} disabled={workBusy} aria-invalid={companyProblems.includes('name')}
       aria-describedby={companyProblems.includes('name') ? `${companyId}-name-error` : undefined} onChange={event => setCompanyField('name', event.target.value)} /></label>
     {companyProblems.includes('name') && <p className="field-error" id={`${companyId}-name-error`}>{companyErrors.name}</p>}
@@ -500,7 +497,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     {!companyName && <p className="helper" id={`${companyId}-focus-hint`}>Enter the company name first; the letter completes the sentence “Company …”.</p>}
     {companyProblems.includes('focus') && <p className="field-error" id={`${companyId}-focus-error`}>{companyErrors.focus}</p>}
     {germanFocus && <p className="helper" id={`${companyId}-focus-german`}>{germanHint}</p>}
-    {companyName && companyFocus && !companyInvalid && <p className="helper company-preview">The letter will say: {companyName} {companyFocus}.</p>}
+    {companyName && companyFocus && !companyInvalid && <p className="helper company-preview">{generator === 'algorithm' && language === 'german' ? 'Company Description:' : 'The letter will say:'} {companyName} {companyFocus}.</p>}
     {!companyFocus && (suggestion?.sourceText
       ? <div className="company-source"><p className="helper">From the posting:</p><blockquote>{suggestion.sourceText}</blockquote></div>
       : suggestion && <p className="helper">{noCompanyDescription}</p>)}
@@ -550,9 +547,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         setLanguageRetry(retry => retry + 1);
       }}>Recheck Primary CVs</button>}
       {cvGate && <p className="field-error" id={`${gateId}-cv`}>{cvGate}</p>}
-      {letterGate && <p className="helper" id={`${gateId}-letter`}>{letterGate}</p>}
     </div>}
-    {!letterGate && companyFieldset}
+    {companyFieldset}
     {generator === 'algorithm' && <div className="document-short-form">
       <label><input type="checkbox" checked={shortForm} disabled={!!gate || !!cvGate || !availability.desktop || workBusy}
         aria-describedby={shortFormHint} onChange={event => setShortForm(event.target.checked)} /> Short form</label>
