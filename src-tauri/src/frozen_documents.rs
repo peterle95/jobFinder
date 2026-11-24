@@ -291,6 +291,7 @@ fn algorithm_attempt(inputs: &Inputs<'_>, short_form: bool) -> Produced {
         snapshots: inputs.snapshots,
         kinds: inputs.kinds,
         short_form,
+        letter_date: chrono::Local::now().date_naive(),
         company: inputs.company.and_then(|company| company.name.as_deref()),
         role: inputs.company.and_then(|company| company.role.as_deref()),
         focus: inputs.company.and_then(|company| company.focus.as_deref()),
