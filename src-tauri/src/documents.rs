@@ -649,10 +649,18 @@ fn parse_skill_group(text: &str) -> SkillGroup {
         *index <= 80 && !text[..*index].contains(',') && !text[..*index].contains("http")
     });
     let (prefix, rest) = match colon {
-        Some(index) => (
-            Some(text[..=index].trim().to_owned()),
-            text[index + 1..].trim(),
-        ),
+        Some(index) => {
+            let mut end = index + 1;
+            // Keep the closing marker with a label written as `**Web:**`.
+            if text[..index]
+                .strip_prefix("**")
+                .is_some_and(|label| !label.contains("**"))
+                && text[end..].starts_with("**")
+            {
+                end += 2;
+            }
+            (Some(text[..end].trim().to_owned()), text[end..].trim())
+        }
         None => (None, text),
     };
     let items = if rest.is_empty() {

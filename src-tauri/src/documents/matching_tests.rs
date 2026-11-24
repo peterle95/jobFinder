@@ -147,3 +147,12 @@ fn ordinary_words_do_not_get_the_exact_match_exception_in_prose() {
     assert_eq!(requirements[3].evidence.len(), 1);
     assert_eq!(requirements[3].evidence[0].text, "react");
 }
+
+#[test]
+fn filtering_skills_keeps_the_bold_group_label_intact() {
+    let cv = "# Nora Linden\n\n## Skills\n\n- **Web:** React, TypeScript\n";
+    let output = compose_for_requirements(cv, &["TypeScript"]);
+    assert!(output.documents[0]
+        .content
+        .contains("- **Web:** TypeScript"));
+}
