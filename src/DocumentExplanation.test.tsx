@@ -56,6 +56,14 @@ test('a company letter without a matching CV line says so', () => {
   expect(text).not.toContain('No company description was used.');
 });
 
+test('an unnamed German excerpt still shows its source', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({
+    company: { focus: 'Wir entwickeln Software für Unternehmen.', source: 'posting_german_excerpt' },
+    coverLetter: letter('company', []),
+  })} />);
+  expect(panel().textContent).toContain('German excerpt: Wir entwickeln Software für Unternehmen. (from the posting)');
+});
+
 test('a neutral letter says no company description was used', () => {
   render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company: { ...company, focus: null, source: null }, coverLetter: letter('neutral', [requirementLine]) })} />);
   const text = panel().textContent;

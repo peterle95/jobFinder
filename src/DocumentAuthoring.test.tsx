@@ -934,12 +934,12 @@ test('an empty suggestion explains what is missing and still allows a neutral le
 test('a German excerpt is not sent until the applicant confirms it', async () => {
   const germanExcerpt = 'Wir entwickeln Software für Unternehmen.';
   preflight.mockResolvedValue({ detected: 'german', selected: 'german', english: null, german: null });
-  mockCompany([{ ...contoso, focus: '', germanSection: true, germanExcerpt }]);
+  mockCompany([{ ...contoso, name: '', focus: '', germanSection: true, germanExcerpt }]);
   render(<AuthoringDesk saved />);
   await screen.findByRole('button', { name: 'Use German excerpt' });
   await clickGenerate('Generate cover letter');
   expect(invoke).toHaveBeenCalledWith('generate_documents', { request: expect.objectContaining({
-    company: { name: contoso.name, role: contoso.role },
+    company: { role: contoso.role },
   }) });
   const confirm = screen.getByRole<HTMLButtonElement>('button', { name: 'Use German excerpt' });
   await waitFor(() => expect(confirm.disabled).toBe(false));
@@ -947,7 +947,7 @@ test('a German excerpt is not sent until the applicant confirms it', async () =>
   expect(screen.getByRole('button', { name: 'Remove German excerpt' })).toBeTruthy();
   await clickGenerate('Generate cover letter');
   expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: expect.objectContaining({
-    company: { name: contoso.name, role: contoso.role, focus: germanExcerpt, source: 'posting_german_excerpt' },
+    company: { role: contoso.role, focus: germanExcerpt, source: 'posting_german_excerpt' },
   }) });
   const language = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Document Language' });
   await waitFor(() => expect(language.disabled).toBe(false));
@@ -955,7 +955,7 @@ test('a German excerpt is not sent until the applicant confirms it', async () =>
   expect(screen.queryByRole('button', { name: 'Use German excerpt' })).toBeNull();
   await clickGenerate('Generate cover letter');
   expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: expect.objectContaining({
-    company: { name: contoso.name, role: contoso.role },
+    company: { role: contoso.role },
   }) });
 });
 

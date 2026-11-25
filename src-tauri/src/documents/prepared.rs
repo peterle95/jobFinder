@@ -11,7 +11,7 @@ mod tests {
                      ## Tie\nlang: en | slot: motivation | topics: frontend, internship\n\nLater prose.\n\n\
                      ## Closing\nlang: en | slot: closing\n\nAvailable in May.";
         let (selected, warnings) = select(
-            Some(input.as_bytes()),
+            PreparedInput::Captured(input.as_bytes()),
             super::super::DocumentLanguage::English,
             "Praktikum in the front end",
             &[],
@@ -22,15 +22,46 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Invalid (line 6)"));
     }
+
+    #[test]
+    fn rejects_nonprose_blocks_and_keeps_valid_sibling() {
+        let input = concat!(
+            "## Ordered\nlang: en | slot: motivation\n\n1. List item\n",
+            "## Indented\nlang: en | slot: motivation\n\n    code()\n",
+            "## Rule\nlang: en | slot: motivation\n\n---\n",
+            "## HTML\nlang: en | slot: motivation\n\n<div>Not prose</div>\n",
+            "## Valid\nlang: en | slot: motivation\n\nMy own prose."
+        );
+        let (selected, warnings) = select(
+            PreparedInput::Captured(input.as_bytes()),
+            DocumentLanguage::English,
+            "",
+            &[],
+            None,
+        );
+        assert_eq!(selected.motivation.unwrap().text, "My own prose.");
+        assert_eq!(warnings.len(), 4);
+        for label in [
+            "Ordered (line 1)",
+            "Indented (line 5)",
+            "Rule (line 9)",
+            "HTML (line 13)",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(label)),
+                "{warnings:?}"
+            );
+        }
+    }
 }
-use super::{matching, DocumentLanguage, Requirement};
+use super::{matching, DocumentLanguage, PreparedInput, Requirement};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Paragraph {
     pub(super) title: String,
     pub(super) line: usize,
-    slot: &'static str,
+    slot: Slot,
     #[serde(skip)]
     pub(super) text: String,
 }
@@ -41,15 +72,22 @@ pub(super) struct Selection {
     pub(super) closing: Option<Paragraph>,
 }
 
-fn metadata(line: &str) -> Option<(DocumentLanguage, bool, BTreeSet<&str>)> {
-    let (mut language, mut closing, mut topics) = (None, None, None);
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Slot {
+    Motivation,
+    Closing,
+}
+
+fn metadata(line: &str) -> Option<(DocumentLanguage, Slot, BTreeSet<&str>)> {
+    let (mut language, mut slot, mut topics) = (None, None, None);
     for field in line.split('|') {
         let (key, value) = field.split_once(':')?;
         match (key.trim(), value.trim()) {
             ("lang", "en") if language.is_none() => language = Some(DocumentLanguage::English),
             ("lang", "de") if language.is_none() => language = Some(DocumentLanguage::German),
-            ("slot", "motivation") if closing.is_none() => closing = Some(false),
-            ("slot", "closing") if closing.is_none() => closing = Some(true),
+            ("slot", "motivation") if slot.is_none() => slot = Some(Slot::Motivation),
+            ("slot", "closing") if slot.is_none() => slot = Some(Slot::Closing),
             ("topics", value) if topics.is_none() => {
                 let keys: BTreeSet<_> = value.split(',').map(str::trim).collect();
                 if !keys.iter().all(|key| matching::is_topic(key)) {
@@ -60,16 +98,42 @@ fn metadata(line: &str) -> Option<(DocumentLanguage, bool, BTreeSet<&str>)> {
             _ => return None,
         }
     }
-    Some((language?, closing?, topics.unwrap_or_default()))
+    Some((language?, slot?, topics.unwrap_or_default()))
 }
 
 fn invalid_prose_line(line: &str) -> bool {
+    if line.starts_with("    ")
+        || line
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .any(|ch| ch == '\t')
+    {
+        return true;
+    }
     let line = line.trim();
+    let after_digits = line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let ordered = after_digits.len() < line.len()
+        && after_digits
+            .strip_prefix(['.', ')'])
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    let markers: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let divider = markers.chars().next().is_some_and(|ch| {
+        matches!(ch, '-' | '=') && markers.chars().all(|item| item == ch)
+            || matches!(ch, '*' | '_')
+                && markers.len() >= 3
+                && markers.chars().all(|item| item == ch)
+    });
     line.is_empty()
-        || line.starts_with(['#', '>'])
-        || ["- ", "* ", "+ ", "```", "~~~"]
-            .iter()
-            .any(|marker| line.starts_with(marker))
+        || line.starts_with(['#', '>', '<'])
+        || ordered
+        || divider
+        || line.starts_with("```")
+        || line.starts_with("~~~")
+        || line
+            .strip_prefix(['-', '*', '+'])
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || (line.starts_with('[') && line.contains("]:"))
+        || (markers.contains('|') && markers.chars().all(|ch| matches!(ch, '|' | ':' | '-')))
         || line.split('{').skip(1).any(|part| {
             part.split_once('}').is_some_and(|(name, _)| {
                 let name = name.trim();
@@ -79,7 +143,7 @@ fn invalid_prose_line(line: &str) -> bool {
 }
 
 pub(super) fn select(
-    bytes: Option<&[u8]>,
+    input: PreparedInput<&[u8]>,
     language: DocumentLanguage,
     posting: &str,
     criteria: &[Requirement],
@@ -87,10 +151,12 @@ pub(super) fn select(
 ) -> (Selection, Vec<String>) {
     let mut warnings = Vec::new();
     let mut selection = Selection::default();
-    let Some(bytes) = bytes else {
-        return (selection, warnings);
+    let text = match input {
+        PreparedInput::NotConfigured => return (selection, warnings),
+        PreparedInput::Unavailable => None,
+        PreparedInput::Captured(bytes) => std::str::from_utf8(bytes).ok(),
     };
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let Some(text) = text else {
         warnings.push("Prepared Paragraphs could not be read as UTF-8 Markdown. Used the usual letter wording instead.".into());
         return (selection, warnings);
     };
@@ -108,18 +174,21 @@ pub(super) fn select(
         .is_none()
         .then(|| crate::company::from_posting(posting));
     let company = company.or_else(|| inferred.as_ref()?.name.as_deref());
-    let keys: BTreeSet<_> = std::iter::once(posting)
+    let body = crate::evaluation::posting_body(posting);
+    let keys: BTreeSet<_> = body
+        .iter()
+        .map(|segment| segment.text.as_str())
         .chain(criteria.iter().map(|criterion| criterion.title.as_str()))
         .flat_map(|text| matching::topic_keys(text, company))
         .collect();
-    let mut scores = [None, None];
+    let (mut motivation_score, mut closing_score) = (None, None);
     for (entry, &(index, title)) in headings.iter().enumerate() {
         let end = headings.get(entry + 1).map_or(lines.len(), |next| next.0);
         let parsed = (|| {
             let [meta, blank, body @ ..] = &lines[index + 1..end] else {
                 return None;
             };
-            let (lang, closing, topics) = metadata(meta)?;
+            let (lang, slot, topics) = metadata(meta)?;
             let start = body.iter().position(|line| !line.trim().is_empty())?;
             let end = body.iter().rposition(|line| !line.trim().is_empty())?;
             let body = &body[start..=end];
@@ -129,9 +198,9 @@ pub(super) fn select(
             {
                 return None;
             }
-            Some((lang, closing, topics, body))
+            Some((lang, slot, topics, body))
         })();
-        let Some((lang, closing, topics, body)) = parsed else {
+        let Some((lang, slot, topics, body)) = parsed else {
             warnings.push(format!(
                 "Skipped Prepared Paragraph {title} (line {}): invalid metadata or prose.",
                 index + 1
@@ -142,20 +211,18 @@ pub(super) fn select(
             continue;
         }
         let score = topics.iter().filter(|topic| keys.contains(**topic)).count();
-        let previous = &mut scores[usize::from(closing)];
+        let (target, previous) = match slot {
+            Slot::Motivation => (&mut selection.motivation, &mut motivation_score),
+            Slot::Closing => (&mut selection.closing, &mut closing_score),
+        };
         if (!topics.is_empty() && score == 0) || previous.is_some_and(|best| best >= score) {
             continue;
         }
         *previous = Some(score);
-        let slot = if closing {
-            &mut selection.closing
-        } else {
-            &mut selection.motivation
-        };
-        *slot = Some(Paragraph {
+        *target = Some(Paragraph {
             title: title.into(),
             line: index + 1,
-            slot: if closing { "closing" } else { "motivation" },
+            slot,
             text: body.join("\n").trim_end_matches('\r').to_owned(),
         });
     }

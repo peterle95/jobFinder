@@ -230,7 +230,9 @@ fn run(pair: Pair) {
                     bytes,
                     language,
                     false,
-                    full.then_some(pair.prepared.as_bytes()),
+                    crate::sources::PreparedInput::from_snapshot(
+                        full.then_some(pair.prepared.as_bytes()),
+                    ),
                 )
             });
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -778,12 +780,25 @@ fn score_letter(
         let sources = &output.letter.as_ref().unwrap().prepared_paragraphs;
         let body = body.unwrap_or_default().join("\n");
         if sources.len() != prepared.len() {
-            fail(FULL_CHECK, format!("expected {} prepared sources, found {}", prepared.len(), sources.len()));
+            fail(
+                FULL_CHECK,
+                format!(
+                    "expected {} prepared sources, found {}",
+                    prepared.len(),
+                    sources.len()
+                ),
+            );
         }
         for (id, paragraph) in prepared {
-            let matches = sources.iter().filter(|entry| entry.title == *id && entry.text == *paragraph).count();
+            let matches = sources
+                .iter()
+                .filter(|entry| entry.title == *id && entry.text == *paragraph)
+                .count();
             if matches != 1 || body.matches(*paragraph).count() != 1 {
-                fail(FULL_CHECK, format!("{id:?} must appear verbatim once with provenance"));
+                fail(
+                    FULL_CHECK,
+                    format!("{id:?} must appear verbatim once with provenance"),
+                );
             }
         }
     }

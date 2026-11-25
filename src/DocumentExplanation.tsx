@@ -64,11 +64,11 @@ function sourceLabel(company: Company) {
 
 function CompanyFacts({ company }: { company: Company }) {
   const source = sourceLabel(company);
-  if (!company.name && !company.role) return null;
+  if (!company.name && !company.role && !company.focus) return null;
   return <><h5>Company details</h5><ul>
     {company.name && <li>Company: {company.name}</li>}
     {company.role && <li>Role: {company.role}</li>}
-    {company.focus && <li>What the company does: {company.focus}{source && <span className="helper"> ({source})</span>}</li>}
+    {company.focus && <li>{company.source === 'posting_german_excerpt' ? 'German excerpt:' : 'What the company does:'} {company.focus}{source && <span className="helper"> ({source})</span>}</li>}
   </ul></>;
 }
 

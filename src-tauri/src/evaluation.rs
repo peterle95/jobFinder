@@ -341,6 +341,15 @@ fn split_sentences(line: &str) -> Vec<&str> {
 }
 
 pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
+    posting_segments(posting, false)
+}
+
+/// Body segments for wording selection, without the title or section labels.
+pub(crate) fn posting_body(posting: &str) -> Vec<CandidateRequirement> {
+    posting_segments(posting, true)
+}
+
+fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement> {
     fn unbullet(line: &str) -> &str {
         line.trim_start_matches(['-', '*', '•']).trim()
     }
@@ -353,7 +362,13 @@ pub fn requirements(posting: &str) -> Vec<CandidateRequirement> {
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let opening: Vec<_> = lines.clone().take(3).collect();
-    for line in lines.skip(filter::opening_metadata_len(&opening)) {
+    let metadata = filter::opening_metadata_len(&opening);
+    let start = if body_only && metadata == 0 {
+        crate::company::posting_title_lines(&opening)
+    } else {
+        metadata
+    };
+    for line in lines.skip(start) {
         let line = unbullet(line);
         // Pasted ads often put the first qualification on the heading's line.
         let line = if let Some((label, rest)) = filter::split_heading(line) {

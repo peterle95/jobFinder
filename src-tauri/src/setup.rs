@@ -243,26 +243,41 @@ fn normalize(
         ));
     }
     let mut normalized = config.clone();
-    normalized.prepared_paragraphs_path = config.prepared_paragraphs_path.as_deref()
-        .map(str::trim).filter(|value| !value.is_empty()).map(|value| {
+    normalized.prepared_paragraphs_path = config
+        .prepared_paragraphs_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
             let path = Path::new(value);
             if !path.is_absolute()
-                || path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
                 || !path_within(path, &repository)
-                || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             {
-                return Err(config_error("invalid", "Choose an absolute Prepared Paragraphs Markdown path inside the vault."));
+                return Err(config_error(
+                    "invalid",
+                    "Choose an absolute Prepared Paragraphs Markdown path inside the vault.",
+                ));
             }
             if saving {
                 if let Ok(resolved) = source_file(value) {
                     if !path_within(&resolved, &repository) {
-                        return Err(config_error("invalid", "Prepared Paragraphs must stay inside the vault."));
+                        return Err(config_error(
+                            "invalid",
+                            "Prepared Paragraphs must stay inside the vault.",
+                        ));
                     }
                     return Ok(display_path(&resolved));
                 }
             }
             Ok(value.to_owned())
-        }).transpose()?;
+        })
+        .transpose()?;
     for path in [
         &mut normalized.english_primary_cv_path,
         &mut normalized.german_primary_cv_path,

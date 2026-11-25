@@ -6,6 +6,7 @@
 //! adds fixed sentence patterns and the user-confirmed company details
 //! (ADR 0011).
 
+use crate::sources::PreparedInput;
 use crate::storage::{GeneratedDocumentInput, StorageError};
 use chrono::NaiveDate;
 use serde::Serialize;
@@ -13,8 +14,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod letter;
-mod prepared;
 mod matching;
+mod prepared;
 #[cfg(test)]
 mod scorecard;
 mod technologies;
@@ -150,7 +151,14 @@ pub(crate) fn compose_for_language(
     language: DocumentLanguage,
     legacy: bool,
 ) -> Result<Output, StorageError> {
-    compose_with_prepared(request, path, bytes, language, legacy, None)
+    compose_with_prepared(
+        request,
+        path,
+        bytes,
+        language,
+        legacy,
+        PreparedInput::NotConfigured,
+    )
 }
 
 pub(crate) fn compose_with_prepared(
@@ -159,7 +167,7 @@ pub(crate) fn compose_with_prepared(
     bytes: &[u8],
     language: DocumentLanguage,
     legacy: bool,
-    prepared_bytes: Option<&[u8]>,
+    prepared_input: PreparedInput<&[u8]>,
 ) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
@@ -212,7 +220,15 @@ pub(crate) fn compose_with_prepared(
             "cover_letter" => {
                 let letter_requirements = direct_letter.as_deref().unwrap_or(&requirements);
                 let (prepared, warnings) = prepared::select(
-                    prepared_bytes, language, request.posting, letter_requirements, request.company,
+                    prepared_input,
+                    language,
+                    request.posting,
+                    if request.report.is_some() {
+                        &requirements
+                    } else {
+                        &[]
+                    },
+                    request.company,
                 );
                 let parts = letter::compose(
                     &cv,
@@ -2142,6 +2158,75 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
+    fn oversized_prepared_motivation_preserves_availability_and_evidence() {
+        let cv = "# Alex Example\n\n## Profile\n\nProfile fallback.\n\n## Experience\n\n### Developer - Acme\n\n- Built Rust tools.";
+        let input = format!("## Motivation\nlang: en | slot: motivation\n\n{}\n\n## Availability\nlang: en | slot: closing\n\nAvailable in June.", "Excess wording. ".repeat(210).trim());
+        let request = Request {
+            posting: "Requirements:\n- Rust",
+            report: None,
+            snapshots: &[],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose_with_prepared(
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::Captured(input.as_bytes()),
+        )
+        .unwrap();
+        let content = &output.documents[0].content;
+        assert!(content.contains("Profile fallback."));
+        assert!(content.contains("Available in June."));
+        assert!(content.contains("built Rust tools."));
+        assert!(!content.contains("Excess wording."));
+    }
+
+    #[test]
+    fn prepared_topics_ignore_title_and_headings_in_both_origins() {
+        let cv = "# Alex Example\n\n## Experience\n\n### Developer - Acme\n\n- Built Rust tools.";
+        let report = json!({"criteria": [{"title": "Rust", "weight": 3, "status": "meets"}]});
+        let input = "## Title only\nlang: en | slot: motivation | topics: frontend\n\nDo not use title wording.\n\n\
+                     ## Heading only\nlang: en | slot: motivation | topics: internship\n\nDo not use heading wording.\n\n\
+                     ## Fallback\nlang: en | slot: motivation\n\nUse the untagged paragraph.";
+        for report in [None, Some(&report)] {
+            let request = Request {
+                posting: "Frontend Developer at Acme\n\n## Internship\nGeneral information.\n\nRequirements:\n- Rust",
+                report,
+                snapshots: &[],
+                kinds: &["cover_letter".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            };
+            let output = compose_with_prepared(
+                &request,
+                "cv.md",
+                cv.as_bytes(),
+                DocumentLanguage::English,
+                false,
+                PreparedInput::Captured(input.as_bytes()),
+            )
+            .unwrap();
+            assert!(output.documents[0]
+                .content
+                .contains("Use the untagged paragraph."));
+        }
+    }
+
+    #[test]
     fn english_prepared_paragraphs_match_saved_criteria_without_counting_company_or_status() {
         let cv = "# Alex Example\n\n## Profile\n\nSystems developer.\n\n## Skills\n\n- Rust\n";
         let report = serde_json::json!({"criteria": [
@@ -2166,8 +2251,14 @@ Frontend developer with experience building React and TypeScript applications.
             source_url: None,
         };
         let output = compose_with_prepared(
-            &request, "cv.md", cv.as_bytes(), DocumentLanguage::English, false, Some(input.as_bytes()),
-        ).unwrap();
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::Captured(input.as_bytes()),
+        )
+        .unwrap();
         let letter = &output.documents[0].content;
         assert!(letter.contains("\n\nUse this  unchanged.\n\n"));
         assert!(!letter.contains("Do not use this."));

@@ -212,7 +212,7 @@ async fn create_evaluation(
     let result = backend
         .create(storage::CreateEvaluationRequest {
             posting,
-            prepared_paragraphs: sources::prepared_paragraphs(&config),
+            prepared_paragraphs: sources::prepared_paragraphs(&config).into_snapshot(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
         })
         .await;
@@ -268,7 +268,7 @@ async fn start_evaluation(
     let created = backend
         .create(storage::CreateEvaluationRequest {
             posting: posting.clone(),
-            prepared_paragraphs: sources::prepared_paragraphs(&config),
+            prepared_paragraphs: sources::prepared_paragraphs(&config).into_snapshot(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
         })
         .await;

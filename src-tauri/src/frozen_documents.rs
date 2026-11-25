@@ -335,7 +335,7 @@ pub(crate) async fn execute(
         ),
     };
     // The opt-in posting excerpt belongs to the built-in German letter only.
-    let ordinary_company = company
+    let company_without_excerpt = company
         .filter(|company| {
             generator == Generator::OpenCode
                 && company.source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE)
@@ -352,20 +352,23 @@ pub(crate) async fn execute(
         report,
         snapshots: &snapshots,
         kinds,
-        company: ordinary_company.as_ref().or(company),
+        company: company_without_excerpt.as_ref().or(company),
         started,
     };
     let produced = match generator {
         Generator::Algorithm => {
             let current;
             let prepared = if !kinds.iter().any(|kind| kind == "cover_letter") {
-                None
+                sources::PreparedInput::NotConfigured
             } else {
                 match &origin {
-                    Origin::Evaluation { prepared_paragraphs, .. } => *prepared_paragraphs,
+                    Origin::Evaluation {
+                        prepared_paragraphs,
+                        ..
+                    } => sources::PreparedInput::from_snapshot(*prepared_paragraphs),
                     Origin::Direct { .. } => {
                         current = sources::prepared_paragraphs(config);
-                        current.as_deref()
+                        current.as_bytes()
                     }
                 }
             };
@@ -494,7 +497,7 @@ fn algorithm_attempt(
     inputs: &Inputs<'_>,
     short_form: bool,
     requested_language: Option<DocumentLanguage>,
-    prepared: Option<&[u8]>,
+    prepared: sources::PreparedInput<&[u8]>,
 ) -> Produced {
     let request = documents::Request {
         posting: inputs.posting,
@@ -537,11 +540,13 @@ fn algorithm_attempt(
         };
         let legacy = config.uses_legacy_primary_cv() && language == English;
         match prepared {
-            Some(bytes_for_letter) => documents::compose_with_prepared(
-                &request, path, bytes, language, legacy, Some(bytes_for_letter),
-            ),
-            None if legacy => documents::compose(&request),
-            None => documents::compose_for_language(&request, path, bytes, language, false),
+            sources::PreparedInput::NotConfigured if legacy => documents::compose(&request),
+            sources::PreparedInput::NotConfigured => {
+                documents::compose_for_language(&request, path, bytes, language, false)
+            }
+            _ => {
+                documents::compose_with_prepared(&request, path, bytes, language, legacy, prepared)
+            }
         }
     })();
     let (documents, prompt, failure) = match output {
