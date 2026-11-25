@@ -94,9 +94,9 @@ pub struct GenerateDocumentsRequest {
 pub struct CompanyContext {
     pub name: Option<String>,
     pub role: Option<String>,
-    /// Completes "{name} ..." in the cover letter.
+    /// Completes "{name} ..." or carries a confirmed German posting excerpt.
     pub focus: Option<String>,
-    /// Where the focus came from: `posting`, `website` or `user`.
+    /// Where the focus came from: `posting`, `website`, `user` or `posting_german_excerpt`.
     pub source: Option<String>,
     pub source_url: Option<String>,
 }
@@ -123,13 +123,17 @@ pub fn validate_company_context(
     let invalid = || error("invalid", INVALID_MESSAGE);
     let name = clean(&company.name);
     let role = clean(&company.role);
+    let source = clean(&company.source);
+    let german_excerpt = source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE);
     let focus = clean(&company.focus).map(|focus| {
+        if german_excerpt {
+            return focus;
+        }
         focus
             .strip_suffix('.')
             .map(|stripped| stripped.trim_end().to_string())
             .unwrap_or(focus)
     });
-    let source = clean(&company.source);
     let source_url = clean(&company.source_url);
     if name
         .as_deref()
@@ -137,13 +141,21 @@ pub fn validate_company_context(
         || role
             .as_deref()
             .is_some_and(|role| !crate::company::plain_value(role, crate::company::ROLE_MAX))
-        || focus
-            .as_deref()
-            .is_some_and(|focus| focus.is_empty() || !crate::company::plain_focus(focus))
+        || focus.as_deref().is_some_and(|focus| {
+            if german_excerpt {
+                !crate::company::german_excerpt_value(focus)
+            } else {
+                focus.is_empty() || !crate::company::plain_focus(focus)
+            }
+        })
+        || (german_excerpt && focus.is_none())
         || (focus.is_some() && name.is_none())
-        || source
-            .as_deref()
-            .is_some_and(|source| !matches!(source, "posting" | "website" | "user"))
+        || source.as_deref().is_some_and(|source| {
+            !matches!(
+                source,
+                "posting" | "website" | "user" | crate::company::GERMAN_EXCERPT_SOURCE
+            )
+        })
         || source_url.as_deref().is_some_and(|url| {
             source.as_deref() != Some("website")
                 || !crate::company::plain_value(url, SOURCE_URL_MAX)

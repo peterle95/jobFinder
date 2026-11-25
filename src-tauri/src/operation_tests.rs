@@ -3568,6 +3568,27 @@ fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
     assert!(letter.contains("\n\nIch kann  im Juni anfangen.\n\n"));
     assert!(!letter.contains("Available in June."));
     assert_eq!(generated["explanation"]["coverLetter"]["preparedParagraphs"][0]["title"], "Deutsch");
+    let excerpt = "Kieselwerk Energie entwickelt Software für kommunale Energieteams.";
+    assert!(!letter.contains(excerpt));
+    request["request"]["kinds"] = json!(["cover_letter"]);
+    let generate_letter = |request: Value| {
+        fixture.call("generate_documents_direct", request).unwrap()["documents"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    request["request"]["company"]["name"] = json!("Kieselwerk Energie");
+    request["request"]["company"]["focus"] = json!(excerpt);
+    request["request"]["company"]["source"] = json!("posting_german_excerpt");
+    assert!(generate_letter(request.clone())
+        .contains(&format!("In Ihrer Stellenanzeige heißt es: „{excerpt}“")));
+    request["request"]["company"]["focus"] = json!("Wir entwickeln Software für die Logistik.");
+    assert!(!generate_letter(request.clone()).contains("für die Logistik"));
+    request["request"]["company"] = json!({
+        "name": "Acme", "focus": "entwickelt Software für kommunale Energieteams", "source": "user"
+    });
+    assert!(generate_letter(request.clone())
+        .contains("Acme entwickelt Software für kommunale Energieteams."));
     request["request"]["kinds"] = json!(["cv"]);
     request["request"]["documentLanguage"] = json!("english");
     let generated = fixture.call("generate_documents_direct", request).unwrap();
@@ -3636,6 +3657,8 @@ fn postgres_german_generation_and_replace_use_only_the_matching_frozen_cv() {
 
     let mut start = submit();
     start["paths"] = json!([other, de, en]);
+    let excerpt = "Wir entwickeln Software für Unternehmen.";
+    start["posting"] = json!(format!("Requirements:\nRust systems experience\n\nÜber uns:\n{excerpt}"));
     let evaluation = fixture.call("start_evaluation", start).unwrap();
     assert_eq!(evaluation["lifecycle"], "accepted");
     let frozen_paths: Vec<_> = evaluation["snapshots"]
@@ -3662,8 +3685,14 @@ fn postgres_german_generation_and_replace_use_only_the_matching_frozen_cv() {
     assert!(letter.starts_with("Nora Linden\n\n"));
     assert!(letter.contains("Sehr geehrte Damen und Herren,"));
     assert!(!letter.contains("Unfrozen edit"));
+    assert!(!letter.contains(excerpt));
     letter_request["request"]["replaceExisting"] = json!(true);
-    assert_eq!(generate_content(&fixture, letter_request), letter);
+    assert_eq!(generate_content(&fixture, letter_request.clone()), letter);
+    letter_request["request"]["company"] = json!({
+        "name": "Acme", "focus": excerpt, "source": "posting_german_excerpt"
+    });
+    assert!(generate_content(&fixture, letter_request)
+        .contains(&format!("In Ihrer Stellenanzeige heißt es: „{excerpt}“")));
     request["request"]["replaceExisting"] = json!(true);
     assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
     std::fs::remove_file(&de).unwrap();

@@ -352,6 +352,45 @@ pub(crate) fn posting_language(text: &str) -> Option<DocumentLanguage> {
     }
 }
 
+/// Short phrases need less text than a whole posting, but still need two
+/// distinct German function words or common company-description verbs,
+/// and no uniquely English function words.
+pub(crate) fn has_german_wording(text: &str) -> bool {
+    if posting_language(text) == Some(DocumentLanguage::German) {
+        return true;
+    }
+    let words: BTreeSet<_> = text
+        .split(|ch: char| !ch.is_alphabetic())
+        .map(|word| {
+            word.to_lowercase()
+                .replace('ä', "a")
+                .replace('ö', "o")
+                .replace('ü', "u")
+        })
+        .collect();
+    !words.iter().any(|word| {
+        ENGLISH_STOPWORDS.contains(&word.as_str()) && !GERMAN_STOPWORDS.contains(&word.as_str())
+    }) && words
+        .iter()
+        .filter(|word| {
+            let word = word.as_str();
+            !ENGLISH_STOPWORDS.contains(&word)
+                && (GERMAN_STOPWORDS.contains(&word)
+                    || matches!(
+                        word,
+                        "entwickelt"
+                            | "entwickeln"
+                            | "bietet"
+                            | "bieten"
+                            | "unterstutzt"
+                            | "unterstutzen"
+                    ))
+        })
+        .take(2)
+        .count()
+        == 2
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Language {
     English,

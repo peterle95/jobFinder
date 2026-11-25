@@ -334,12 +334,25 @@ pub(crate) async fn execute(
             "jobfinder-direct-documents-",
         ),
     };
+    // The opt-in posting excerpt belongs to the built-in German letter only.
+    let ordinary_company = company
+        .filter(|company| {
+            generator == Generator::OpenCode
+                && company.source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE)
+        })
+        .map(|company| storage::CompanyContext {
+            name: company.name.clone(),
+            role: company.role.clone(),
+            focus: None,
+            source: None,
+            source_url: None,
+        });
     let inputs = Inputs {
         posting,
         report,
         snapshots: &snapshots,
         kinds,
-        company,
+        company: ordinary_company.as_ref().or(company),
         started,
     };
     let produced = match generator {

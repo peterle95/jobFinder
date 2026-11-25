@@ -1,8 +1,7 @@
 //! Company details suggested from a job posting for the built-in cover letter.
 //!
-//! Fixed, English-only rules; no model and no network. The suggestion only
-//! prefills fields the user edits and confirms before generating. Nothing here
-//! is stored.
+//! Fixed rules; no model and no network. English phrases can prefill fields;
+//! German excerpts are offered separately for explicit confirmation.
 
 use crate::documents::{language, Language};
 use crate::evaluation::{
@@ -63,9 +62,10 @@ pub struct Suggestion {
     /// The first two sentences of the company section, for display beside an
     /// empty phrase field.
     pub source_text: Option<String>,
-    /// The company section reads as German, which the English-only letter
-    /// patterns cannot use.
+    /// The company section reads as German.
     pub german_section: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub german_excerpt: Option<String>,
     /// Hosts of links in the posting that the website lookup may offer.
     pub website_candidates: Vec<String>,
 }
@@ -148,14 +148,34 @@ pub fn from_posting(posting: &str) -> Suggestion {
             SOURCE_TEXT_MAX,
         )
     });
+    let german_excerpt = section
+        .first()
+        .filter(|(heading, sentence)| {
+            company_heading(heading)
+                && german_excerpt_value(sentence)
+                && posting.contains(sentence.as_str())
+                && crate::documents::has_german_wording(sentence)
+        })
+        .map(|(_, sentence)| sentence.clone());
     Suggestion {
         name,
         role,
         focus,
         source_text,
         german_section,
+        german_excerpt,
         website_candidates: crate::company_site::website_candidates(posting),
     }
+}
+
+pub(crate) const GERMAN_EXCERPT_SOURCE: &str = "posting_german_excerpt";
+
+pub(crate) fn german_excerpt_value(text: &str) -> bool {
+    plain_value(text, FOCUS_MAX)
+        && text.starts_with(char::is_uppercase)
+        && text.ends_with(['.', '!'])
+        && !text.to_lowercase().contains("http")
+        && !text.to_lowercase().contains("www.")
 }
 
 /// A single-line value safe to insert into Markdown and an agent prompt.
@@ -609,6 +629,7 @@ mod tests {
                         .into()
                 ),
                 german_section: false,
+                german_excerpt: None,
                 website_candidates: vec![],
             }
         );
@@ -724,12 +745,37 @@ mod tests {
         let suggestion = suggest(posting);
         assert!(suggestion.german_section);
         assert_eq!(suggestion.focus, None);
+        assert_eq!(
+            serde_json::to_value(&suggestion).unwrap()["germanExcerpt"],
+            "Wir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik."
+        );
         assert_eq!(suggestion.name, None);
         assert_eq!(suggestion.role.as_deref(), Some("Softwareentwickler"));
         assert!(suggestion
             .source_text
             .as_deref()
             .is_some_and(|text| text.starts_with("Wir sind ein")));
+    }
+
+    #[test]
+    fn german_excerpt_requires_a_recognized_section_and_german_wording() {
+        let excerpt =
+            |posting| serde_json::to_value(suggest(posting)).unwrap()["germanExcerpt"].clone();
+        assert_eq!(
+            excerpt("Entwicklerin\n\nÜber uns:\nWir entwickeln Software für Unternehmen."),
+            "Wir entwickeln Software für Unternehmen."
+        );
+        assert_eq!(
+            excerpt("Entwicklerin\n\nÜber uns:\nKieselwerk Energie entwickelt Software für kommunale Energieteams."),
+            "Kieselwerk Energie entwickelt Software für kommunale Energieteams."
+        );
+        for posting in [
+            "Entwicklerin\n\nAnforderungen:\nWir entwickeln Software für Unternehmen.",
+            "Entwicklerin\n\nÜber uns:\nWe build software for our customers.",
+            "Entwicklerin\n\nÜber uns:\nDigital Tools.",
+        ] {
+            assert!(excerpt(posting).is_null(), "{posting}");
+        }
     }
 
     #[test]

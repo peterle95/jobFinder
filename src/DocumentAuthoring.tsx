@@ -43,11 +43,11 @@ const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover lette
 // Company details the user confirms for one cover letter (ADR 0011). They live
 // only in this hook and in the generation request; native validation is authoritative.
 type CompanyField = 'name' | 'role' | 'focus';
-type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean; websiteCandidates: string[] };
+type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean; germanExcerpt: string; websiteCandidates: string[] };
 // What one website lookup returned; it is used once, for this authoring context only.
 type WebsiteResult = { focus: string; sourceText: string; sourceUrl: string; host: string };
-type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion; website: string; websiteResult?: WebsiteResult; websiteMessage?: string };
-type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'website' | 'user'; sourceUrl?: string };
+type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion; confirmedExcerpt?: string; website: string; websiteResult?: WebsiteResult; websiteMessage?: string };
+type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'posting_german_excerpt' | 'website' | 'user'; sourceUrl?: string };
 const companyFields: CompanyField[] = ['name', 'role', 'focus'];
 const emptyCompany: CompanyDetails = { values: { name: '', role: '', focus: '' }, edited: [], website: '' };
 const companyLimits: Record<CompanyField, number> = { name: 120, role: 120, focus: 200 };
@@ -63,7 +63,7 @@ const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 function parseSuggestion(value: unknown): CompanySuggestion {
   const record: Record<string, unknown> = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const candidates = Array.isArray(record.websiteCandidates) ? record.websiteCandidates.map(text).filter(Boolean) : [];
-  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true, websiteCandidates: candidates };
+  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true, germanExcerpt: text(record.germanExcerpt), websiteCandidates: candidates };
 }
 // The host the lookup button names. Native validation decides whether it may be fetched.
 function websiteHost(value: string) {
@@ -198,15 +198,22 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const setReplaceKinds = (kinds: DocumentKind[]) => setReplacements(previous => ({ ...previous, [contextKey]: kinds }));
   const company = companies[contextKey] ?? emptyCompany;
   const companyName = normalised('name', company.values.name);
-  const companyFocus = companyName ? normalised('focus', company.values.focus) : '';
+  const germanLetter = generator === 'algorithm' && language === 'german';
+  const germanExcerpt = germanLetter ? company.suggestion?.germanExcerpt : undefined;
+  const confirmedExcerpt = germanExcerpt && company.confirmedExcerpt === germanExcerpt ? germanExcerpt : undefined;
+  const focusValue = germanLetter && !company.edited.includes('focus') ? '' : company.values.focus;
+  const companyFocus = companyName ? normalised('focus', focusValue) : '';
   // The phrase field is disabled without a company name, so it is neither checked nor sent then.
-  const companyProblems = companyFields.filter(field => (field !== 'focus' || companyName) && !companyValueValid(field, normalised(field, company.values[field])));
+  const companyProblems = companyFields.filter(field => (field !== 'focus' || companyName && !confirmedExcerpt) && !companyValueValid(field, normalised(field, field === 'focus' ? focusValue : company.values[field])));
   const companyPayload = (): CompanyPayload | undefined => {
     const role = normalised('role', company.values.role);
     const payload: CompanyPayload = {};
     if (companyName) payload.name = companyName;
     if (role) payload.role = role;
-    if (companyFocus) {
+    if (companyName && confirmedExcerpt) {
+      payload.focus = confirmedExcerpt;
+      payload.source = 'posting_german_excerpt';
+    } else if (companyFocus) {
       payload.focus = companyFocus;
       const site = company.websiteResult;
       if (site?.focus && companyFocus === normalised('focus', site.focus)) {
@@ -219,7 +226,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const updateCompany = (key: string, update: (current: CompanyDetails) => CompanyDetails) =>
     setCompanies(previous => ({ ...previous, [key]: update(previous[key] ?? emptyCompany) }));
   const setCompanyField = (field: CompanyField, value: string) => updateCompany(contextKey, current =>
-    ({ ...current, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] }));
+    ({ ...current, confirmedExcerpt: field === 'role' ? current.confirmedExcerpt : undefined, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] }));
   const website = company.website;
   const host = websiteHost(website);
 
@@ -238,7 +245,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       const current = previous[key] ?? emptyCompany;
       const values = { ...current.values };
       companyFields.forEach(field => { if (!current.edited.includes(field) && suggestion[field]) values[field] = suggestion[field]; });
-      return { ...previous, [key]: { ...current, values, suggestion } };
+      const confirmedExcerpt = values.name === current.values.name && suggestion.germanExcerpt === current.confirmedExcerpt ? current.confirmedExcerpt : undefined;
+      return { ...previous, [key]: { ...current, values, suggestion, confirmedExcerpt } };
     });
   }
   const suggestForSavedEvaluation = useEffectEvent(() => void suggestCompany());
@@ -398,6 +406,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       }
     } finally {
       if (!keepLanguage && requested === 'algorithm') setLanguageChoice(current => current?.key === languageKey ? undefined : current);
+      if (!keepLanguage && confirmed?.source === 'posting_german_excerpt' && isResetVersionCurrent()) {
+        updateCompany(contextKey, current => ({ ...current, confirmedExcerpt: undefined }));
+      }
       finish(request);
     }
   }
@@ -490,20 +501,27 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       aria-describedby={describedBy(companyProblems.includes('role') && `${companyId}-role-error`, germanRole && `${companyId}-role-german`)} onChange={event => setCompanyField('role', event.target.value)} /></label>
     {companyProblems.includes('role') && <p className="field-error" id={`${companyId}-role-error`}>{companyErrors.role}</p>}
     {germanRole && <p className="helper" id={`${companyId}-role-german`}>{germanHint}</p>}
-    <label className="company-focus"><span>{companyName || 'Company'} …</span><input aria-label="What the company does" value={company.values.focus}
+    <label className="company-focus"><span>{companyName || 'Company'} …</span><input aria-label="What the company does" value={focusValue}
       disabled={workBusy || !companyName} aria-invalid={companyProblems.includes('focus')}
       aria-describedby={describedBy(!companyName ? `${companyId}-focus-hint` : companyProblems.includes('focus') && `${companyId}-focus-error`, germanFocus && `${companyId}-focus-german`)}
       onChange={event => setCompanyField('focus', event.target.value)} /></label>
     {!companyName && <p className="helper" id={`${companyId}-focus-hint`}>Enter the company name first; the letter completes the sentence “Company …”.</p>}
     {companyProblems.includes('focus') && <p className="field-error" id={`${companyId}-focus-error`}>{companyErrors.focus}</p>}
     {germanFocus && <p className="helper" id={`${companyId}-focus-german`}>{germanHint}</p>}
-    {companyName && companyFocus && !companyInvalid && <p className="helper company-preview">{generator === 'algorithm' && language === 'german' ? 'Company Description:' : 'The letter will say:'} {companyName} {companyFocus}.</p>}
-    {!companyFocus && (suggestion?.sourceText
+    {!confirmedExcerpt && companyName && companyFocus && !companyInvalid && <p className="helper company-preview">{germanLetter ? 'Company Description:' : 'The letter will say:'} {companyName} {companyFocus}.</p>}
+    {germanExcerpt && <div className="company-source">
+      <p className="helper">German excerpt from the posting:</p><blockquote>{germanExcerpt}</blockquote>
+      <button type="button" disabled={!companyName || workBusy} onClick={() => updateCompany(contextKey, current => ({
+        ...current, confirmedExcerpt: confirmedExcerpt ? undefined : germanExcerpt,
+      }))}>{confirmedExcerpt ? 'Remove German excerpt' : 'Use German excerpt'}</button>
+    </div>}
+    {germanLetter && suggestion && !germanExcerpt && !companyFocus && <p className="helper">No German company excerpt was found. Type a German description or leave it blank.</p>}
+    {!germanLetter && !companyFocus && (suggestion?.sourceText
       ? <div className="company-source"><p className="helper">From the posting:</p><blockquote>{suggestion.sourceText}</blockquote></div>
       : suggestion && <p className="helper">{noCompanyDescription}</p>)}
-    {websiteResult?.sourceText && <div className="company-source"><p className="helper">From {websiteResult.host}:</p><blockquote>{websiteResult.sourceText}</blockquote></div>}
+    {!germanLetter && websiteResult?.sourceText && <div className="company-source"><p className="helper">From {websiteResult.host}:</p><blockquote>{websiteResult.sourceText}</blockquote></div>}
     <div className="actions"><button type="button" onClick={() => void suggestCompany(true)} disabled={!availability.desktop || !posting.trim() || workBusy}>Fill from posting</button></div>
-    <div className="company-website">
+    {!germanLetter && <div className="company-website">
       <label>Company website<input value={website} disabled={workBusy} inputMode="url" placeholder="https://example.com"
         aria-describedby={host ? `${companyId}-website-hint` : undefined} onChange={event => updateCompany(contextKey, current => ({ ...current, website: event.target.value }))} /></label>
       {candidates.length > 0 && <div className="company-candidates" role="group" aria-label="Links in the posting"><span className="helper">Links in the posting:</span>
@@ -516,7 +534,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       </div>
       {lookingUp && <p className="helper" role="status">Requesting the public page at {host}...</p>}
       {company.websiteMessage && <p className="field-error" role="alert">{company.websiteMessage}</p>}
-    </div>
+    </div>}
   </fieldset>;
   const workspace = <section className={`generated-documents${origin === 'direct' ? ' direct-documents' : ''}`} aria-label={origin === 'saved' ? 'Generated documents' : 'Tailored documents'}>
     <h3>{origin === 'saved' ? 'Generated documents' : 'Tailor a CV / cover letter — no evaluation needed'}</h3>

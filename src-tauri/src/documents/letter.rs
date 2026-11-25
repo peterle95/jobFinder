@@ -70,6 +70,7 @@ pub(super) enum TemplateId {
     CompanyOpening,
     NeutralOpening,
     CompanyDescription,
+    CompanyExcerpt,
     CurrentJob,
     CompletedDegree { uses_an: bool },
     Technologies,
@@ -98,6 +99,7 @@ impl TemplateId {
             Self::CompanyOpening => "I am applying for a position at {}.",
             Self::NeutralOpening => "I am applying for the advertised position.",
             Self::CompanyDescription => "{} {}.",
+            Self::CompanyExcerpt => unreachable!("only German letters offer posting excerpts"),
             Self::CurrentJob => "I currently work as {} at {}.",
             Self::CompletedDegree { uses_an: true } => "I completed an {} at {}.",
             Self::CompletedDegree { .. } => "I completed a {} at {}.",
@@ -129,6 +131,7 @@ impl TemplateId {
             Self::CompanyOpening => "ich bewerbe mich bei {} um die ausgeschriebene Stelle.",
             Self::NeutralOpening => "ich bewerbe mich um die ausgeschriebene Stelle.",
             Self::CompanyDescription => "{} {}.",
+            Self::CompanyExcerpt => "In Ihrer Stellenanzeige heißt es: „{}“",
             Self::CurrentJob => "Meine aktuelle Tätigkeit: {} ({}).",
             Self::CompletedDegree { .. } => "Mein höchster Studienabschluss: {} ({}).",
             Self::Technologies => "In meinem Lebenslauf finden Sie {}.",
@@ -375,14 +378,26 @@ pub(super) fn compose(
         (None, Some(company)) => template(CompanyOpening, vec![company_slot(company)]),
         (None, None) => template(NeutralOpening, vec![]),
     }];
-    if let Some((company, focus)) =
-        company.zip(present(request.focus).filter(|focus| !german || german_description(focus)))
-    {
-        let focus = focus.strip_suffix('.').unwrap_or(focus);
-        opening.push(template(
-            CompanyDescription,
-            vec![company_slot(company), Slot::Description(focus.into())],
-        ));
+    if let Some((company, focus)) = company.zip(present(request.focus)) {
+        if request.source == Some(crate::company::GERMAN_EXCERPT_SOURCE) {
+            if german
+                && crate::company::from_posting(request.posting)
+                    .german_excerpt
+                    .as_deref()
+                    == Some(focus)
+            {
+                opening.push(template(
+                    CompanyExcerpt,
+                    vec![Slot::Description(focus.into())],
+                ));
+            }
+        } else if !german || german_description(focus) {
+            let focus = focus.strip_suffix('.').unwrap_or(focus);
+            opening.push(template(
+                CompanyDescription,
+                vec![company_slot(company), Slot::Description(focus.into())],
+            ));
+        }
     }
     if let Some((role, marker)) = facts::current_job(cv, german) {
         opening.push(Template {
@@ -462,7 +477,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 fn german_description(focus: &str) -> bool {
     // Check the confirmed phrase itself: a German posting does not tell us
     // the language of user edits or text suggested from a website.
-    posting_language(focus) == Some(DocumentLanguage::German)
+    has_german_wording(focus)
         && !matches!(
             focus
                 .split(|ch: char| !ch.is_alphabetic())

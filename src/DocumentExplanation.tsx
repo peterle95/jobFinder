@@ -53,7 +53,7 @@ export function decodeExplanation(content: unknown): unknown {
 }
 
 function sourceLabel(company: Company) {
-  if (company.source === 'posting') return 'from the posting';
+  if (company.source === 'posting' || company.source === 'posting_german_excerpt') return 'from the posting';
   if (company.source === 'user') return 'typed by you';
   if (company.source === 'website') {
     try { return `from ${new URL(company.sourceUrl ?? '').hostname}`; }
