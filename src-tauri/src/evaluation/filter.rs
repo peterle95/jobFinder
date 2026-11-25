@@ -222,7 +222,7 @@ pub(crate) fn known_heading(text: &str) -> bool {
 }
 
 /// Split only known labels, choosing the longest one at a clear boundary.
-pub(super) fn split_heading(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_heading(line: &str) -> Option<(&str, &str)> {
     let standalone_label = line.starts_with('#') || (line.len() <= 120 && line.ends_with(':'));
     line.char_indices()
         .take_while(|&(i, _)| i <= 120)

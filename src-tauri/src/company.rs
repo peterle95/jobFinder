@@ -328,6 +328,32 @@ fn two_line_layout(lines: &[&str]) -> Option<Title> {
     })
 }
 
+pub(crate) fn posting_title_lines(lines: &[&str]) -> usize {
+    let Some(&first) = lines.first() else {
+        return 0;
+    };
+    if known_heading(first)
+        || crate::evaluation::filter::split_heading(first).is_some()
+        || first.starts_with(['-', '*', '•'])
+        || first.ends_with(['.', '!', '?', ':'])
+        || first.split_whitespace().count() > 12
+    {
+        return 0;
+    }
+    if first.contains(" at ") || first.contains(" bei ") {
+        return 1;
+    }
+    let starts_section = |line: &str| {
+        line.starts_with('#')
+            || known_heading(line)
+            || crate::evaluation::filter::split_heading(line).is_some()
+    };
+    if lines.get(2).is_some_and(|line| starts_section(line)) && two_line_layout(lines).is_some() {
+        return 2;
+    }
+    usize::from(lines.get(1).is_some_and(|line| starts_section(line)))
+}
+
 /// Role and name from the posting's first line, e.g. "Engineer at Acme".
 fn title_line(line: &str) -> Title {
     let line = bare(line);

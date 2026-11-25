@@ -149,7 +149,7 @@ pub fn validate_company_context(
             }
         })
         || (german_excerpt && focus.is_none())
-        || (focus.is_some() && name.is_none())
+        || (!german_excerpt && focus.is_some() && name.is_none())
         || source.as_deref().is_some_and(|source| {
             !matches!(
                 source,
@@ -535,7 +535,11 @@ fn validate_document_edit(
 
 pub(crate) fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
     validate_submission(&request.posting, request.snapshots.len())?;
-    if request.prepared_paragraphs.as_ref().is_some_and(|bytes| bytes.len() > crate::sources::MAX_PREPARED_BYTES) {
+    if request
+        .prepared_paragraphs
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > crate::sources::MAX_PREPARED_BYTES)
+    {
         return Err(error("invalid", INVALID_MESSAGE));
     }
     let mut total = 0_usize;

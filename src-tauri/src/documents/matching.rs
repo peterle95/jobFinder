@@ -94,8 +94,20 @@ fn normalize(text: &str) -> String {
 }
 
 const EXTRA_TOPICS: &[(&str, &[&str])] = &[
-    ("internship", &["internship", "internships", "praktikum", "praktika", "pflichtpraktikum"]),
-    ("remote", &["remote", "homeoffice", "home office", "fernarbeit"]),
+    (
+        "internship",
+        &[
+            "internship",
+            "internships",
+            "praktikum",
+            "praktika",
+            "pflichtpraktikum",
+        ],
+    ),
+    (
+        "remote",
+        &["remote", "homeoffice", "home office", "fernarbeit"],
+    ),
 ];
 
 pub(super) fn is_topic(topic: &str) -> bool {
@@ -105,7 +117,9 @@ pub(super) fn is_topic(topic: &str) -> bool {
 
 pub(super) fn topic_keys(text: &str, company: Option<&str>) -> BTreeSet<&'static str> {
     fn words(text: &str) -> Vec<&str> {
-        text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect()
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
     }
     let text = normalize(text);
     let company = normalize(company.unwrap_or_default());
@@ -122,8 +136,13 @@ pub(super) fn topic_keys(text: &str, company: Option<&str>) -> BTreeSet<&'static
             rest = tail;
         }
     }
-    let mut keys: BTreeSet<_> = meaningful_tokens(&tokens.join(" ")).keys.into_iter()
-        .filter_map(|key| match key { Key::Concept(key) => Some(key), _ => None })
+    let mut keys: BTreeSet<_> = meaningful_tokens(&tokens.join(" "))
+        .keys
+        .into_iter()
+        .filter_map(|key| match key {
+            Key::Concept(key) => Some(key),
+            _ => None,
+        })
         .collect();
     for &(key, forms) in EXTRA_TOPICS {
         if forms.iter().any(|form| {

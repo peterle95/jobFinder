@@ -282,7 +282,10 @@ impl Letter {
             .chain(self.evidence.iter().map(EvidenceParagraph::render))
             .chain([motivation])
             .chain(
-                self.prepared.closing.iter().map(|paragraph| paragraph.text.clone()),
+                self.prepared
+                    .closing
+                    .iter()
+                    .map(|paragraph| paragraph.text.clone()),
             )
             .chain([sentences(&self.closing)])
             .filter(|block| !block.is_empty())
@@ -327,8 +330,13 @@ impl Letter {
             lines,
             dropped: self.dropped,
             technologies,
-            prepared_paragraphs: self.prepared.motivation.iter()
-                .chain(&self.prepared.closing).cloned().collect(),
+            prepared_paragraphs: self
+                .prepared
+                .motivation
+                .iter()
+                .chain(&self.prepared.closing)
+                .cloned()
+                .collect(),
             warnings: self.warnings.clone(),
         }
     }
@@ -378,7 +386,7 @@ pub(super) fn compose(
         (None, Some(company)) => template(CompanyOpening, vec![company_slot(company)]),
         (None, None) => template(NeutralOpening, vec![]),
     }];
-    if let Some((company, focus)) = company.zip(present(request.focus)) {
+    if let Some(focus) = present(request.focus) {
         if request.source == Some(crate::company::GERMAN_EXCERPT_SOURCE) {
             if german
                 && crate::company::from_posting(request.posting)
@@ -391,7 +399,7 @@ pub(super) fn compose(
                     vec![Slot::Description(focus.into())],
                 ));
             }
-        } else if !german || german_description(focus) {
+        } else if let Some(company) = company.filter(|_| !german || german_description(focus)) {
             let focus = focus.strip_suffix('.').unwrap_or(focus);
             opening.push(template(
                 CompanyDescription,
@@ -444,15 +452,46 @@ pub(super) fn compose(
         signature,
         dropped: 0,
     };
+    fn word_count(text: &str) -> usize {
+        text.split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .count()
+    }
+    let fixed_words: usize = letter
+        .opening
+        .iter()
+        .chain(&letter.closing)
+        .map(|template| word_count(&template.render()))
+        .sum();
+    // A paragraph that cannot fit even without evidence or the other slot
+    // must fall back before it can displace otherwise fitting text.
+    for paragraph in [
+        &mut letter.prepared.motivation,
+        &mut letter.prepared.closing,
+    ] {
+        if paragraph
+            .as_ref()
+            .is_some_and(|paragraph| fixed_words + word_count(&paragraph.text) > BODY_WORD_LIMIT)
+        {
+            *paragraph = None;
+        }
+    }
+    if let (Some(motivation), Some(closing)) =
+        (&letter.prepared.motivation, &letter.prepared.closing)
+    {
+        let motivation_words = word_count(&motivation.text);
+        let closing_words = word_count(&closing.text);
+        if fixed_words + motivation_words + closing_words > BODY_WORD_LIMIT {
+            if motivation_words >= closing_words {
+                letter.prepared.motivation = None;
+            } else {
+                letter.prepared.closing = None;
+            }
+        }
+    }
     // Preserve whole CV lines. Remove third lines, then seconds, from the
     // last paragraph backwards. If needed, drop whole paragraphs last.
-    while letter
-        .render_body()
-        .split_whitespace()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .count()
-        > BODY_WORD_LIMIT
-    {
+    while word_count(&letter.render_body()) > BODY_WORD_LIMIT {
         if let Some(paragraph) = (2..=LINES_PER_PARAGRAPH)
             .rev()
             .find_map(|size| letter.evidence.iter().rposition(|p| p.lines.len() == size))
@@ -460,7 +499,9 @@ pub(super) fn compose(
             letter.evidence[paragraph].lines.pop();
         } else if letter.evidence.pop().is_none() {
             // Never clip or rewrite an applicant's wording.
-            if letter.prepared.closing.take().is_some() || letter.prepared.motivation.take().is_some() {
+            if letter.prepared.closing.take().is_some()
+                || letter.prepared.motivation.take().is_some()
+            {
                 continue;
             }
             break;

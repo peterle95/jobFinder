@@ -210,7 +210,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     const payload: CompanyPayload = {};
     if (companyName) payload.name = companyName;
     if (role) payload.role = role;
-    if (companyName && confirmedExcerpt) {
+    if (confirmedExcerpt) {
       payload.focus = confirmedExcerpt;
       payload.source = 'posting_german_excerpt';
     } else if (companyFocus) {
@@ -511,7 +511,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     {!confirmedExcerpt && companyName && companyFocus && !companyInvalid && <p className="helper company-preview">{germanLetter ? 'Company Description:' : 'The letter will say:'} {companyName} {companyFocus}.</p>}
     {germanExcerpt && <div className="company-source">
       <p className="helper">German excerpt from the posting:</p><blockquote>{germanExcerpt}</blockquote>
-      <button type="button" disabled={!companyName || workBusy} onClick={() => updateCompany(contextKey, current => ({
+      <button type="button" disabled={workBusy} onClick={() => updateCompany(contextKey, current => ({
         ...current, confirmedExcerpt: confirmedExcerpt ? undefined : germanExcerpt,
       }))}>{confirmedExcerpt ? 'Remove German excerpt' : 'Use German excerpt'}</button>
     </div>}
