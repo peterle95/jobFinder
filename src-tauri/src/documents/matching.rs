@@ -53,6 +53,13 @@ pub(super) fn meaningful_tokens(text: &str) -> Tokens {
         }
         add_words(&normalize(&text[start..span.start]), &mut tokens);
         tokens.keys.insert(Key::Technology(technology));
+        if let Some(&(_, concept)) = TECHNOLOGY_CONCEPTS
+            .iter()
+            .find(|(name, _)| *name == technology)
+        {
+            tokens.keys.insert(Key::Concept(concept));
+            tokens.exact_concepts.insert(concept);
+        }
         tokens.terms += 1;
         start = span.end;
     }
@@ -159,6 +166,9 @@ pub(super) fn topic_keys(text: &str, company: Option<&str>) -> BTreeSet<&'static
 struct Concept {
     key: &'static str,
     exact: bool,
+    /// A verb phrase like "map workflows" still mentions its object, so it
+    /// also carries the plain concepts of its words.
+    keeps_words: bool,
 }
 
 #[derive(Default)]
@@ -181,6 +191,12 @@ const EXPLICIT_COMPOUNDS: &[(&str, &[&str])] = &[
     ("restapi", &["rest", "api"]),
     ("restapis", &["rest", "api"]),
 ];
+/// A CI service is itself continuous integration and delivery.
+const TECHNOLOGY_CONCEPTS: &[(&str, &str)] = &[
+    ("GitHub Actions", "ci-cd"),
+    ("GitLab CI", "ci-cd"),
+    ("Jenkins", "ci-cd"),
+];
 const FRAMING_HEADS: &[&str] = &[
     "kenntnissen",
     "kenntnisse",
@@ -198,10 +214,18 @@ impl Vocabulary {
                 let concept = Concept {
                     key: key.trim_start_matches('*'),
                     exact: key.starts_with('*'),
+                    keeps_words: false,
                 };
                 for form in forms(english).chain(forms(german)) {
+                    let (form, keeps_words) = keeping_words(form);
                     table.longest_form = table.longest_form.max(form.split(' ').count());
-                    table.forms.insert(form, concept);
+                    table.forms.insert(
+                        form,
+                        Concept {
+                            keeps_words,
+                            ..concept
+                        },
+                    );
                 }
                 table
                     .heads
@@ -235,6 +259,9 @@ impl Vocabulary {
                 .or_else(|| self.forms.get(front.strip_suffix('s')?));
             if let Some(front) = front {
                 tokens.keys.insert(Key::Concept(front.key));
+                if front.exact {
+                    tokens.exact_concepts.insert(front.key);
+                }
             }
             if let Some(concept) = concept {
                 tokens.keys.insert(Key::Concept(concept.key));
@@ -274,6 +301,12 @@ pub(super) fn concept_label(key: &Key, german: bool) -> Option<&'static str> {
 
 fn forms(field: &str) -> impl Iterator<Item = &str> {
     field.split(',').filter(|form| !form.is_empty())
+}
+
+/// A trailing `+` marks a form that keeps the plain concepts of its words.
+fn keeping_words(form: &str) -> (&str, bool) {
+    form.strip_suffix('+')
+        .map_or((form, false), |form| (form, true))
 }
 
 fn add_words(text: &str, tokens: &mut Tokens) {
@@ -325,6 +358,14 @@ fn add_words(text: &str, tokens: &mut Tokens) {
             if concept.exact {
                 tokens.exact_concepts.insert(concept.key);
             }
+            if concept.keeps_words {
+                tokens.keys.extend(
+                    words[i..end]
+                        .iter()
+                        .filter_map(|(_, word)| table.forms.get(word))
+                        .map(|word| Key::Concept(word.key)),
+                );
+            }
             i = end;
         } else {
             table.add_word(word, tokens);
@@ -345,7 +386,7 @@ fn is_noise(word: &str) -> bool {
         preferred preferably ideally nice bonus plus optional essential minimum qualifications qualification \
         responsibilities responsibility role position job work working works company companies environment environments \
         platform platforms service services system systems solution solutions tool tools technology technologies \
-        use using used help helping ensure ensuring hands";
+        use using used help helping ensure ensuring hands technical";
     const GERMAN: &str = "der die das den dem des ein eine einer eines einem einen und oder sowie aber sondern \
         als auch auf aus bei bis durch fuer gegen im in mit nach seit um von vom vor ueber unter zu zum zur \
         zwischen ohne am an ist sind war waren sein sei gewesen wird werden wurde wurden ich du er sie es \
@@ -353,7 +394,7 @@ fn is_noise(word: &str) -> bool {
         deiner deinen denen deren dessen diesem diesen diese dieser dieses doch dass weil wenn wie wer was wo \
         keine keiner kein keinen nicht nur noch sehr mehr etwas kann kannst koennen koennt muss musst muessen \
         soll sollst sollen hast hat haben hatte hatten hatte schon dabei daran dazu damit darin hierzu \
-        kenntnis kenntnisse kenntnissen erfahrung erfahrungen erfahren aufgabe aufgaben anforderung anforderungen \
+        technisch technische technischen technischer technisches kenntnis kenntnisse kenntnissen erfahrung erfahrungen erfahren aufgabe aufgaben anforderung anforderungen \
         voraussetzung voraussetzungen wuenschenswert erwuenscht ideal idealerweise bevorzugt erforderlich \
         notwendig optional vorteil faehigkeit faehigkeiten qualifikation qualifikationen fundiert fundierte \
         gute guten guter gutes solide soliden berufserfahrung jahr jahre jahren praxis \
@@ -388,6 +429,7 @@ mod tests {
                     "{key}"
                 );
                 for form in forms(language) {
+                    let (form, keeps_words) = keeping_words(form);
                     assert_eq!(normalize(form), form, "{key}");
                     assert!(!is_noise(form), "{form} is noise");
                     assert!(
@@ -397,11 +439,16 @@ mod tests {
                     if let Some(previous) = used.insert(form, key) {
                         assert_eq!(previous, key, "{form} appears in two entries");
                     }
-                    assert_eq!(
-                        meaningful_tokens(form).keys,
-                        [Key::Concept(key)].into(),
-                        "{form}"
-                    );
+                    let mut expected = BTreeSet::from([Key::Concept(key)]);
+                    if keeps_words {
+                        assert!(form.contains(' '), "{form}");
+                        expected.extend(
+                            form.split(' ')
+                                .flat_map(|word| meaningful_tokens(word).keys)
+                                .filter(|key| matches!(key, Key::Concept(_))),
+                        );
+                    }
+                    assert_eq!(meaningful_tokens(form).keys, expected, "{form}");
                 }
             }
             for head in forms(heads) {
@@ -464,7 +511,9 @@ mod tests {
             tokens.keys,
             [".NET", "C++", "GitHub Actions", "React"]
                 .map(Key::Technology)
-                .into()
+                .into_iter()
+                .chain([Key::Concept("ci-cd")])
+                .collect()
         );
         assert_ne!(
             meaningful_tokens("swift").keys,

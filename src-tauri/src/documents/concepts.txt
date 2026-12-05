@@ -2,6 +2,7 @@
 # ESCO classification (v1.2.1, https://esco.ec.europa.eu/), modified for jobFinder.
 # key | English label | German label | normalized EN forms | normalized DE forms | DE compound heads
 # * marks a concept with an exact multiword reading, including its compact spellings.
+# A trailing + marks a verb phrase that also keeps the plain concepts of its words.
 # Use spaces for phrases; the matcher also recognizes their hyphenated spellings.
 
 # Work activities
@@ -23,7 +24,7 @@ configure|configuration|Konfiguration|configure,configures,configured,configurin
 migrate|migration|Migration|migrate,migrates,migrated,migrating,migration,migrations|migration,migrationen,migrieren,migriert,migrierte|migration,migrationen
 debug|debugging|Fehlersuche|debug,debugs,debugged,debugging|debuggen,debuggt,debugging,fehlersuche|
 refactor|refactoring|Refactoring|refactor,refactors,refactored,refactoring|refactoring,refactorings,refaktorieren,refaktoriert|
-validate|validation|Validierung|validate,validates,validated,validating,validation|validierung,validierungen,validieren,validiert,validierte|validierung,validierungen
+validate|validation|Validierung|validate,validates,validated,validating,validation,confirm,confirms,confirmed,confirming|validierung,validierungen,validieren,validiert,validierte,bestaetigen,bestaetigt,bestaetigte,bestaetigten|validierung,validierungen
 release|releasing|Veröffentlichung|release,releases,released,releasing,publish,publishes,published,publishing|release,releases,veroeffentlichung,veroeffentlichungen,veroeffentlichen,veroeffentlicht,veroeffentlichte|
 prototype|prototyping|Prototyping|prototype,prototypes,prototyped,prototyping|prototyp,prototypen,prototyping|
 collect|collection|Erfassung|collect,collects,collected,collecting,collection|erfassung,erfassungen,erfassen,erfasst,erfasste|
@@ -111,7 +112,8 @@ encryption|encryption|Verschlüsselung|encryption,encrypt,encrypts,encrypted,enc
 backup|backups|Datensicherungen|backup,backups,back up|backup,backups,datensicherung,datensicherungen|
 privacy|data privacy|Datenschutz|privacy,data privacy,data protection|datenschutz,datenschutzkonform,datenschutzkonforme,datenschutzkonformen|
 *access-control|access control|Zugriffskontrollen|access control,access controls,access checks,access rights|zugriffskontrolle,zugriffskontrollen,zugriffsrechte,zugriffsrechten|
-*data-retention|data retention|Datenaufbewahrung|data retention,retention rule,retention rules,retention policy,retention policies|datenaufbewahrung,aufbewahrung,aufbewahrungsregel,aufbewahrungsregeln|
+*data-retention|data retention|Datenaufbewahrung|data retention,retention rule,retention rules,retention policy,retention policies|datenaufbewahrung,aufbewahrung,aufbewahrungsregel|
+rule|rules|Regeln|rule,rules|regel,regeln|regeln
 retrieval|retrieval|Abruf|retrieval,retrieve,retrieves,retrieved|abruf,abrufen,abgerufen|
 *document-retrieval|document retrieval|Dokumentenabruf|document retrieval|dokumentenabruf,dokumenten abruf|
 assistant|digital assistants|Digitale Assistenten|assistant,assistants|assistent,assistenten,assistentin,assistentinnen|
@@ -150,8 +152,8 @@ kanban|Kanban|Kanban|kanban|kanban|
 *object-oriented|object-oriented programming|Objektorientierte Programmierung|object oriented programming,oop|objektorientierte programmierung,objektorientierter programmierung,oop|
 *functional-programming|functional programming|Funktionale Programmierung|functional programming|funktionale programmierung,funktionaler programmierung|
 *open-source|open source|Open Source|open source|open source,quelloffen,quelloffene,quelloffenen|
-*customer-interview|customer interviews|Kundengespräche|customer interview,customer interviews|kundengespraech,kundengespraeche,kundengespraechen,kundeninterview,kundeninterviews|
-*workflow-mapping|workflow mapping|Prozessanalyse|workflow mapping,process mapping,process analysis|prozessanalyse,prozessanalysen,prozessmodellierung|
+*customer-interview|customer interviews|Kundengespräche|customer interview,customer interviews,interview customers+,interviewing customers+|kundengespraech,kundengespraeche,kundengespraechen,kundeninterview,kundeninterviews|
+*workflow-mapping|workflow mapping|Prozessanalyse|workflow mapping,process mapping,process analysis,map workflows+,mapping workflows+|prozessanalyse,prozessanalysen,prozessmodellierung|
 
 # Soft skills
 communication|communication|Kommunikation|communication,communicate,communicates,communicated,communicating,communicator|kommunikation,kommunizieren,kommuniziert,kommunikativ,kommunikative,kommunikativen|

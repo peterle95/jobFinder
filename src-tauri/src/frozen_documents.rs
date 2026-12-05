@@ -506,6 +506,7 @@ fn algorithm_attempt(
         kinds: inputs.kinds,
         short_form,
         letter_date: chrono::Local::now().date_naive(),
+        requested_language,
         company: inputs.company.and_then(|company| company.name.as_deref()),
         role: inputs.company.and_then(|company| company.role.as_deref()),
         focus: inputs.company.and_then(|company| company.focus.as_deref()),
@@ -569,7 +570,7 @@ fn algorithm_attempt(
         }
         Err(error) => (
             Vec::new(),
-            documents::failure_prompt(&request),
+            documents::failure_prompt(&request, language),
             Some(("failed", error.code, error)),
         ),
     };

@@ -36,6 +36,6 @@ cargo test --manifest-path src-tauri/Cargo.toml documents::scorecard -- --nocapt
 
 Use `scorecard_clar_ai` in place of `documents::scorecard` to run just one pair. Each test runs all four combinations even if one fails. It lists each failed check with details, then flags **new** failures and expectations that are **now passing**. The same tests run in CI through `cargo test`.
 
-`scorecard-expected.txt` tracks observed failures. Both languages pass Prepared Paragraph checks for direct and saved letters. The remaining ratchet entries cover CV bullet order, skills order, and direct InnoSolv extraction.
+`scorecard-expected.txt` tracks observed failures. Both languages pass Prepared Paragraph checks for direct and saved letters. The ratchet is empty: every pair passes every check, so any failure is new.
 
 Rendered drafts are written to `src-tauri/target/scorecard/<pair>-<source>-<variant>/`. Failed composition writes `composition-error.txt` instead.

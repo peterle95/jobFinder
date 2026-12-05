@@ -217,6 +217,7 @@ fn run(pair: Pair) {
                 kinds: &kinds,
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 company: Some(&posting.company),
                 role: Some(&posting.role),
                 focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),

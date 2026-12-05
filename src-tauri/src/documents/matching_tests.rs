@@ -17,6 +17,7 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
         source_url: None,
         short_form: false,
         letter_date: LETTER_TEST_DATE,
+        requested_language: None,
     })
     .unwrap()
 }
@@ -160,4 +161,144 @@ fn filtering_skills_keeps_the_bold_group_label_intact() {
     assert!(output.documents[0]
         .content
         .contains("- **Web:** TypeScript"));
+}
+
+#[test]
+fn interview_and_mapping_verbs_read_as_the_collaboration_skills() {
+    let cv = "# Nora Linden\n\n## Skills\n\n- **Collaboration:** demos, customer interviews, and workflow mapping\n";
+    let output = compose_for_requirements(
+        cv,
+        &["Interview customers to map workflows and validate changes"],
+    );
+    let evidence: Vec<_> = output.coverage.requirements[0]
+        .evidence
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert_eq!(evidence, ["customer interviews", "workflow mapping"]);
+}
+
+#[test]
+fn a_rule_compound_shares_its_rules_with_the_plain_word() {
+    const BULLET: &str = "Dokumentierte, welche CRM-Felder der Kalenderimport lesen durfte, und prüfte diese Regeln mit dem Supportteam.";
+    let cv = parse_cv(
+        &format!(
+            "## Erfahrung
+
+### Entwicklerin
+
+- Sichtete Supporttickets und gruppierte Anfragen nach Teams.
+- {BULLET}
+"
+        ),
+        DocumentLanguage::German,
+    );
+    let report = json!({"criteria": [{
+        "title": "Zugriffskontrollen und Aufbewahrungsregeln für Kundendaten dokumentieren",
+        "status": "meets"
+    }]});
+    let requirements = requirements_from_report(&report).unwrap();
+    assert!(Matcher::new(&cv)
+        .coverage(&requirements[0], &meaningful_tokens(BULLET))
+        .is_some());
+}
+
+#[test]
+fn partial_skill_overlap_orders_unmatched_items_without_claiming_evidence() {
+    let cv = "# Nora Linden\n\n## Skills\n\n\
+              - **Cloud:** Docker\n\
+              - **Web:** HTML, CSS, and accessibility\n\
+              - **Collaboration:** customer interviews, demos, and technical documentation\n";
+    let output = compose_for_requirements(
+        cv,
+        &[
+            "You must make frontend dashboards accessible, including keyboard navigation.",
+            "Du dokumentierst Zugriffskontrollen und Regeln für die Aufbewahrung von Kundendaten.",
+        ],
+    );
+    assert!(output
+        .coverage
+        .requirements
+        .iter()
+        .all(|requirement| requirement.evidence.is_empty()));
+    let content = &output.documents[0].content;
+    let web = content
+        .find("**Web:** accessibility, HTML, and CSS")
+        .expect(content);
+    let collaboration = content
+        .find("**Collaboration:** technical documentation, customer interviews, and demos")
+        .expect(content);
+    let cloud = content.find("**Cloud:** Docker").expect(content);
+    assert!(web < cloud && collaboration < cloud, "{content}");
+}
+
+#[test]
+fn a_phrase_keeps_the_plain_concepts_of_its_words() {
+    const BULLET: &str = "Ran customer demos of a booking workflow, wrote down the points where users hesitated, and confirmed the revised steps with the same group the following week.";
+    let cv = parse_cv(
+        &format!(
+            "## Experience
+
+### Intern
+
+- Reviewed support tickets and grouped requests by team.
+- {BULLET}
+"
+        ),
+        DocumentLanguage::English,
+    );
+    for title in [
+        "Run customer interviews to map workflows and validate changes with users.",
+        "Interview customers to map workflows and validate changes",
+    ] {
+        let report = json!({"criteria": [{"title": title, "status": "meets"}]});
+        let requirements = requirements_from_report(&report).unwrap();
+        assert!(
+            Matcher::new(&cv)
+                .coverage(&requirements[0], &meaningful_tokens(BULLET))
+                .is_some(),
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_ci_service_is_evidence_for_ci_cd() {
+    const BULLET: &str = "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release.";
+    let cv = parse_cv(
+        &format!(
+            "## Experience
+
+### Intern
+
+- Reviewed support tickets and grouped requests by team.
+- {BULLET}
+"
+        ),
+        DocumentLanguage::English,
+    );
+    let report = json!({"criteria": [{
+        "title": "Drive Real-World Impact: Own the go-live process from CI/CD pipelines to runtime monitoring.",
+        "status": "meets"
+    }]});
+    let requirements = requirements_from_report(&report).unwrap();
+    assert!(Matcher::new(&cv)
+        .coverage(&requirements[0], &meaningful_tokens(BULLET))
+        .is_some());
+}
+
+#[test]
+fn technical_alone_does_not_move_a_skill_forward() {
+    let cv = "# Nora Linden\n\n## Skills\n\n\
+              - **Collaboration:** customer interviews, technical documentation, and demos\n";
+    let output = compose_for_requirements(
+        cv,
+        &["Spot recurring technical patterns and turn them into reusable building blocks."],
+    );
+    let content = &output.documents[0].content;
+    assert!(
+        content
+            .contains("**Collaboration:** customer interviews, technical documentation, and demos"),
+        "{content}"
+    );
 }

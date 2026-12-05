@@ -1,4 +1,4 @@
-Superseded by [ADR 0011](0011-built-in-default-document-generator.md): OpenCode was not removed; it remains a supported alternative.
+Superseded by [ADR 0011](0011-built-in-default-document-generator.md): OpenCode was not removed; it remains a supported alternative. Amended by ADR 0011 for `documents.algorithm.v4`: built-in documents can also be German, with one Primary CV per Document Language, fixed templates per language and Prepared Paragraphs as a cover-letter wording source. The English-only rule and the English language gate below now apply per Document Language, and the `promptVersion` below is historical.
 
 # Deterministic, requirement-driven document generation replaces OpenCode
 

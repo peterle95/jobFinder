@@ -141,6 +141,8 @@ fn qualification_heading(text: &str) -> bool {
             | "key skills"
             | "key requirements"
             | "minimum qualifications"
+            | "required"
+            | "preferred"
             | "requisiti"
             | "requisiti richiesti"
             | "il tuo profilo"

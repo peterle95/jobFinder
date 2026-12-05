@@ -25,7 +25,7 @@ use matching::{meaningful_tokens, Key, Tokens};
 #[cfg(test)]
 mod matching_tests;
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v3";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v4";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -49,6 +49,8 @@ pub(crate) struct Request<'a> {
     pub kinds: &'a [String],
     pub short_form: bool,
     pub letter_date: NaiveDate,
+    /// The panel's Document Language override; `None` follows the posting.
+    pub requested_language: Option<DocumentLanguage>,
     /// Confirmed company details (`storage::validate_company_context`).
     pub company: Option<&'a str>,
     pub role: Option<&'a str>,
@@ -251,6 +253,10 @@ pub(crate) fn compose_with_prepared(
             content,
         });
     }
+    let letter = letter_parts.as_ref().map(letter::Letter::explanation);
+    let prepared = letter
+        .as_ref()
+        .map(|letter| prepared_provenance(prepared_input, &letter.prepared_paragraphs));
     let prompt = build_prompt(
         request,
         path,
@@ -261,11 +267,13 @@ pub(crate) fn compose_with_prepared(
             .iter()
             .map(|technology| technology.name)
             .collect::<Vec<_>>(),
+        language,
+        prepared,
     );
     Ok(Output {
         documents,
         coverage,
-        letter: letter_parts.as_ref().map(letter::Letter::explanation),
+        letter,
         letter_parts,
         prompt,
     })
@@ -1063,7 +1071,9 @@ fn direct_letter_requirements(posting: &str) -> Vec<Requirement> {
 }
 
 fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
-    let (selected, _) = crate::evaluation::filter::prepare(posting);
+    // Without a Run report nothing classifies the posting afterwards, so the CV
+    // selects lines as strictly as the direct letter.
+    let selected = crate::evaluation::filter::direct_requirements(posting);
     if selected.is_empty() {
         return Err(error(
             "no_requirements",
@@ -1151,6 +1161,13 @@ impl Matcher {
     /// An accepted match's weighted distinct-key coverage, including partial
     /// exact matches. Ineligible Criteria never supply evidence.
     fn coverage(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
+        self.overlap(requirement, tokens)
+            .and_then(|(coverage, accepted)| accepted.then_some(coverage))
+    }
+
+    /// Weighted distinct-key coverage of any shared key, and whether it is
+    /// strong enough to count as Evidence.
+    fn overlap(&self, requirement: &Requirement, tokens: &Tokens) -> Option<(f32, bool)> {
         if !requirement.eligible {
             return None;
         }
@@ -1169,13 +1186,9 @@ impl Matcher {
         );
         let total: f32 = required.keys.iter().map(|key| self.weight(key)).sum();
         let coverage = matched / total;
-        (required.is_standalone() || exact || (count >= 2 && coverage >= COVERAGE_THRESHOLD))
-            .then_some(coverage)
-    }
-
-    fn score(&self, requirement: &Requirement, tokens: &Tokens) -> Option<f32> {
-        self.coverage(requirement, tokens)
-            .map(|coverage| requirement.weight as f32 * requirement.multiplier * coverage)
+        let accepted =
+            required.is_standalone() || exact || (count >= 2 && coverage >= COVERAGE_THRESHOLD);
+        Some((coverage, accepted))
     }
 }
 
@@ -1220,6 +1233,8 @@ fn collect_line_text(lines: &[Line], blocks: &mut Vec<String>) {
 struct Rank {
     score: f32,
     matched: bool,
+    /// Weighted overlap too weak to be Evidence.
+    partial: f32,
 }
 
 impl Rank {
@@ -1228,6 +1243,14 @@ impl Rank {
             .matched
             .cmp(&self.matched)
             .then_with(|| other.score.total_cmp(&self.score))
+    }
+
+    /// Skills are short labels, so an item sharing a key with a requirement
+    /// moves ahead of one sharing nothing, though neither counts as Evidence.
+    /// Bullets keep their original order instead.
+    fn closest_first(&self, other: &Self) -> std::cmp::Ordering {
+        self.strongest_first(other)
+            .then_with(|| other.partial.total_cmp(&self.partial))
     }
 }
 
@@ -1250,12 +1273,11 @@ fn compose_cv(
             .collect(),
     };
     let mut rank_and_record = |text: &str, job: Option<&str>| {
-        let (score, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
-        let matched = !matches.is_empty();
+        let (rank, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
         for requirement in matches {
             add_evidence(&mut coverage, requirement, job.map(str::to_owned), text);
         }
-        Rank { score, matched }
+        rank
     };
     let mut blocks = vec![render_lines(&cv.header)];
     for section in &cv.sections {
@@ -1337,7 +1359,7 @@ fn render_skills(
                     return None;
                 }
             }
-            items.sort_by(|(left, _), (right, _)| left.strongest_first(right));
+            items.sort_by(|(left, _), (right, _)| left.closest_first(right));
             let rank = items.first().map_or(Rank::default(), |(rank, _)| *rank);
             let original = line.markdown();
             // Leave untouched groups byte-for-byte intact, including punctuation.
@@ -1374,7 +1396,7 @@ fn render_skills(
             Some((rank, rebuilt))
         })
         .collect();
-    ranked.sort_by(|(left, _), (right, _)| left.strongest_first(right));
+    ranked.sort_by(|(left, _), (right, _)| left.closest_first(right));
     let mut ranked = ranked.into_iter().map(|(_, line)| line);
     lines
         .iter()
@@ -1478,16 +1500,23 @@ fn score_block(
     requirements: &[Requirement],
     matcher: &Matcher,
     tokens: &Tokens,
-) -> (f32, Vec<usize>) {
-    let mut score = 0.0;
+) -> (Rank, Vec<usize>) {
+    let mut rank = Rank::default();
     let mut matches = Vec::new();
     for (index, requirement) in requirements.iter().enumerate() {
-        if let Some(contribution) = matcher.score(requirement, tokens) {
-            score += contribution;
+        let Some((coverage, accepted)) = matcher.overlap(requirement, tokens) else {
+            continue;
+        };
+        let contribution = requirement.weight as f32 * requirement.multiplier * coverage;
+        if accepted {
+            rank.score += contribution;
             matches.push(index);
+        } else {
+            rank.partial += contribution;
         }
     }
-    (score, matches)
+    rank.matched = !matches.is_empty();
+    (rank, matches)
 }
 
 fn add_evidence(coverage: &mut Coverage, requirement: usize, job: Option<String>, text: &str) {
@@ -1595,6 +1624,8 @@ fn build_prompt(
     requirements: &[Requirement],
     coverage: &Coverage,
     technologies: &[&str],
+    language: DocumentLanguage,
+    prepared: Option<Value>,
 ) -> String {
     let criteria = requirements
         .iter()
@@ -1622,6 +1653,10 @@ fn build_prompt(
         "origin": origin(request),
         "kinds": request.kinds,
         "shortForm": request.cv_short_form(),
+        "documentLanguage": language,
+        "requestedLanguage": request.requested_language,
+        "postingLanguage": posting_language(request.posting),
+        "preparedParagraphs": prepared,
         "primaryCv": path,
         "bytes": bytes.len(),
         "fingerprint": format!("fnv1a64:{:016x}", fingerprint(bytes)),
@@ -1640,12 +1675,15 @@ fn build_prompt(
 /// The provenance record of a generation that failed before `compose` could
 /// build its prompt, so the failed Run still records what was requested,
 /// including the confirmed company details.
-pub(crate) fn failure_prompt(request: &Request<'_>) -> String {
+pub(crate) fn failure_prompt(request: &Request<'_>, language: DocumentLanguage) -> String {
     json!({
         "version": PROMPT_VERSION,
         "origin": origin(request),
         "kinds": request.kinds,
         "shortForm": request.cv_short_form(),
+        "documentLanguage": language,
+        "requestedLanguage": request.requested_language,
+        "postingLanguage": posting_language(request.posting),
         "company": request.company,
         "role": request.role,
         "focus": request.focus,
@@ -1653,6 +1691,22 @@ pub(crate) fn failure_prompt(request: &Request<'_>) -> String {
         "sourceUrl": request.source_url,
     })
     .to_string()
+}
+
+/// What a cover letter's Run records about the Prepared Paragraphs file:
+/// whether it was captured, which bytes, and which titles the letter used.
+fn prepared_provenance(input: PreparedInput<&[u8]>, selected: &[prepared::Paragraph]) -> Value {
+    let titles: Vec<_> = selected.iter().map(|paragraph| &paragraph.title).collect();
+    match input {
+        PreparedInput::NotConfigured => json!({"status": "not_configured"}),
+        PreparedInput::Unavailable => json!({"status": "unavailable"}),
+        PreparedInput::Captured(bytes) => json!({
+            "status": "captured",
+            "bytes": bytes.len(),
+            "fingerprint": format!("fnv1a64:{:016x}", fingerprint(bytes)),
+            "selected": titles,
+        }),
+    }
 }
 
 fn origin(request: &Request<'_>) -> &'static str {
@@ -1771,6 +1825,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: Some("Acme"),
             role: Some("Frontend Developer"),
             focus: None,
@@ -1846,6 +1901,7 @@ Frontend developer with experience building React and TypeScript applications.
                 kinds: &["cv".into()],
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 company: None,
                 role: None,
                 focus: None,
@@ -1915,6 +1971,7 @@ Frontend developer with experience building React and TypeScript applications.
                 kinds: &["cv".into(), "cover_letter".into()],
                 short_form: true,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 company: None,
                 role: None,
                 focus: None,
@@ -1931,6 +1988,7 @@ Frontend developer with experience building React and TypeScript applications.
             let full = compose(&Request {
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 ..request
             })
             .unwrap();
@@ -2036,6 +2094,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cv".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2146,6 +2205,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company,
             role,
             focus,
@@ -2168,6 +2228,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2205,6 +2266,7 @@ Frontend developer with experience building React and TypeScript applications.
                 kinds: &["cover_letter".into()],
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 company: None,
                 role: None,
                 focus: None,
@@ -2244,6 +2306,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: Some("Remote"),
             role: Some("Developer"),
             focus: None,
@@ -2286,6 +2349,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cover_letter".to_owned()],
             short_form: false,
             letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+            requested_language: None,
             company: Some("Acme"),
             role: Some("Entwicklerin"),
             focus: Some("entwickelt Werkzeuge für die Logistik und für den Handel"),
@@ -2387,6 +2451,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2526,6 +2591,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2799,6 +2865,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &["cv".into(), "cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2830,6 +2897,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2855,6 +2923,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2876,6 +2945,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2900,6 +2970,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: None,
             role: None,
             focus: None,
@@ -2985,6 +3056,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: Some("Contoso"),
             role: Some("Data Engineer"),
             focus: Some("builds analytics for retailers"),
@@ -3002,7 +3074,10 @@ Frontend developer with experience building React and TypeScript applications.
             ("source", "website"),
             ("sourceUrl", "https://contoso.example/about"),
         ];
-        for prompt in [output.prompt, failure_prompt(&request)] {
+        for prompt in [
+            output.prompt,
+            failure_prompt(&request, DocumentLanguage::English),
+        ] {
             let prompt: Value = serde_json::from_str(&prompt).unwrap();
             for (key, value) in expected {
                 assert_eq!(prompt[key], value, "{key}");
@@ -3013,6 +3088,90 @@ Frontend developer with experience building React and TypeScript applications.
         let prompt: Value = serde_json::from_str(&neutral.prompt).unwrap();
         assert_eq!(prompt["focus"], Value::Null);
         assert_eq!(prompt["sourceUrl"], Value::Null);
+    }
+
+    #[test]
+    fn v4_prompts_record_the_language_choice_and_prepared_paragraphs() {
+        let cv = "# Alex Example
+
+## Profile
+
+Systems developer.
+
+## Skills
+
+- Rust
+";
+        let prepared = "## Why Rust
+lang: en | slot: motivation
+
+I enjoy Rust.
+";
+        let kinds = vec!["cv".to_owned(), "cover_letter".to_owned()];
+        let request = Request {
+            posting: "Requirements:
+Rust",
+            report: None,
+            snapshots: &[("cv.md", cv.as_bytes())],
+            kinds: &kinds,
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            requested_language: Some(DocumentLanguage::English),
+            company: Some("Remote"),
+            role: Some("Developer"),
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose_with_prepared(
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::Captured(prepared.as_bytes()),
+        )
+        .unwrap();
+        let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
+        assert_eq!(prompt["version"], "documents.algorithm.v4");
+        assert_eq!(prompt["documentLanguage"], "english");
+        assert_eq!(prompt["requestedLanguage"], "english");
+        assert_eq!(prompt["postingLanguage"], Value::Null);
+        assert_eq!(
+            prompt["preparedParagraphs"],
+            json!({
+                "status": "captured",
+                "bytes": prepared.len(),
+                "fingerprint": format!("fnv1a64:{:016x}", fingerprint(prepared.as_bytes())),
+                "selected": ["Why Rust"],
+            })
+        );
+        let failed: Value =
+            serde_json::from_str(&failure_prompt(&request, DocumentLanguage::German)).unwrap();
+        assert_eq!(failed["version"], "documents.algorithm.v4");
+        assert_eq!(failed["documentLanguage"], "german");
+        assert_eq!(failed["requestedLanguage"], "english");
+        assert_eq!(failed["postingLanguage"], Value::Null);
+
+        // A CV-only request uses no Prepared Paragraphs; an automatic choice is null.
+        let cv_only = vec!["cv".to_owned()];
+        let request = Request {
+            kinds: &cv_only,
+            requested_language: None,
+            ..request
+        };
+        let output = compose_with_prepared(
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::NotConfigured,
+        )
+        .unwrap();
+        let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
+        assert_eq!(prompt["requestedLanguage"], Value::Null);
+        assert_eq!(prompt["preparedParagraphs"], Value::Null);
     }
 
     const INNOSOLV: &str = include_str!("fixtures/examples/innosolv/posting.txt");
@@ -3046,6 +3205,7 @@ Frontend developer with experience building React and TypeScript applications.
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
+            requested_language: None,
             company: Some("InnoSolv GmbH"),
             role: Some("Software Developer"),
             focus: None,
@@ -3053,6 +3213,34 @@ Frontend developer with experience building React and TypeScript applications.
             source_url: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn direct_cv_requirements_skip_page_chrome_and_the_company_intro() {
+        let titles: Vec<_> = innosolv(None, &["cv"])
+            .coverage
+            .requirements
+            .into_iter()
+            .map(|requirement| requirement.title)
+            .collect();
+        for leaked in [
+            "Full-time",
+            "Practice an interview",
+            "Restart Premium",
+            "Go to company site",
+            "minutes ago",
+            "EUR/month",
+            "schnell wachsendes Unternehmen",
+            "Wir helfen Gebäudedienstleistern",
+        ] {
+            assert!(
+                titles.iter().all(|title| !title.contains(leaked)),
+                "{leaked:?} leaked into {titles:#?}"
+            );
+        }
+        assert!(titles
+            .iter()
+            .any(|title| title.contains("Kundenportal und unsere internen Tools")));
     }
 
     #[test]
@@ -3069,7 +3257,7 @@ Frontend developer with experience building React and TypeScript applications.
         let letter = output.letter.unwrap();
         assert_eq!(letter.technologies, ["Python", "TypeScript", "Claude Code"]);
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v3");
+        assert_eq!(prompt["version"], "documents.algorithm.v4");
         assert_eq!(
             prompt["technologies"],
             json!(["Python", "TypeScript", "Claude Code"])
