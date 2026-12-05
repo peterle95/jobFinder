@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { looksGerman, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
+import { looksGerman, useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
+import type { DocumentGenerator, GeneratorInfo } from './documentGenerators';
+import { builtInGenerator, generatorCatalogue, noCapabilities, opencodeGenerator } from './testGenerators';
 
 const { invoke, preflight } = vi.hoisted(() => ({
   invoke: vi.fn<typeof import('@tauri-apps/api/core').invoke>(),
@@ -19,14 +21,14 @@ const directResult = (documents: unknown[], explanation: unknown = null) => ({ d
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
-  generator = 'algorithm', opencodeReady = true, runs, desktop = true }: {
+  generator = 'algorithm', opencodeReady = true, runs, desktop = true, generators = generatorCatalogue.generators }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
-  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean;
+  generator?: DocumentGenerator; opencodeReady?: boolean; generators?: GeneratorInfo[] | null | 'loading'; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean;
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
     evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments, runs } : null,
-    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false,
+    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, generators: generators === 'loading' ? undefined : generators, blocked: false,
     onDocumentsChange: (id, update) => setDocuments(previous => ({ ...previous, [id]: update(previous[id] ?? initialDocuments) })),
     refreshReadiness: () => invoke('run_diagnostics'),
   });
@@ -338,6 +340,60 @@ test.each(['saved', 'direct'] as const)('%s authoring gates on OpenCode readines
   expect(button.title).toBe('');
   expect(screen.queryByText(gateText, { exact: false })).toBeNull();
   if (origin === 'saved') expect(screen.getByText(/^Documents are composed on this device from your Primary CV\./)).toBeTruthy();
+});
+
+// The controls follow what the backend reports, not the generator's name.
+const swapped: GeneratorInfo[] = [
+  { id: 'algorithm', provider: 'local', capabilities: { ...noCapabilities, requiresOpencode: true, readsSelectedSources: true } },
+  { id: 'opencode', provider: 'opencode', capabilities: { ...noCapabilities, documentLanguage: true, shortForm: true, preparedParagraphs: true, explainsCvEvidence: true } },
+];
+
+test('the language, Short form and OpenCode gate follow the capabilities the backend reports', async () => {
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'generate_documents_direct') return directResult([{ kind: 'cv', content: '# Swapped CV' }]);
+    throw new Error('Unexpected command');
+  });
+  render(<AuthoringDesk generator="opencode" opencodeReady={false} generators={swapped} />);
+  await screen.findByText('Detected from the posting.');
+  expect(screen.queryByText(/Connect OpenCode/)).toBeNull();
+  fireEvent.change(screen.getByRole('combobox', { name: 'Document Language' }), { target: { value: 'german' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Short form' }));
+  await clickGenerate('Generate tailored CV');
+  await screen.findByDisplayValue('# Swapped CV');
+  expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: expect.objectContaining({ generator: 'opencode', shortForm: true, documentLanguage: 'german' }) });
+  fireEvent.change(screen.getByRole('combobox', { name: 'Generator for this document' }), { target: { value: 'algorithm' } });
+  expect(screen.queryByRole('combobox', { name: 'Document Language' })).toBeNull();
+  expect(screen.queryByRole('checkbox', { name: 'Short form' })).toBeNull();
+  const cv = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored CV' });
+  expect(cv.disabled).toBe(true);
+  expect(cv.title).toBe('Connect OpenCode to tailor documents');
+});
+
+test('the generator choice offers only what the backend reports', () => {
+  render(<AuthoringDesk generators={[builtInGenerator]} />);
+  const choice = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Generator for this document' });
+  expect([...choice.options].map(option => option.textContent)).toEqual(['Built-in (on this device)']);
+});
+
+test.each([
+  ['while they load', 'loading', 'Loading the Document Generators'],
+  ['when they could not be read', null, 'The Document Generators could not be read. Restart jobFinder, then retry'],
+] as const)('nothing is generated %s', (_, generators, gate) => {
+  for (const saved of [true, false]) {
+    const view = render(<AuthoringDesk saved={saved} generators={generators} />);
+    const cv = screen.getByRole<HTMLButtonElement>('button', { name: saved ? 'Generate CV' : 'Generate tailored CV' });
+    expect(cv.disabled).toBe(true);
+    expect(cv.title).toBe(gate);
+    expect(screen.queryByRole('combobox', { name: 'Document Language' })).toBeNull();
+    expect(preflight).not.toHaveBeenCalled();
+    view.unmount();
+  }
+});
+
+test('a saved document names the generator whose provider recorded its Run', () => {
+  const renamed: GeneratorInfo[] = [{ ...builtInGenerator, provider: 'on-device' }, opencodeGenerator];
+  render(<AuthoringDesk saved documents={[{ ...savedCv, generationRunId: '42' }]} runs={[{ id: '42', provider: 'on-device' }]} generators={renamed} />);
+  expect(screen.getByText('Generated by the built-in generator (Run 42).')).toBeTruthy();
 });
 
 test.each([

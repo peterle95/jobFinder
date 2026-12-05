@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
-import { generatorLabels, generatorPrivacy, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
+import { useDocumentAuthoring, type GeneratedDocument } from './DocumentAuthoring';
+import { generatorForProvider, generatorLabels, generatorPrivacy, generatorRunPrivacy, useDocumentGenerators, type DocumentGenerator, type GeneratorInfo } from './documentGenerators';
 import { DesignShell, StartView, ReportView, criterionExplanation, type DesignScreen } from './EvaluationViews';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
@@ -74,8 +75,6 @@ const defaults: Config = {
   decisionProvider: 'gemini',
   decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
 };
-// Mirror of DEFAULT_DOCUMENT_GENERATOR (setup.rs): the saved configuration omits the default.
-const defaultDocumentGenerator: DocumentGenerator = 'algorithm';
 
 function careerMaterialPaths(config: Config) {
   return [...new Set([config.englishPrimaryCvPath, config.germanPrimaryCvPath, ...config.careerMaterialPaths].filter((path): path is string => !!path))];
@@ -341,6 +340,9 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [layaWarning, setLayaWarning] = useState<string | null>(null);
   const [localEngine, setLocalEngine] = useState('Julia-1');
   const desktop = isTauri();
+  const generatorCatalogue = useDocumentGenerators(desktop);
+  // The saved configuration omits the backend's default generator.
+  const shownGenerator = config.documentGenerator ?? generatorCatalogue?.defaultGenerator;
 
   function pickProvider(value: string) {
     // The community endpoint needs explicit stored-data consent before first
@@ -543,11 +545,11 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
               <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg></span>Document generator
             </legend>
-              <label>Default for new documents<span className="setup-select"><select aria-label="Document generator" aria-describedby="generator-privacy" value={config.documentGenerator ?? defaultDocumentGenerator}
+              <label>Default for new documents<span className="setup-select"><select aria-label="Document generator" aria-describedby="generator-privacy" value={shownGenerator ?? ''}
                 onChange={event => setConfig({ ...config, documentGenerator: event.target.value as DocumentGenerator })}>
-                {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
+                {(generatorCatalogue?.generators ?? []).map(({ id }) => <option key={id} value={id}>{generatorLabels[id]}</option>)}
               </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
-              <p className="helper setup-privacy" id="generator-privacy">{generatorPrivacy[config.documentGenerator ?? defaultDocumentGenerator]}</p>
+              <p className="helper setup-privacy" id="generator-privacy">{shownGenerator && generatorPrivacy[shownGenerator]}</p>
             </fieldset>
             <details className="setup-advanced"><summary>Advanced local settings<span className="helper">Optional</span></summary>
             <fieldset disabled={busy || workBusy || !desktop}><legend>Local PostgreSQL</legend>
@@ -647,7 +649,7 @@ function SavedRequirementFilter({ diagnostic }: { diagnostic: RunDiagnostic }) {
   return <RequirementFilterSummary filter={filter} />;
 }
 
-function RunTechnicalDetails({ run }: { run: Run }) {
+function RunTechnicalDetails({ run, generators }: { run: Run; generators: GeneratorInfo[] | null | undefined }) {
   const [expanded, setExpanded] = useState(false);
   const generation = run.purpose === 'document_generation';
   return <details className="technical-details" onToggle={event => setExpanded(event.currentTarget.open)}>
@@ -659,8 +661,7 @@ function RunTechnicalDetails({ run }: { run: Run }) {
       </dl>
       {run.stageTimings && <p className="helper">Prompt {run.stageTimings.promptBuildMs} ms · Model {run.stageTimings.modelRunMs} ms · Validation {run.stageTimings.normalizationMs} ms · Storage {run.stageTimings.persistenceMs} ms</p>}
       <p className="helper">{!generation ? privacyFor(run.provider ?? 'jev')
-        : run.provider === 'local' ? 'Generated on this device by the built-in algorithm; no career text left the machine.'
-        : 'OpenCode uses its own provider configuration; the downstream recipient was not observed by jobFinder.'}</p>
+        : generatorRunPrivacy[generatorForProvider(generators, run.provider)?.id ?? 'opencode']}</p>
       {/* Both have their own views; the explanation is shown with the document it describes. */}
       {run.diagnostics?.filter(diagnostic => !['requirement_filter', 'document_explanation'].includes(diagnostic.kind)).map(diagnostic => <div key={diagnostic.position}>
         <h4>{diagnostic.kind}</h4><pre tabIndex={0} aria-label={`${diagnostic.kind} diagnostic`}>{new TextDecoder().decode(new Uint8Array(diagnostic.content))}</pre>
@@ -692,12 +693,13 @@ function EvaluationApp() {
   const historyDeletion = useRef(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const desktop = isTauri();
+  const generatorCatalogue = useDocumentGenerators(desktop);
   const engineReady = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const postgresReady = storageReady(diagnostics);
   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
   const paths = savedConfig ? careerMaterialPaths(savedConfig) : undefined;
-  // OpenCode readiness gates documents only when OpenCode is the chosen generator; the authoring hook applies it.
+  // OpenCode readiness gates documents only for a generator that requires it; the authoring hook applies it.
   const documentGate = !postgresReady || sessionOnly ? 'Connect Postgres and start a new Evaluation to save Generated Documents' : '';
   const directGate = !desktop ? 'Open the desktop app to tailor documents'
     : !savedConfig ? 'Open Settings to configure your career materials first'
@@ -706,7 +708,8 @@ function EvaluationApp() {
   const authoring = useDocumentAuthoring({
     evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths,
     availability: { saved: documentGate, direct: directGate, desktop, opencodeReady },
-    defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy,
+    defaultGenerator: savedConfig?.documentGenerator ?? generatorCatalogue?.defaultGenerator,
+    generators: generatorCatalogue === undefined ? undefined : generatorCatalogue?.generators ?? null, blocked: externalWorkBusy,
     onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
     refreshActivity: async evaluationId => {
       const version = selectionVersion.current;
@@ -976,7 +979,7 @@ function EvaluationApp() {
          <p className="helper">{run.purpose === 'document_generation' ? 'Document generation' : 'Evaluation'}</p>
          {run.priorRunId && <p className="helper">{run.purpose === 'document_generation' ? 'uses report from' : run.diagnostics?.some(d => d.kind === 'confirmations') ? 'recalculates' : 'retries'} Run {run.priorRunId}</p>}
          {run.diagnostics?.filter(diagnostic => diagnostic.kind === 'requirement_filter').map(diagnostic => <SavedRequirementFilter key={diagnostic.position} diagnostic={diagnostic} />)}
-         <RunTechnicalDetails run={run} />
+         <RunTechnicalDetails run={run} generators={generatorCatalogue?.generators} />
          {isEvaluationRun(run) && <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>}
       </li>)}</ul></details> : null}</div>;
 

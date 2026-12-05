@@ -1,10 +1,12 @@
 // "What went into this document" (plan section 2.5): the document_explanation
 // a generation Run recorded. Anything missing or malformed shows nothing.
+import { generatorNames, type DocumentGenerator, type GeneratorInfo } from './documentGenerators';
+
 type Company = { name: string | null; role: string | null; focus: string | null; source: string | null; sourceUrl: string | null };
 type LetterLine = { text: string; job: string | null; matched: string; requirement: string | null };
 type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; warnings: string[] };
 type Requirement = { title: string; status: string; evidence: { job: string | null; text: string }[] };
-type Explanation = { generator: 'algorithm' | 'opencode'; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
+type Explanation = { generator: DocumentGenerator; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const optionalText = (value: unknown) => typeof value === 'string' && value ? value : null;
@@ -74,12 +76,22 @@ function CompanyFacts({ company }: { company: Company }) {
 
 const statusLabels: Record<string, string> = { meets: 'meets', partially_meets: 'partially meets', misses: 'misses', unknown: 'unknown', conflicts: 'conflicts', direct: 'from the posting' };
 
-export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' | 'cover_letter'; explanation: unknown }) {
+type Props = {
+  kind: 'cv' | 'cover_letter';
+  explanation: unknown;
+  /** The backend's Document Generators; nothing is shown until they are known. */
+  generators: GeneratorInfo[] | null | undefined;
+};
+
+export default function DocumentExplanation({ kind, explanation, generators }: Props) {
   const parsed = parseExplanation(explanation);
-  if (!parsed) return null;
+  const recordedBy = parsed && generators?.find(info => info.id === parsed.generator);
+  if (!parsed || !recordedBy) return null;
+  const explainsEvidence = recordedBy.capabilities.explainsCvEvidence;
+  const name = generatorNames[recordedBy.id];
   let body;
-  if (parsed.generator === 'opencode') {
-    body = <><p className="helper">Written by OpenCode. jobFinder cannot observe which CV lines OpenCode used.</p>
+  if (!explainsEvidence) {
+    body = <><p className="helper">Written by {name}. jobFinder cannot observe which CV lines {name} used.</p>
       {kind === 'cover_letter' && parsed.company && <CompanyFacts company={parsed.company} />}</>;
   } else if (kind === 'cover_letter' && parsed.coverLetter) {
     const letter = parsed.coverLetter;
@@ -107,7 +119,7 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
     </>;
   } else return null;
   return <>
-    {parsed.generator === 'algorithm' && kind === 'cover_letter' && parsed.coverLetter?.warnings.map((warning, index) =>
+    {explainsEvidence && kind === 'cover_letter' && parsed.coverLetter?.warnings.map((warning, index) =>
       <p className="helper" role="status" key={index}>{warning}</p>)}
     <details className="document-explanation"><summary>What went into this document</summary>{body}</details>
   </>;

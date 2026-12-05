@@ -4,11 +4,15 @@ import { Channel, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import App, { OPEN_EVALUATION_EVENT, type Config, type Diagnostic, type Report, type Run } from './App';
 import type { GeneratedDocument } from './DocumentAuthoring';
+import { generatorCatalogue } from './testGenerators';
 
 const invoke = vi.hoisted(() => vi.fn<typeof import('@tauri-apps/api/core').invoke>());
+// The Document Generators the backend reports; a test may replace them.
+const backend = vi.hoisted(() => ({ generators: undefined as unknown }));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: Parameters<typeof invoke>) => args[0] === 'document_language_options'
     ? Promise.resolve({ detected: 'english', selected: 'english', english: null, german: null })
+    : args[0] === 'document_generators' ? Promise.resolve(backend.generators ?? generatorCatalogue)
     : invoke(...args),
   isTauri: vi.fn(),
   Channel: vi.fn().mockImplementation(() => ({})),
@@ -36,7 +40,7 @@ beforeEach(() => {
     throw new Error('Unexpected command');
   });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); window.location.hash = ''; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); window.location.hash = ''; backend.generators = undefined; });
 
 async function clickGenerate(name: string | RegExp) {
   const button = await screen.findByRole<HTMLButtonElement>('button', { name });
@@ -381,6 +385,21 @@ test('Settings chooses the default document generator and saves it with the conf
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode', careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0] } });
+});
+
+test('Settings shows the backend default generator until one is saved', async () => {
+  window.location.hash = '#/settings';
+  persisted = config;
+  backend.generators = { ...generatorCatalogue, defaultGenerator: 'opencode' };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
+    if (command === 'list_remembered_qualifications') return [];
+    return checks;
+  });
+  render(<App />);
+  const generator = await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Document generator' });
+  await waitFor(() => expect(generator.value).toBe('opencode'));
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
 });
 
 test('saves nonsecret form values, checks, and reloads the saved configuration after remount', async () => {
