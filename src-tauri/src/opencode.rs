@@ -2097,6 +2097,7 @@ mod tests {
             career_material_paths: Vec::new(),
             english_primary_cv_path: None,
             german_primary_cv_path: None,
+            prepared_paragraphs_path: None,
             primary_cvs_configured: false,
             db_host: String::new(),
             db_port: 5432,

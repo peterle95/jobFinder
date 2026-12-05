@@ -93,6 +93,68 @@ fn normalize(text: &str) -> String {
     normalized
 }
 
+const EXTRA_TOPICS: &[(&str, &[&str])] = &[
+    (
+        "internship",
+        &[
+            "internship",
+            "internships",
+            "praktikum",
+            "praktika",
+            "pflichtpraktikum",
+        ],
+    ),
+    (
+        "remote",
+        &["remote", "homeoffice", "home office", "fernarbeit"],
+    ),
+];
+
+pub(super) fn is_topic(topic: &str) -> bool {
+    EXTRA_TOPICS.iter().any(|(key, _)| *key == topic)
+        || concept_rows().any(|[key, ..]| key.trim_start_matches('*') == topic)
+}
+
+pub(super) fn topic_keys(text: &str, company: Option<&str>) -> BTreeSet<&'static str> {
+    fn words(text: &str) -> Vec<&str> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect()
+    }
+    let text = normalize(text);
+    let company = normalize(company.unwrap_or_default());
+    let company = words(&company);
+    let remaining = words(&text);
+    let mut tokens = Vec::with_capacity(remaining.len());
+    let mut rest = remaining.as_slice();
+    while let Some((&first, tail)) = rest.split_first() {
+        if !company.is_empty() && rest.starts_with(&company) {
+            tokens.push("jobfinderboundary");
+            rest = &rest[company.len()..];
+        } else {
+            tokens.push(first);
+            rest = tail;
+        }
+    }
+    let mut keys: BTreeSet<_> = meaningful_tokens(&tokens.join(" "))
+        .keys
+        .into_iter()
+        .filter_map(|key| match key {
+            Key::Concept(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    for &(key, forms) in EXTRA_TOPICS {
+        if forms.iter().any(|form| {
+            let form = words(form);
+            tokens.windows(form.len()).any(|window| window == form)
+        }) {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
 #[derive(Clone, Copy)]
 struct Concept {
     key: &'static str,
@@ -203,9 +265,11 @@ fn concept_rows() -> impl Iterator<Item = [&'static str; 6]> {
         })
 }
 
-pub(super) fn english_label(key: &Key) -> Option<&'static str> {
+pub(super) fn concept_label(key: &Key, german: bool) -> Option<&'static str> {
     let Key::Concept(key) = key else { return None };
-    concept_rows().find_map(|[id, label, ..]| (id.trim_start_matches('*') == *key).then_some(label))
+    concept_rows().find_map(|[id, en, de, ..]| {
+        (id.trim_start_matches('*') == *key).then_some(if german { de } else { en })
+    })
 }
 
 fn forms(field: &str) -> impl Iterator<Item = &str> {

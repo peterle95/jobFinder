@@ -61,7 +61,7 @@ test('built-in language override blocks a missing CV inline without affecting Op
   const cv = screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored CV' });
   expect(language.value).toBe('german');
   expect(cv.disabled).toBe(false);
-  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored both' }).disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate tailored both' }).disabled).toBe(false);
   fireEvent.change(language, { target: { value: 'english' } });
   expect(screen.getByText(missing)).not.toBeNull();
   expect(cv.disabled).toBe(true);
@@ -100,7 +100,7 @@ test('built-in generation waits for the Primary CV preflight before allowing a c
   await screen.findByDisplayValue('# Built-in CV');
 });
 
-test('Replace describes the same Primary CV and letter gates as Generate', async () => {
+test('Replace describes the same Primary CV gate as Generate', async () => {
   const missing = 'No German Primary CV is set. Add one in Settings, or choose English.';
   preflight.mockResolvedValue({ detected: 'english', selected: 'english', english: null, german: missing });
   vi.mocked(invoke).mockImplementation(async command => {
@@ -112,9 +112,8 @@ test('Replace describes the same Primary CV and letter gates as Generate', async
   fireEvent.click(screen.getByRole('button', { name: 'Generate cover letter' }));
   await screen.findByRole('button', { name: 'Replace cover letter' });
   fireEvent.change(screen.getByRole('combobox', { name: 'Document Language' }), { target: { value: 'german' } });
-  const description = `${missing} The built-in generator can make a German CV, but not a German cover letter yet.`;
   for (const name of ['Generate cover letter', 'Replace cover letter']) {
-    expect(screen.getByRole<HTMLButtonElement>('button', { name, description }).disabled).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name, description: missing }).disabled).toBe(true);
   }
 });
 
@@ -932,12 +931,40 @@ test('an empty suggestion explains what is missing and still allows a neutral le
     { request: { evaluationId: '40', kinds: ['cover_letter'], replaceExisting: false, generator: 'algorithm', company: { role: 'Data Engineer' } } }));
 });
 
+test('a German excerpt is not sent until the applicant confirms it', async () => {
+  const germanExcerpt = 'Wir entwickeln Software für Unternehmen.';
+  preflight.mockResolvedValue({ detected: 'german', selected: 'german', english: null, german: null });
+  mockCompany([{ ...contoso, name: '', focus: '', germanSection: true, germanExcerpt }]);
+  render(<AuthoringDesk saved />);
+  await screen.findByRole('button', { name: 'Use German excerpt' });
+  await clickGenerate('Generate cover letter');
+  expect(invoke).toHaveBeenCalledWith('generate_documents', { request: expect.objectContaining({
+    company: { role: contoso.role },
+  }) });
+  const confirm = screen.getByRole<HTMLButtonElement>('button', { name: 'Use German excerpt' });
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  fireEvent.click(confirm);
+  expect(screen.getByRole('button', { name: 'Remove German excerpt' })).toBeTruthy();
+  await clickGenerate('Generate cover letter');
+  expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: expect.objectContaining({
+    company: { role: contoso.role, focus: germanExcerpt, source: 'posting_german_excerpt' },
+  }) });
+  const language = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Document Language' });
+  await waitFor(() => expect(language.disabled).toBe(false));
+  fireEvent.change(language, { target: { value: 'english' } });
+  expect(screen.queryByRole('button', { name: 'Use German excerpt' })).toBeNull();
+  await clickGenerate('Generate cover letter');
+  expect(invoke).toHaveBeenLastCalledWith('generate_documents', { request: expect.objectContaining({
+    company: { role: contoso.role },
+  }) });
+});
+
 test('posting text without a phrase is shown read-only, and a German section notes the English letter', async () => {
   mockCompany([{ ...contoso, focus: '', sourceText: 'Über uns: Contoso ist ein Handelsunternehmen.', germanSection: true }]);
   render(<AuthoringDesk saved />);
   await screen.findByText('From the posting:');
   expect(screen.getByText('Über uns: Contoso ist ein Handelsunternehmen.').tagName).toBe('BLOCKQUOTE');
-  expect(screen.getByText('The built-in letter is English only.')).toBeTruthy();
+  expect(screen.getByText('English is selected for this letter.')).toBeTruthy();
   expect(screen.queryByText(/No company description was found/)).toBeNull();
   expect(field('What the company does').value).toBe('');
   expect(field('What the company does').disabled).toBe(false);
@@ -961,7 +988,7 @@ test.each([
   expect(looksGerman(value)).toBe(expected);
 });
 
-const germanHint = 'This looks German. The built-in letter is English only, so edit it to English before generating.';
+const germanHint = 'This looks German. English is selected for this letter; edit the wording to English if needed.';
 test('a German-looking role or company phrase shows an advisory hint that never blocks the letter', async () => {
   mockCompany([{ ...contoso, name: 'InnoSolv GmbH', role: 'Softwareentwickler – KI / Automationen / interne Tools', germanSection: true }]);
   render(<AuthoringDesk saved />);

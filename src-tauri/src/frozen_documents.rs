@@ -189,6 +189,7 @@ pub(crate) enum Origin<'a> {
         posting: &'a str,
         report: &'a serde_json::Value,
         snapshots: &'a [storage::Snapshot],
+        prepared_paragraphs: Option<&'a [u8]>,
     },
     Direct {
         posting: &'a str,
@@ -313,6 +314,7 @@ pub(crate) async fn execute(
             posting,
             report,
             snapshots,
+            ..
         } => (
             *posting,
             Some(*report),
@@ -332,16 +334,46 @@ pub(crate) async fn execute(
             "jobfinder-direct-documents-",
         ),
     };
+    // The opt-in posting excerpt belongs to the built-in German letter only.
+    let company_without_excerpt = company
+        .filter(|company| {
+            generator == Generator::OpenCode
+                && company.source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE)
+        })
+        .map(|company| storage::CompanyContext {
+            name: company.name.clone(),
+            role: company.role.clone(),
+            focus: None,
+            source: None,
+            source_url: None,
+        });
     let inputs = Inputs {
         posting,
         report,
         snapshots: &snapshots,
         kinds,
-        company,
+        company: company_without_excerpt.as_ref().or(company),
         started,
     };
     let produced = match generator {
-        Generator::Algorithm => algorithm_attempt(config, &inputs, short_form, requested_language),
+        Generator::Algorithm => {
+            let current;
+            let prepared = if !kinds.iter().any(|kind| kind == "cover_letter") {
+                sources::PreparedInput::NotConfigured
+            } else {
+                match &origin {
+                    Origin::Evaluation {
+                        prepared_paragraphs,
+                        ..
+                    } => sources::PreparedInput::from_snapshot(*prepared_paragraphs),
+                    Origin::Direct { .. } => {
+                        current = sources::prepared_paragraphs(config);
+                        current.as_bytes()
+                    }
+                }
+            };
+            algorithm_attempt(config, &inputs, short_form, requested_language, prepared)
+        }
         Generator::OpenCode => {
             opencode_attempt(config, &origin, &inputs, prefix, operation).await?
         }
@@ -465,6 +497,7 @@ fn algorithm_attempt(
     inputs: &Inputs<'_>,
     short_form: bool,
     requested_language: Option<DocumentLanguage>,
+    prepared: sources::PreparedInput<&[u8]>,
 ) -> Produced {
     let request = documents::Request {
         posting: inputs.posting,
@@ -505,10 +538,15 @@ fn algorithm_attempt(
                 .first()
                 .ok_or_else(|| missing_cv(language, false))?
         };
-        if config.uses_legacy_primary_cv() && language == English {
-            documents::compose(&request)
-        } else {
-            documents::compose_for_language(&request, path, bytes, language, false)
+        let legacy = config.uses_legacy_primary_cv() && language == English;
+        match prepared {
+            sources::PreparedInput::NotConfigured if legacy => documents::compose(&request),
+            sources::PreparedInput::NotConfigured => {
+                documents::compose_for_language(&request, path, bytes, language, false)
+            }
+            _ => {
+                documents::compose_with_prepared(&request, path, bytes, language, legacy, prepared)
+            }
         }
     })();
     let (documents, prompt, failure) = match output {

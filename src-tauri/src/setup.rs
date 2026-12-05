@@ -32,6 +32,8 @@ pub struct Config {
     pub english_primary_cv_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub german_primary_cv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_paragraphs_path: Option<String>,
     /// Distinguishes two deliberately empty selections from a legacy list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary_cvs_configured: bool,
@@ -241,6 +243,41 @@ fn normalize(
         ));
     }
     let mut normalized = config.clone();
+    normalized.prepared_paragraphs_path = config
+        .prepared_paragraphs_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let path = Path::new(value);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                || !path_within(path, &repository)
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                return Err(config_error(
+                    "invalid",
+                    "Choose an absolute Prepared Paragraphs Markdown path inside the vault.",
+                ));
+            }
+            if saving {
+                if let Ok(resolved) = source_file(value) {
+                    if !path_within(&resolved, &repository) {
+                        return Err(config_error(
+                            "invalid",
+                            "Prepared Paragraphs must stay inside the vault.",
+                        ));
+                    }
+                    return Ok(display_path(&resolved));
+                }
+            }
+            Ok(value.to_owned())
+        })
+        .transpose()?;
     for path in [
         &mut normalized.english_primary_cv_path,
         &mut normalized.german_primary_cv_path,
@@ -386,6 +423,7 @@ impl Store {
             career_material_paths: Vec::new(),
             english_primary_cv_path: None,
             german_primary_cv_path: None,
+            prepared_paragraphs_path: None,
             primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,

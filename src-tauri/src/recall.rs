@@ -862,6 +862,7 @@ async fn replay(id: &str, persist: bool) {
         let created = backend
             .create(storage::CreateEvaluationRequest {
                 posting: original.posting.clone(),
+                prepared_paragraphs: original.prepared_paragraphs.clone(),
                 snapshots: original
                     .snapshots
                     .iter()

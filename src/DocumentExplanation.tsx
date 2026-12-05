@@ -2,7 +2,7 @@
 // a generation Run recorded. Anything missing or malformed shows nothing.
 type Company = { name: string | null; role: string | null; focus: string | null; source: string | null; sourceUrl: string | null };
 type LetterLine = { text: string; job: string | null; matched: string; requirement: string | null };
-type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[] };
+type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; warnings: string[] };
 type Requirement = { title: string; status: string; evidence: { job: string | null; text: string }[] };
 type Explanation = { generator: 'algorithm' | 'opencode'; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
 
@@ -26,7 +26,8 @@ function parseCoverLetter(value: unknown): CoverLetter | null {
     ? { text: line.text, job: optionalText(line.job), matched: line.matched, requirement: optionalText(line.requirement) } : null);
   // Recorded since documents.algorithm.v3; older Runs and malformed values show none.
   const technologies = Array.isArray(fields.technologies) && fields.technologies.every(name => typeof name === 'string' && name) ? fields.technologies as string[] : [];
-  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies };
+  const warnings = Array.isArray(fields.warnings) ? fields.warnings.filter((warning): warning is string => typeof warning === 'string') : [];
+  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies, warnings };
 }
 
 function parseCv(value: unknown): Explanation['cv'] {
@@ -52,7 +53,7 @@ export function decodeExplanation(content: unknown): unknown {
 }
 
 function sourceLabel(company: Company) {
-  if (company.source === 'posting') return 'from the posting';
+  if (company.source === 'posting' || company.source === 'posting_german_excerpt') return 'from the posting';
   if (company.source === 'user') return 'typed by you';
   if (company.source === 'website') {
     try { return `from ${new URL(company.sourceUrl ?? '').hostname}`; }
@@ -63,11 +64,11 @@ function sourceLabel(company: Company) {
 
 function CompanyFacts({ company }: { company: Company }) {
   const source = sourceLabel(company);
-  if (!company.name && !company.role) return null;
+  if (!company.name && !company.role && !company.focus) return null;
   return <><h5>Company details</h5><ul>
     {company.name && <li>Company: {company.name}</li>}
     {company.role && <li>Role: {company.role}</li>}
-    {company.focus && <li>What the company does: {company.focus}{source && <span className="helper"> ({source})</span>}</li>}
+    {company.focus && <li>{company.source === 'posting_german_excerpt' ? 'German excerpt:' : 'What the company does:'} {company.focus}{source && <span className="helper"> ({source})</span>}</li>}
   </ul></>;
 }
 
@@ -105,5 +106,9 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
       {parsed.truncated && <p className="helper">Some CV lines were left out of this explanation to keep it small.</p>}
     </>;
   } else return null;
-  return <details className="document-explanation"><summary>What went into this document</summary>{body}</details>;
+  return <>
+    {parsed.generator === 'algorithm' && kind === 'cover_letter' && parsed.coverLetter?.warnings.map((warning, index) =>
+      <p className="helper" role="status" key={index}>{warning}</p>)}
+    <details className="document-explanation"><summary>What went into this document</summary>{body}</details>
+  </>;
 }

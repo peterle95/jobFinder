@@ -89,6 +89,7 @@ impl<'a> CommandStore<'a> {
             accepted_report: None,
             report_run_id: None,
             created_at: timestamp(),
+            prepared_paragraphs: request.prepared_paragraphs,
             snapshots: request
                 .snapshots
                 .into_iter()

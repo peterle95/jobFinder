@@ -9,6 +9,68 @@ use std::{
 
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PREPARED_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum PreparedInput<T> {
+    NotConfigured,
+    Unavailable,
+    Captured(T),
+}
+
+// Historical BYTEA encoding. Keep it at the snapshot boundary.
+const UNAVAILABLE_PREPARED_SNAPSHOT: &[u8] = &[0xff];
+
+impl PreparedInput<Vec<u8>> {
+    pub(crate) fn as_bytes(&self) -> PreparedInput<&[u8]> {
+        match self {
+            Self::NotConfigured => PreparedInput::NotConfigured,
+            Self::Unavailable => PreparedInput::Unavailable,
+            Self::Captured(bytes) => PreparedInput::Captured(bytes),
+        }
+    }
+
+    pub(crate) fn into_snapshot(self) -> Option<Vec<u8>> {
+        match self {
+            Self::NotConfigured => None,
+            Self::Unavailable => Some(UNAVAILABLE_PREPARED_SNAPSHOT.to_owned()),
+            Self::Captured(bytes) => Some(bytes),
+        }
+    }
+}
+
+impl<'a> PreparedInput<&'a [u8]> {
+    pub(crate) fn from_snapshot(bytes: Option<&'a [u8]>) -> Self {
+        match bytes {
+            None => Self::NotConfigured,
+            Some(UNAVAILABLE_PREPARED_SNAPSHOT) => Self::Unavailable,
+            Some(bytes) => Self::Captured(bytes),
+        }
+    }
+}
+
+pub(crate) fn prepared_paragraphs(config: &Config) -> PreparedInput<Vec<u8>> {
+    let Some(value) = config.prepared_paragraphs_path.as_deref() else {
+        return PreparedInput::NotConfigured;
+    };
+    let capture = || {
+        let path = source_file(value).ok()?;
+        if !same_path(Path::new(value), &path) || !path_within(&path, Path::new(&config.repository))
+        {
+            return None;
+        }
+        let file = File::open(&path).ok()?;
+        if !same_path(&opened_path(&file, &path).ok()?, &path) || !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut content = Vec::new();
+        file.take(MAX_PREPARED_BYTES as u64 + 1)
+            .read_to_end(&mut content)
+            .ok()?;
+        (content.len() <= MAX_PREPARED_BYTES).then_some(content)
+    };
+    capture().map_or(PreparedInput::Unavailable, PreparedInput::Captured)
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +302,7 @@ mod tests {
             career_material_paths: vec![selected_file.to_string_lossy().into_owned()],
             english_primary_cv_path: None,
             german_primary_cv_path: None,
+            prepared_paragraphs_path: None,
             primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,
@@ -302,6 +365,7 @@ mod tests {
             career_material_paths: Vec::new(),
             english_primary_cv_path: None,
             german_primary_cv_path: None,
+            prepared_paragraphs_path: None,
             primary_cvs_configured: false,
             db_host: "127.0.0.1".into(),
             db_port: 5432,

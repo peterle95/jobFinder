@@ -212,6 +212,7 @@ async fn create_evaluation(
     let result = backend
         .create(storage::CreateEvaluationRequest {
             posting,
+            prepared_paragraphs: sources::prepared_paragraphs(&config).into_snapshot(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
         })
         .await;
@@ -267,6 +268,7 @@ async fn start_evaluation(
     let created = backend
         .create(storage::CreateEvaluationRequest {
             posting: posting.clone(),
+            prepared_paragraphs: sources::prepared_paragraphs(&config).into_snapshot(),
             snapshots: snapshots.into_iter().map(Into::into).collect(),
         })
         .await;
@@ -446,6 +448,7 @@ async fn generate_documents(
         }
         let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
+            prepared_paragraphs: evaluation.prepared_paragraphs.as_deref(),
         }, &kinds, company.as_ref(), request.short_form, request.document_language, &operation).await?;
         storage::persist_generation(
             &pool,

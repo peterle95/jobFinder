@@ -37,18 +37,17 @@ type Options = {
 
 const opencodeUnavailableNotice = 'OpenCode could not be reached. Check its readiness in Settings, then retry; existing documents and edits are preserved.';
 // Fixed native messages of the built-in generator (documents.rs); shown as they are.
-const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'primary_cv_not_in_evaluation', 'primary_cv_language_mismatch', 'primary_cv_unavailable', 'german_cover_letter_unsupported', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
-const germanCoverLetterUnsupported = 'The built-in generator can make a German CV, but not a German cover letter yet.';
+const builtInErrors = ['primary_cv_missing', 'primary_cv_unsupported', 'primary_cv_encoding', 'primary_cv_not_english', 'primary_cv_not_in_evaluation', 'primary_cv_language_mismatch', 'primary_cv_unavailable', 'no_requirements', 'no_supported_requirements', 'invalid_report'];
 const documentName = (kind: DocumentKind) => kind === 'cv' ? 'CV' : 'cover letter';
 
 // Company details the user confirms for one cover letter (ADR 0011). They live
 // only in this hook and in the generation request; native validation is authoritative.
 type CompanyField = 'name' | 'role' | 'focus';
-type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean; websiteCandidates: string[] };
+type CompanySuggestion = Record<CompanyField, string> & { sourceText: string; germanSection: boolean; germanExcerpt: string; websiteCandidates: string[] };
 // What one website lookup returned; it is used once, for this authoring context only.
 type WebsiteResult = { focus: string; sourceText: string; sourceUrl: string; host: string };
-type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion; website: string; websiteResult?: WebsiteResult; websiteMessage?: string };
-type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'website' | 'user'; sourceUrl?: string };
+type CompanyDetails = { values: Record<CompanyField, string>; edited: CompanyField[]; suggestion?: CompanySuggestion; confirmedExcerpt?: string; website: string; websiteResult?: WebsiteResult; websiteMessage?: string };
+type CompanyPayload = { name?: string; role?: string; focus?: string; source?: 'posting' | 'posting_german_excerpt' | 'website' | 'user'; sourceUrl?: string };
 const companyFields: CompanyField[] = ['name', 'role', 'focus'];
 const emptyCompany: CompanyDetails = { values: { name: '', role: '', focus: '' }, edited: [], website: '' };
 const companyLimits: Record<CompanyField, number> = { name: 120, role: 120, focus: 200 };
@@ -58,13 +57,13 @@ const companyErrors: Record<CompanyField, string> = {
   role: `Role: use at most 120 characters ${plainLine}.`,
   focus: `What the company does: use at most 200 characters ${plainLine}. Describe the company in the third person (not starting with we, our or I) and leave out links.`,
 };
-const germanHint = 'This looks German. The built-in letter is English only, so edit it to English before generating.';
+const germanHint = 'This looks German. English is selected for this letter; edit the wording to English if needed.';
 const noCompanyDescription = 'No company description was found in the posting. Type one, look up the company website, or generate a neutral letter without it.';
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 function parseSuggestion(value: unknown): CompanySuggestion {
   const record: Record<string, unknown> = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const candidates = Array.isArray(record.websiteCandidates) ? record.websiteCandidates.map(text).filter(Boolean) : [];
-  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true, websiteCandidates: candidates };
+  return { name: text(record.name), role: text(record.role), focus: text(record.focus), sourceText: text(record.sourceText), germanSection: record.germanSection === true, germanExcerpt: text(record.germanExcerpt), websiteCandidates: candidates };
 }
 // The host the lookup button names. Native validation decides whether it may be fetched.
 function websiteHost(value: string) {
@@ -97,7 +96,7 @@ function companyValueValid(field: CompanyField, value: string) {
   const lower = value.toLowerCase();
   return !['we', 'our', 'i'].includes(lower.match(/^[\p{Alphabetic}\p{N}]*/u)![0]) && !lower.includes('http') && !lower.includes('www.');
 }
-// The built-in letter is English only (ADR 0011). A prefilled Role or company
+// For an English letter, a prefilled Role or company
 // phrase in the posting's language gets an advisory hint; it never blocks.
 const germanWords = new Set(['und', 'für', 'mit', 'der', 'die', 'das', 'im', 'bei', 'oder', 'zur', 'zum']);
 const germanStems = ['entwickler', 'ingenieur', 'leiter', 'berater', 'mitarbeiter', 'sachbearbeiter', 'referent', 'kaufmann', 'kauffrau',
@@ -163,7 +162,6 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const override = languageChoice?.key === languageKey ? languageChoice.language : undefined;
   const language = override ?? options?.selected;
   const cvGate = language ? options?.[language] : undefined;
-  const letterGate = generator === 'algorithm' && language === 'german' ? germanCoverLetterUnsupported : '';
   useEffect(() => {
     if (!checkLanguage) return;
     let current = true;
@@ -200,15 +198,22 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const setReplaceKinds = (kinds: DocumentKind[]) => setReplacements(previous => ({ ...previous, [contextKey]: kinds }));
   const company = companies[contextKey] ?? emptyCompany;
   const companyName = normalised('name', company.values.name);
-  const companyFocus = companyName ? normalised('focus', company.values.focus) : '';
+  const germanLetter = generator === 'algorithm' && language === 'german';
+  const germanExcerpt = germanLetter ? company.suggestion?.germanExcerpt : undefined;
+  const confirmedExcerpt = germanExcerpt && company.confirmedExcerpt === germanExcerpt ? germanExcerpt : undefined;
+  const focusValue = germanLetter && !company.edited.includes('focus') ? '' : company.values.focus;
+  const companyFocus = companyName ? normalised('focus', focusValue) : '';
   // The phrase field is disabled without a company name, so it is neither checked nor sent then.
-  const companyProblems = companyFields.filter(field => (field !== 'focus' || companyName) && !companyValueValid(field, normalised(field, company.values[field])));
+  const companyProblems = companyFields.filter(field => (field !== 'focus' || companyName && !confirmedExcerpt) && !companyValueValid(field, normalised(field, field === 'focus' ? focusValue : company.values[field])));
   const companyPayload = (): CompanyPayload | undefined => {
     const role = normalised('role', company.values.role);
     const payload: CompanyPayload = {};
     if (companyName) payload.name = companyName;
     if (role) payload.role = role;
-    if (companyFocus) {
+    if (confirmedExcerpt) {
+      payload.focus = confirmedExcerpt;
+      payload.source = 'posting_german_excerpt';
+    } else if (companyFocus) {
       payload.focus = companyFocus;
       const site = company.websiteResult;
       if (site?.focus && companyFocus === normalised('focus', site.focus)) {
@@ -221,7 +226,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const updateCompany = (key: string, update: (current: CompanyDetails) => CompanyDetails) =>
     setCompanies(previous => ({ ...previous, [key]: update(previous[key] ?? emptyCompany) }));
   const setCompanyField = (field: CompanyField, value: string) => updateCompany(contextKey, current =>
-    ({ ...current, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] }));
+    ({ ...current, confirmedExcerpt: field === 'role' ? current.confirmedExcerpt : undefined, values: { ...current.values, [field]: value }, edited: current.edited.includes(field) ? current.edited : [...current.edited, field] }));
   const website = company.website;
   const host = websiteHost(website);
 
@@ -240,7 +245,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       const current = previous[key] ?? emptyCompany;
       const values = { ...current.values };
       companyFields.forEach(field => { if (!current.edited.includes(field) && suggestion[field]) values[field] = suggestion[field]; });
-      return { ...previous, [key]: { ...current, values, suggestion } };
+      const confirmedExcerpt = values.name === current.values.name && suggestion.germanExcerpt === current.confirmedExcerpt ? current.confirmedExcerpt : undefined;
+      return { ...previous, [key]: { ...current, values, suggestion, confirmedExcerpt } };
     });
   }
   const suggestForSavedEvaluation = useEffectEvent(() => void suggestCompany());
@@ -400,6 +406,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       }
     } finally {
       if (!keepLanguage && requested === 'algorithm') setLanguageChoice(current => current?.key === languageKey ? undefined : current);
+      if (!keepLanguage && confirmed?.source === 'posting_german_excerpt' && isResetVersionCurrent()) {
+        updateCompany(contextKey, current => ({ ...current, confirmedExcerpt: undefined }));
+      }
       finish(request);
     }
   }
@@ -467,12 +476,11 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   function generationEligibility(kinds: DocumentKind[]) {
     const letter = kinds.includes('cover_letter');
     const blockedCv = generator === 'algorithm' && !!cvGate;
-    const blockedLetter = letter && !!letterGate;
     return {
-      disabled: workBusy || !availability.desktop || !!gate || !!preflightGate || blockedCv || blockedLetter
+      disabled: workBusy || !availability.desktop || !!gate || !!preflightGate || blockedCv
         || (origin === 'saved' ? !evaluation : !paths || !posting.trim()) || (letter && companyInvalid),
       'aria-describedby': describedBy(!!gate && gateId, !!preflightGate && `${gateId}-language`,
-        blockedCv && `${gateId}-cv`, blockedLetter && `${gateId}-letter`),
+        blockedCv && `${gateId}-cv`),
     };
   }
   const englishLetter = generator === 'algorithm' && language !== 'german';
@@ -485,7 +493,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const companyFieldset = <fieldset className="company-details">
     <legend>Company details for the cover letter</legend>
     <p className="helper">Suggested from the posting; edit anything that is wrong. Generating a cover letter uses these values for that letter only. They are not saved in your settings.</p>
-    {englishLetter && suggestion?.germanSection && <p className="helper">The built-in letter is English only.</p>}
+    {englishLetter && suggestion?.germanSection && <p className="helper">English is selected for this letter.</p>}
     <label>Company<input value={company.values.name} disabled={workBusy} aria-invalid={companyProblems.includes('name')}
       aria-describedby={companyProblems.includes('name') ? `${companyId}-name-error` : undefined} onChange={event => setCompanyField('name', event.target.value)} /></label>
     {companyProblems.includes('name') && <p className="field-error" id={`${companyId}-name-error`}>{companyErrors.name}</p>}
@@ -493,20 +501,27 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       aria-describedby={describedBy(companyProblems.includes('role') && `${companyId}-role-error`, germanRole && `${companyId}-role-german`)} onChange={event => setCompanyField('role', event.target.value)} /></label>
     {companyProblems.includes('role') && <p className="field-error" id={`${companyId}-role-error`}>{companyErrors.role}</p>}
     {germanRole && <p className="helper" id={`${companyId}-role-german`}>{germanHint}</p>}
-    <label className="company-focus"><span>{companyName || 'Company'} …</span><input aria-label="What the company does" value={company.values.focus}
+    <label className="company-focus"><span>{companyName || 'Company'} …</span><input aria-label="What the company does" value={focusValue}
       disabled={workBusy || !companyName} aria-invalid={companyProblems.includes('focus')}
       aria-describedby={describedBy(!companyName ? `${companyId}-focus-hint` : companyProblems.includes('focus') && `${companyId}-focus-error`, germanFocus && `${companyId}-focus-german`)}
       onChange={event => setCompanyField('focus', event.target.value)} /></label>
     {!companyName && <p className="helper" id={`${companyId}-focus-hint`}>Enter the company name first; the letter completes the sentence “Company …”.</p>}
     {companyProblems.includes('focus') && <p className="field-error" id={`${companyId}-focus-error`}>{companyErrors.focus}</p>}
     {germanFocus && <p className="helper" id={`${companyId}-focus-german`}>{germanHint}</p>}
-    {companyName && companyFocus && !companyInvalid && <p className="helper company-preview">The letter will say: {companyName} {companyFocus}.</p>}
-    {!companyFocus && (suggestion?.sourceText
+    {!confirmedExcerpt && companyName && companyFocus && !companyInvalid && <p className="helper company-preview">{germanLetter ? 'Company Description:' : 'The letter will say:'} {companyName} {companyFocus}.</p>}
+    {germanExcerpt && <div className="company-source">
+      <p className="helper">German excerpt from the posting:</p><blockquote>{germanExcerpt}</blockquote>
+      <button type="button" disabled={workBusy} onClick={() => updateCompany(contextKey, current => ({
+        ...current, confirmedExcerpt: confirmedExcerpt ? undefined : germanExcerpt,
+      }))}>{confirmedExcerpt ? 'Remove German excerpt' : 'Use German excerpt'}</button>
+    </div>}
+    {germanLetter && suggestion && !germanExcerpt && !companyFocus && <p className="helper">No German company excerpt was found. Type a German description or leave it blank.</p>}
+    {!germanLetter && !companyFocus && (suggestion?.sourceText
       ? <div className="company-source"><p className="helper">From the posting:</p><blockquote>{suggestion.sourceText}</blockquote></div>
       : suggestion && <p className="helper">{noCompanyDescription}</p>)}
-    {websiteResult?.sourceText && <div className="company-source"><p className="helper">From {websiteResult.host}:</p><blockquote>{websiteResult.sourceText}</blockquote></div>}
+    {!germanLetter && websiteResult?.sourceText && <div className="company-source"><p className="helper">From {websiteResult.host}:</p><blockquote>{websiteResult.sourceText}</blockquote></div>}
     <div className="actions"><button type="button" onClick={() => void suggestCompany(true)} disabled={!availability.desktop || !posting.trim() || workBusy}>Fill from posting</button></div>
-    <div className="company-website">
+    {!germanLetter && <div className="company-website">
       <label>Company website<input value={website} disabled={workBusy} inputMode="url" placeholder="https://example.com"
         aria-describedby={host ? `${companyId}-website-hint` : undefined} onChange={event => updateCompany(contextKey, current => ({ ...current, website: event.target.value }))} /></label>
       {candidates.length > 0 && <div className="company-candidates" role="group" aria-label="Links in the posting"><span className="helper">Links in the posting:</span>
@@ -519,7 +534,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       </div>
       {lookingUp && <p className="helper" role="status">Requesting the public page at {host}...</p>}
       {company.websiteMessage && <p className="field-error" role="alert">{company.websiteMessage}</p>}
-    </div>
+    </div>}
   </fieldset>;
   const workspace = <section className={`generated-documents${origin === 'direct' ? ' direct-documents' : ''}`} aria-label={origin === 'saved' ? 'Generated documents' : 'Tailored documents'}>
     <h3>{origin === 'saved' ? 'Generated documents' : 'Tailor a CV / cover letter — no evaluation needed'}</h3>
@@ -550,9 +565,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         setLanguageRetry(retry => retry + 1);
       }}>Recheck Primary CVs</button>}
       {cvGate && <p className="field-error" id={`${gateId}-cv`}>{cvGate}</p>}
-      {letterGate && <p className="helper" id={`${gateId}-letter`}>{letterGate}</p>}
     </div>}
-    {!letterGate && companyFieldset}
+    {companyFieldset}
     {generator === 'algorithm' && <div className="document-short-form">
       <label><input type="checkbox" checked={shortForm} disabled={!!gate || !!cvGate || !availability.desktop || workBusy}
         aria-describedby={shortFormHint} onChange={event => setShortForm(event.target.checked)} /> Short form</label>

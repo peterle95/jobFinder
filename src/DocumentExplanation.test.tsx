@@ -11,6 +11,16 @@ const explanation = (overrides: Record<string, unknown>) => ({ version: 1, gener
 const letter = (form: string, lines: unknown[], dropped = 0) => ({ form, lines, dropped });
 const panel = () => screen.getByText('What went into this document').closest('details')!;
 
+test('Prepared Paragraph warnings appear without opening the explanation', () => {
+  const warning = 'Skipped Prepared Paragraph Availability (line 3): invalid metadata or prose.';
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({
+    coverLetter: { ...letter('neutral', []), warnings: [warning] },
+  })} />);
+  expect(screen.getByRole('status').textContent).toBe(warning);
+  expect(panel().open).toBe(false);
+  expect(panel().contains(screen.getByRole('status'))).toBe(false);
+});
+
 test('a company-matched letter lists the company facts and where each CV line came from', () => {
   render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter: letter('company_match', [companyLine, requirementLine], 2) })} />);
   expect(panel().open).toBe(false);
@@ -44,6 +54,14 @@ test('a company letter without a matching CV line says so', () => {
   expect(text).toContain('No CV line matched the company description.');
   expect(text).toContain('1 further line was left out to keep the letter on one page.');
   expect(text).not.toContain('No company description was used.');
+});
+
+test('an unnamed German excerpt still shows its source', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({
+    company: { focus: 'Wir entwickeln Software für Unternehmen.', source: 'posting_german_excerpt' },
+    coverLetter: letter('company', []),
+  })} />);
+  expect(panel().textContent).toContain('German excerpt: Wir entwickeln Software für Unternehmen. (from the posting)');
 });
 
 test('a neutral letter says no company description was used', () => {

@@ -94,9 +94,9 @@ pub struct GenerateDocumentsRequest {
 pub struct CompanyContext {
     pub name: Option<String>,
     pub role: Option<String>,
-    /// Completes "{name} ..." in the cover letter.
+    /// Completes "{name} ..." or carries a confirmed German posting excerpt.
     pub focus: Option<String>,
-    /// Where the focus came from: `posting`, `website` or `user`.
+    /// Where the focus came from: `posting`, `website`, `user` or `posting_german_excerpt`.
     pub source: Option<String>,
     pub source_url: Option<String>,
 }
@@ -123,13 +123,17 @@ pub fn validate_company_context(
     let invalid = || error("invalid", INVALID_MESSAGE);
     let name = clean(&company.name);
     let role = clean(&company.role);
+    let source = clean(&company.source);
+    let german_excerpt = source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE);
     let focus = clean(&company.focus).map(|focus| {
+        if german_excerpt {
+            return focus;
+        }
         focus
             .strip_suffix('.')
             .map(|stripped| stripped.trim_end().to_string())
             .unwrap_or(focus)
     });
-    let source = clean(&company.source);
     let source_url = clean(&company.source_url);
     if name
         .as_deref()
@@ -137,13 +141,21 @@ pub fn validate_company_context(
         || role
             .as_deref()
             .is_some_and(|role| !crate::company::plain_value(role, crate::company::ROLE_MAX))
-        || focus
-            .as_deref()
-            .is_some_and(|focus| focus.is_empty() || !crate::company::plain_focus(focus))
-        || (focus.is_some() && name.is_none())
-        || source
-            .as_deref()
-            .is_some_and(|source| !matches!(source, "posting" | "website" | "user"))
+        || focus.as_deref().is_some_and(|focus| {
+            if german_excerpt {
+                !crate::company::german_excerpt_value(focus)
+            } else {
+                focus.is_empty() || !crate::company::plain_focus(focus)
+            }
+        })
+        || (german_excerpt && focus.is_none())
+        || (!german_excerpt && focus.is_some() && name.is_none())
+        || source.as_deref().is_some_and(|source| {
+            !matches!(
+                source,
+                "posting" | "website" | "user" | crate::company::GERMAN_EXCERPT_SOURCE
+            )
+        })
         || source_url.as_deref().is_some_and(|url| {
             source.as_deref() != Some("website")
                 || !crate::company::plain_value(url, SOURCE_URL_MAX)
@@ -259,6 +271,7 @@ pub struct StageTimings {
 pub struct CreateEvaluationRequest {
     pub posting: String,
     pub snapshots: Vec<SnapshotInput>,
+    pub prepared_paragraphs: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -288,6 +301,8 @@ pub struct Evaluation {
     pub report_run_id: Option<String>,
     pub created_at: String,
     pub snapshots: Vec<Snapshot>,
+    #[serde(skip)]
+    pub prepared_paragraphs: Option<Vec<u8>>,
     pub runs: Vec<Run>,
     pub documents: Vec<GeneratedDocument>,
 }
@@ -520,6 +535,13 @@ fn validate_document_edit(
 
 pub(crate) fn validate_create(request: &CreateEvaluationRequest) -> Result<(), StorageError> {
     validate_submission(&request.posting, request.snapshots.len())?;
+    if request
+        .prepared_paragraphs
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > crate::sources::MAX_PREPARED_BYTES)
+    {
+        return Err(error("invalid", INVALID_MESSAGE));
+    }
     let mut total = 0_usize;
     for snapshot in &request.snapshots {
         total = total
@@ -679,9 +701,10 @@ pub async fn create_evaluation(
     validate_create(&request)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     let row = sqlx::query(
-        "INSERT INTO evaluations (posting) VALUES ($1) RETURNING id::text, created_at::text",
+        "INSERT INTO evaluations (posting, prepared_paragraphs) VALUES ($1, $2) RETURNING id::text, created_at::text",
     )
     .bind(&request.posting)
+    .bind(request.prepared_paragraphs.as_deref())
     .fetch_one(&mut *transaction)
     .await
     .map_err(operation_error)?;
@@ -726,6 +749,7 @@ pub async fn create_evaluation(
         report_run_id: None,
         created_at,
         snapshots,
+        prepared_paragraphs: request.prepared_paragraphs,
         runs: Vec::new(),
         documents: Vec::new(),
     })
@@ -1315,7 +1339,7 @@ async fn load_evaluation_on(
     evaluation_id: &str,
 ) -> Result<Evaluation, StorageError> {
     let evaluation_id = id(evaluation_id)?;
-    let row = sqlx::query("SELECT e.id::text, posting, lifecycle, c.report, created_at::text, c.run_id::text FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id WHERE e.id = $1")
+    let row = sqlx::query("SELECT e.id::text, posting, lifecycle, c.report, created_at::text, c.run_id::text, prepared_paragraphs FROM evaluations e JOIN current_evaluation_reports c ON c.evaluation_id = e.id WHERE e.id = $1")
         .bind(evaluation_id)
         .fetch_optional(&mut *connection)
         .await
@@ -1390,6 +1414,7 @@ async fn load_evaluation_on(
         accepted_report: row.get(3),
         report_run_id: row.get(5),
         created_at: row.get(4),
+        prepared_paragraphs: row.get(6),
         snapshots: snapshot_rows
             .into_iter()
             .map(|snapshot| Snapshot {
@@ -1953,6 +1978,7 @@ mod tests {
                 CreateEvaluationRequest {
                     posting: "provenance posting".into(),
                     snapshots: vec![snapshot("cv.md", b"cv")],
+                    prepared_paragraphs: None,
                 },
             )
             .await
@@ -2094,7 +2120,7 @@ mod tests {
         let outcome = tokio::spawn(async move {
             let pool = &exercise_pool;
             let evaluation = create_evaluation(pool, CreateEvaluationRequest {
-                posting: "German B2\nRust systems".into(), snapshots: vec![snapshot("cv.md", b"career")],
+                posting: "German B2\nRust systems".into(), snapshots: vec![snapshot("cv.md", b"career")], prepared_paragraphs: None,
             }).await.unwrap();
             let report = json!({"score": 0, "recommendation": "Insufficient evidence", "criteria": [
                 {"title": "German B2", "weight": 80, "status": "unknown", "rationale": "No evidence.", "evidence": []},
@@ -2153,7 +2179,7 @@ mod tests {
                 &Default::default(), false, &remembered, &Default::default()).unwrap();
             assert_eq!(suggested["criteria"][0]["suggestion"]["verdict"], "have");
             assert_eq!(suggested["criteria"][1]["suggestion"]["verdict"], "have_not");
-            let rephrased = create_evaluation(pool, CreateEvaluationRequest { posting: posting.into(), snapshots: vec![] }).await.unwrap();
+            let rephrased = create_evaluation(pool, CreateEvaluationRequest { posting: posting.into(), snapshots: vec![], prepared_paragraphs: None }).await.unwrap();
             let prior = append_run_and_set_evaluation(pool, run(&rephrased.id, None), "accepted", Some(suggested.clone())).await.unwrap();
             let confirmed = recalculate_evaluation(pool, &rephrased.id, &prior.id, &choices).await.unwrap();
             assert_eq!(confirmed.accepted_report.unwrap()["score"], 50);
@@ -2242,6 +2268,7 @@ mod tests {
                 CreateEvaluationRequest {
                     posting: "immutable posting one".into(),
                     snapshots: vec![snapshot("C:\\source\\cv.bin", &[0, 255, 1])],
+                    prepared_paragraphs: None,
                 },
             )
             .await
@@ -2251,6 +2278,7 @@ mod tests {
                 CreateEvaluationRequest {
                     posting: "posting two".into(),
                     snapshots: vec![snapshot("C:\\source\\notes.md", b"notes")],
+                    prepared_paragraphs: None,
                 },
             )
             .await
@@ -2432,6 +2460,7 @@ mod tests {
             let older = create_evaluation(&restarted, CreateEvaluationRequest {
                 posting: "Old role\nRust 100% _literal".into(),
                 snapshots: vec![snapshot("cv.md", b"frozen source")],
+                prepared_paragraphs: None,
             }).await.unwrap();
             restarted.execute("INSERT INTO evaluations (posting) SELECT 'Newer posting ' || n FROM generate_series(1, 105) n").await.unwrap();
             assert_eq!(list_evaluations(&restarted, "").await.unwrap().len(), 100);

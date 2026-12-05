@@ -2456,13 +2456,18 @@ fn postgres_upgraded_history_composes_retry_confirmation_and_document_authoring(
         .fetch_all(&database.pool),
     )
     .unwrap();
-    assert_eq!(applied.len(), 10);
     assert_eq!(
         &applied[..9],
         previously_applied.as_slice(),
         "upgrade must retain applied migration checksums"
     );
-    assert_eq!(applied[9].0, 202610080010);
+    assert_eq!(
+        applied[9..]
+            .iter()
+            .map(|(version, _)| *version)
+            .collect::<Vec<_>>(),
+        [202610080010, 202611240011],
+    );
 
     // Manually switch and save the current Provider; retry must use frozen bytes.
     std::env::remove_var("JOBFINDER_FAKE_JEV");
@@ -3460,15 +3465,96 @@ fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
 }
 
 #[test]
-fn direct_german_cv_uses_current_primary_cv_and_preserves_job_dates() {
+fn direct_prepared_paragraphs_read_current_text_and_warn_on_missing_file() {
+    let mut fixture = Fixture::new();
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let path = cv.with_file_name("paragraphs.md");
+    fixture.config.prepared_paragraphs_path = Some(path.to_string_lossy().into_owned());
+    fixture.save_config();
+    let generate = || {
+        fixture
+            .call(
+                "generate_documents_direct",
+                direct_from(&cv, json!(["cover_letter"])),
+            )
+            .unwrap()
+    };
+    let missing = generate();
+    assert!(missing["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Systems developer."));
+    assert!(missing["explanation"]["coverLetter"]["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
+    std::fs::write(
+        &path,
+        "## Availability\nlang: en | slot: closing\n\nAvailable in May.",
+    )
+    .unwrap();
+    let current = generate();
+    assert!(current["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Available in May."));
+    assert_eq!(
+        current["explanation"]["coverLetter"]["preparedParagraphs"][0]["title"],
+        "Availability"
+    );
+    assert!(current["explanation"]["coverLetter"]["warnings"].is_null());
+}
+
+#[test]
+fn postgres_prepared_paragraphs_generation_and_replace_keep_frozen_text() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let path = cv.with_file_name("paragraphs.md");
+    let mut start = submit();
+    start["paths"] = json!([cv]);
+    let old = fixture.call("start_evaluation", start.clone()).unwrap();
+    let markdown = "## Availability\nlang: en | slot: closing\n\nAvailable in May.";
+    std::fs::write(&path, markdown).unwrap();
+    fixture.config.prepared_paragraphs_path = Some(path.to_string_lossy().into_owned());
+    fixture.save_config();
+    let evaluation = fixture.call("start_evaluation", start).unwrap();
+    assert!(evaluation["preparedParagraphs"].is_null());
+    assert_eq!(evaluation["snapshots"].as_array().unwrap().len(), 1);
+    let generate = |id: &Value, replace| {
+        fixture.call("generate_documents", json!({"request": {
+            "evaluationId": id, "kinds": ["cover_letter"], "replaceExisting": replace, "documentLanguage": "english"
+        }})).unwrap()[0]["content"].as_str().unwrap().to_owned()
+    };
+    std::fs::write(&path, markdown.replace("May", "July")).unwrap();
+    let legacy = generate(&old["id"], false);
+    assert!(!legacy.contains("Available in July."));
+    assert!(legacy.contains("Systems developer."));
+    assert!(generate(&evaluation["id"], false).contains("Available in May."));
+    std::fs::remove_file(&path).unwrap();
+    assert!(generate(&evaluation["id"], true).contains("Available in May."));
+}
+
+#[test]
+fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
     let mut fixture = Fixture::new();
     let english = primary_cv(&mut fixture, ENGLISH_CV);
     let german = english.with_file_name("lebenslauf.md");
+    let paragraphs = english.with_file_name("paragraphs.md");
+    std::fs::write(
+        &paragraphs,
+        "## English\nlang: en | slot: closing\n\nAvailable in June.\n\n\
+         ## Deutsch\nlang: de | slot: closing\n\nIch kann  im Juni anfangen.",
+    )
+    .unwrap();
     let cv = include_str!("fixtures/examples/cv-de.md");
     std::fs::write(&german, cv).unwrap();
     let mut config = serde_json::to_value(&fixture.config).unwrap();
     config["englishPrimaryCvPath"] = json!(english);
     config["germanPrimaryCvPath"] = json!(german);
+    config["preparedParagraphsPath"] = json!(paragraphs);
     config["careerMaterialPaths"] = json!([]);
     assert_eq!(
         fixture
@@ -3499,12 +3585,45 @@ fn direct_german_cv_uses_current_primary_cv_and_preserves_job_dates() {
         .contains("Nora Updated"));
 
     request["request"]["kinds"] = json!(["cv", "cover_letter"]);
+    request["request"]["company"] = json!({"name": "Acme", "role": "Softwareentwicklerin"});
+    let generated = fixture
+        .call("generate_documents_direct", request.clone())
+        .unwrap();
+    let letter = generated["documents"][1]["content"].as_str().unwrap();
+    assert!(letter.starts_with("Nora Updated\n\n"));
+    assert!(letter
+        .contains("**Bewerbung als Softwareentwicklerin**\n\nSehr geehrte Damen und Herren,\n\n"));
+    assert_eq!(letter.lines().last(), Some("Anlagen"));
+    assert!(letter.contains("\n\nIch kann  im Juni anfangen.\n\n"));
+    assert!(!letter.contains("Available in June."));
     assert_eq!(
-        fixture
-            .call("generate_documents_direct", request.clone())
-            .unwrap_err()["code"],
-        "german_cover_letter_unsupported"
+        generated["explanation"]["coverLetter"]["preparedParagraphs"][0]["title"],
+        "Deutsch"
     );
+    let excerpt = "Kieselwerk Energie entwickelt Software für kommunale Energieteams.";
+    assert!(!letter.contains(excerpt));
+    request["request"]["kinds"] = json!(["cover_letter"]);
+    let generate_letter = |request: Value| {
+        fixture.call("generate_documents_direct", request).unwrap()["documents"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    request["request"]["company"]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    request["request"]["company"]["focus"] = json!(excerpt);
+    request["request"]["company"]["source"] = json!("posting_german_excerpt");
+    assert!(generate_letter(request.clone())
+        .contains(&format!("In Ihrer Stellenanzeige heißt es: „{excerpt}“")));
+    request["request"]["company"]["focus"] = json!("Wir entwickeln Software für die Logistik.");
+    assert!(!generate_letter(request.clone()).contains("für die Logistik"));
+    request["request"]["company"] = json!({
+        "name": "Acme", "focus": "entwickelt Software für kommunale Energieteams", "source": "user"
+    });
+    assert!(generate_letter(request.clone())
+        .contains("Acme entwickelt Software für kommunale Energieteams."));
     request["request"]["kinds"] = json!(["cv"]);
     request["request"]["documentLanguage"] = json!("english");
     let generated = fixture.call("generate_documents_direct", request).unwrap();
@@ -3563,16 +3682,28 @@ fn postgres_german_generation_and_replace_use_only_the_matching_frozen_cv() {
     let en = repository.join("english.md");
     let de = repository.join("german.md");
     let other = repository.join("portfolio.md");
+    let paragraphs = repository.join("paragraphs.md");
+    let frozen_availability = "Ich kann im Juni anfangen.";
+    std::fs::write(
+        &paragraphs,
+        format!("## Verfügbarkeit\nlang: de | slot: closing\n\n{frozen_availability}"),
+    )
+    .unwrap();
     let cv = include_str!("fixtures/examples/cv-de.md");
     std::fs::write(&en, ENGLISH_CV).unwrap();
     std::fs::write(&de, cv).unwrap();
     std::fs::write(&other, "Supplementary evidence").unwrap();
     fixture.config.english_primary_cv_path = Some(en.to_string_lossy().into_owned());
     fixture.config.german_primary_cv_path = Some(de.to_string_lossy().into_owned());
+    fixture.config.prepared_paragraphs_path = Some(paragraphs.to_string_lossy().into_owned());
     fixture.save_config();
 
     let mut start = submit();
     start["paths"] = json!([other, de, en]);
+    let excerpt = "Wir entwickeln Software für Unternehmen.";
+    start["posting"] = json!(format!(
+        "Requirements:\nRust systems experience\n\nÜber uns:\n{excerpt}"
+    ));
     let evaluation = fixture.call("start_evaluation", start).unwrap();
     assert_eq!(evaluation["lifecycle"], "accepted");
     let frozen_paths: Vec<_> = evaluation["snapshots"]
@@ -3593,6 +3724,28 @@ fn postgres_german_generation_and_replace_use_only_the_matching_frozen_cv() {
     };
     assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
     std::fs::write(&de, cv.replace("Nora Linden", "Unfrozen edit")).unwrap();
+    std::fs::write(
+        &paragraphs,
+        "## Verfügbarkeit\nlang: de | slot: closing\n\nIch kann im August anfangen.",
+    )
+    .unwrap();
+    let mut letter_request = request.clone();
+    letter_request["request"]["kinds"] = json!(["cover_letter"]);
+    let letter = generate_content(&fixture, letter_request.clone());
+    assert!(letter.starts_with("Nora Linden\n\n"));
+    assert!(letter.contains("Sehr geehrte Damen und Herren,"));
+    assert!(!letter.contains("Unfrozen edit"));
+    assert!(letter.contains(frozen_availability));
+    assert!(!letter.contains("im August"));
+    assert!(!letter.contains(excerpt));
+    letter_request["request"]["replaceExisting"] = json!(true);
+    assert_eq!(generate_content(&fixture, letter_request.clone()), letter);
+    letter_request["request"]["company"] = json!({
+        "focus": excerpt, "source": "posting_german_excerpt"
+    });
+    let replaced = generate_content(&fixture, letter_request);
+    assert!(replaced.contains(&format!("In Ihrer Stellenanzeige heißt es: „{excerpt}“")));
+    assert!(replaced.contains(frozen_availability));
     request["request"]["replaceExisting"] = json!(true);
     assert!(generate_content(&fixture, request.clone()).contains("Nora Linden"));
     std::fs::remove_file(&de).unwrap();

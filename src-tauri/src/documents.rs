@@ -3,9 +3,10 @@
 //! The Primary CV is the only source of wording about the applicant.
 //! Requirements select and order existing CV lines; no requirement text,
 //! paraphrase, translation, or new fact enters a document. The cover letter
-//! adds fixed English sentence patterns and the user-confirmed company details
+//! adds fixed sentence patterns and the user-confirmed company details
 //! (ADR 0011).
 
+use crate::sources::PreparedInput;
 use crate::storage::{GeneratedDocumentInput, StorageError};
 use chrono::NaiveDate;
 use serde::Serialize;
@@ -14,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod letter;
 mod matching;
+mod prepared;
 #[cfg(test)]
 mod scorecard;
 mod technologies;
@@ -88,6 +90,10 @@ pub(crate) struct LetterEvidence {
     pub dropped: usize,
     /// The Matched Technologies the opening names, in posting order.
     pub technologies: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prepared_paragraphs: Vec<prepared::Paragraph>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -145,17 +151,29 @@ pub(crate) fn compose_for_language(
     language: DocumentLanguage,
     legacy: bool,
 ) -> Result<Output, StorageError> {
+    compose_with_prepared(
+        request,
+        path,
+        bytes,
+        language,
+        legacy,
+        PreparedInput::NotConfigured,
+    )
+}
+
+pub(crate) fn compose_with_prepared(
+    request: &Request<'_>,
+    path: &str,
+    bytes: &[u8],
+    language: DocumentLanguage,
+    legacy: bool,
+    prepared_input: PreparedInput<&[u8]>,
+) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
     }
     let text = primary_cv_text(path, bytes, language, legacy)?;
     let has_letter = request.kinds.iter().any(|kind| kind == "cover_letter");
-    if language == DocumentLanguage::German && has_letter {
-        return Err(error(
-            "german_cover_letter_unsupported",
-            "The built-in generator can make a German CV, but not a German cover letter yet.",
-        ));
-    }
     let cv = parse_cv(text, language);
     let direct_letter = (has_letter && request.report.is_none())
         .then(|| direct_letter_requirements(request.posting));
@@ -201,8 +219,27 @@ pub(crate) fn compose_for_language(
             "cv" => cv_content.clone(),
             "cover_letter" => {
                 let letter_requirements = direct_letter.as_deref().unwrap_or(&requirements);
-                let parts =
-                    letter::compose(&cv, letter_requirements, &matcher, request, &technologies);
+                let (prepared, warnings) = prepared::select(
+                    prepared_input,
+                    language,
+                    request.posting,
+                    if request.report.is_some() {
+                        &requirements
+                    } else {
+                        &[]
+                    },
+                    request.company,
+                );
+                let parts = letter::compose(
+                    &cv,
+                    letter_requirements,
+                    &matcher,
+                    request,
+                    &technologies,
+                    language,
+                    prepared,
+                    warnings,
+                );
                 let content = parts.render();
                 letter_parts = Some(parts);
                 content
@@ -329,6 +366,45 @@ pub(crate) fn posting_language(text: &str) -> Option<DocumentLanguage> {
     } else {
         None
     }
+}
+
+/// Short phrases need less text than a whole posting, but still need two
+/// distinct German function words or common company-description verbs,
+/// and no uniquely English function words.
+pub(crate) fn has_german_wording(text: &str) -> bool {
+    if posting_language(text) == Some(DocumentLanguage::German) {
+        return true;
+    }
+    let words: BTreeSet<_> = text
+        .split(|ch: char| !ch.is_alphabetic())
+        .map(|word| {
+            word.to_lowercase()
+                .replace('ä', "a")
+                .replace('ö', "o")
+                .replace('ü', "u")
+        })
+        .collect();
+    !words.iter().any(|word| {
+        ENGLISH_STOPWORDS.contains(&word.as_str()) && !GERMAN_STOPWORDS.contains(&word.as_str())
+    }) && words
+        .iter()
+        .filter(|word| {
+            let word = word.as_str();
+            !ENGLISH_STOPWORDS.contains(&word)
+                && (GERMAN_STOPWORDS.contains(&word)
+                    || matches!(
+                        word,
+                        "entwickelt"
+                            | "entwickeln"
+                            | "bietet"
+                            | "bieten"
+                            | "unterstutzt"
+                            | "unterstutzen"
+                    ))
+        })
+        .take(2)
+        .count()
+        == 2
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2079,6 +2155,181 @@ Frontend developer with experience building React and TypeScript applications.
         .unwrap();
         let content = output.documents[0].content.clone();
         (content, output.letter.unwrap())
+    }
+
+    #[test]
+    fn oversized_prepared_motivation_preserves_availability_and_evidence() {
+        let cv = "# Alex Example\n\n## Profile\n\nProfile fallback.\n\n## Experience\n\n### Developer - Acme\n\n- Built Rust tools.";
+        let input = format!("## Motivation\nlang: en | slot: motivation\n\n{}\n\n## Availability\nlang: en | slot: closing\n\nAvailable in June.", "Excess wording. ".repeat(210).trim());
+        let request = Request {
+            posting: "Requirements:\n- Rust",
+            report: None,
+            snapshots: &[],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose_with_prepared(
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::Captured(input.as_bytes()),
+        )
+        .unwrap();
+        let content = &output.documents[0].content;
+        assert!(content.contains("Profile fallback."));
+        assert!(content.contains("Available in June."));
+        assert!(content.contains("built Rust tools."));
+        assert!(!content.contains("Excess wording."));
+    }
+
+    #[test]
+    fn prepared_topics_ignore_title_and_headings_in_both_origins() {
+        let cv = "# Alex Example\n\n## Experience\n\n### Developer - Acme\n\n- Built Rust tools.";
+        let report = json!({"criteria": [{"title": "Rust", "weight": 3, "status": "meets"}]});
+        let input = "## Title only\nlang: en | slot: motivation | topics: frontend\n\nDo not use title wording.\n\n\
+                     ## Heading only\nlang: en | slot: motivation | topics: internship\n\nDo not use heading wording.\n\n\
+                     ## Fallback\nlang: en | slot: motivation\n\nUse the untagged paragraph.";
+        for report in [None, Some(&report)] {
+            let request = Request {
+                posting: "Frontend Developer at Acme\n\n## Internship\nGeneral information.\n\nRequirements:\n- Rust",
+                report,
+                snapshots: &[],
+                kinds: &["cover_letter".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            };
+            let output = compose_with_prepared(
+                &request,
+                "cv.md",
+                cv.as_bytes(),
+                DocumentLanguage::English,
+                false,
+                PreparedInput::Captured(input.as_bytes()),
+            )
+            .unwrap();
+            assert!(output.documents[0]
+                .content
+                .contains("Use the untagged paragraph."));
+        }
+    }
+
+    #[test]
+    fn english_prepared_paragraphs_match_saved_criteria_without_counting_company_or_status() {
+        let cv = "# Alex Example\n\n## Profile\n\nSystems developer.\n\n## Skills\n\n- Rust\n";
+        let report = serde_json::json!({"criteria": [
+            {"title": "Rust", "weight": 3, "status": "meets"},
+            {"title": "Frontend with Remote", "weight": 0, "status": "misses"}
+        ]});
+        let input = "## Company-only\nlang: en | slot: motivation | topics: remote\n\nDo not use this.\n\n\
+                     ## Saved criterion\nlang: en | slot: motivation | topics: frontend\n\nUse this  unchanged.\n\n\
+                     ## Oversized\nlang: en | slot: closing\n\n";
+        let input = format!("{input}{}", "Oversized words. ".repeat(250));
+        let request = Request {
+            posting: "Developer at Remote\nRequirements:\nRust",
+            report: Some(&report),
+            snapshots: &[("cv.md", cv.as_bytes())],
+            kinds: &["cover_letter".into()],
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            company: Some("Remote"),
+            role: Some("Developer"),
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose_with_prepared(
+            &request,
+            "cv.md",
+            cv.as_bytes(),
+            DocumentLanguage::English,
+            false,
+            PreparedInput::Captured(input.as_bytes()),
+        )
+        .unwrap();
+        let letter = &output.documents[0].content;
+        assert!(letter.contains("\n\nUse this  unchanged.\n\n"));
+        assert!(!letter.contains("Do not use this."));
+        assert!(!letter.contains("Oversized words."));
+        assert!(!letter.contains("Systems developer."));
+        let sources = output.letter.unwrap().prepared_paragraphs;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "Saved criterion");
+    }
+
+    #[test]
+    fn german_letter_keeps_sourced_wording_and_only_uses_grounded_descriptions() {
+        let cv = "# Nora Linden\n\n## Berufserfahrung\n\n\
+            ### Entwicklerin – Cedar Works\n03/2025 – heute\n\n\
+            - Entwickelte Werkzeuge mit Rust.\n- Prüfte Rust-Dienste.\n\n\
+            ## Ausbildung\n\nBachelor in Informatik, Pine College, abgeschlossen 2024.\n\
+            Master in Informatik, Oak University, laufend.\n";
+        let report = json!({"criteria": [
+            {"title": "Rust", "weight": 20, "status": "meets"}
+        ]});
+        let request = Request {
+            posting: "Anforderungen:\nRust",
+            report: Some(&report),
+            snapshots: &[],
+            kinds: &["cover_letter".to_owned()],
+            short_form: false,
+            letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+            company: Some("Acme"),
+            role: Some("Entwicklerin"),
+            focus: Some("entwickelt Werkzeuge für die Logistik und für den Handel"),
+            source: Some("user"),
+            source_url: None,
+        };
+        let generate = |request: &Request<'_>| {
+            compose_for_language(
+                request,
+                "cv-de.md",
+                cv.as_bytes(),
+                DocumentLanguage::German,
+                false,
+            )
+            .unwrap()
+        };
+        let output = generate(&request);
+        let letter = &output.documents[0].content;
+        assert!(letter.starts_with(concat!(
+            "Nora Linden\n\n03.02.2026\n\nAcme\n\n**Bewerbung als Entwicklerin**\n\n",
+            "Sehr geehrte Damen und Herren,\n\nich bewerbe mich bei Acme als Entwicklerin.",
+        )));
+        assert!(letter.contains("Acme entwickelt Werkzeuge für die Logistik und für den Handel."));
+        assert!(letter.contains("Meine aktuelle Tätigkeit: Entwicklerin (Cedar Works)."));
+        assert!(letter.contains("Bachelor in Informatik (Pine College)."));
+        assert!(!letter.contains("Oak University"));
+        assert!(letter.contains(
+            "Cedar Works · 03/2025 – heute): Entwickelte Werkzeuge mit Rust; Prüfte Rust-Dienste."
+        ));
+        assert!(letter.ends_with("Mit freundlichen Grüßen\n\nNora Linden\n\nAnlagen\n"));
+        assert!(letter.split_whitespace().count() < 250);
+        assert_eq!(output.letter.unwrap().lines[1].text, "Prüfte Rust-Dienste.");
+        for focus in [
+            "builds tools for the logistics and retail industries",
+            "Digital Tools",
+            "wir entwickeln Werkzeuge für die Logistik und für den Handel",
+        ] {
+            let output = generate(&Request {
+                focus: Some(focus),
+                ..request
+            });
+            assert!(!output.documents[0].content.contains(focus));
+            assert_eq!(output.letter.unwrap().form, "neutral");
+        }
     }
 
     #[test]

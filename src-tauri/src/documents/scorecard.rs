@@ -1,6 +1,6 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
 use super::{
-    compose_for_language,
+    compose_with_prepared,
     letter::{Slot, Template},
     technologies, DocumentLanguage, Language, Output, Request, LETTER_TEST_DATE,
 };
@@ -43,14 +43,6 @@ const CHECKS: &[&str] = &[
     TOP_REQUIREMENTS,
 ];
 const FULL_CHECK: &str = "prepared-paragraph";
-const LETTER_CHECKS: &[&str] = &[
-    CV_SLOT_REUSE,
-    LANGUAGE,
-    LETTER_FORM,
-    LETTER_LENGTH,
-    LETTER_SOURCES,
-    TOP_REQUIREMENTS,
-];
 
 struct Pair {
     id: &'static str,
@@ -152,11 +144,7 @@ fn run(pair: Pair) {
     } else {
         DocumentLanguage::English
     };
-    let english_letter = language == DocumentLanguage::English;
-    let mut kinds = vec!["cv".into()];
-    if english_letter {
-        kinds.push("cover_letter".into());
-    }
+    let kinds = ["cv".into(), "cover_letter".into()];
     let files = tempfile::tempdir().unwrap();
     let path = format!("cv-{}.md", pair.lang);
     // InnoSolv has both languages frozen. Put the other CV first so explicit
@@ -229,30 +217,29 @@ fn run(pair: Pair) {
                 kinds: &kinds,
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
-                company: english_letter.then_some(posting.company.as_str()),
-                role: english_letter.then_some(posting.role.as_str()),
-                focus: (english_letter && full)
-                    .then(|| posting.company_descriptions[pair.lang].as_str()),
-                source: (english_letter && full).then_some("user"),
+                company: Some(&posting.company),
+                role: Some(&posting.role),
+                focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),
+                source: full.then_some("user"),
                 source_url: None,
             };
             let output = selected.clone().and_then(|(path, bytes)| {
-                compose_for_language(&request, path, bytes, language, false)
+                compose_with_prepared(
+                    &request,
+                    path,
+                    bytes,
+                    language,
+                    false,
+                    crate::sources::PreparedInput::from_snapshot(
+                        full.then_some(pair.prepared.as_bytes()),
+                    ),
+                )
             });
-            if !english_letter {
-                for check in LETTER_CHECKS
-                    .iter()
-                    .copied()
-                    .chain((!prepared.is_empty()).then_some(FULL_CHECK))
-                {
-                    eprintln!("{run} / {check}: pending German cover letters (#104)");
-                }
-            }
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target/scorecard")
                 .join(format!("{}-{source}-{variant}", pair.id));
             let artifacts = match output {
-                Ok(output) => match documents(&output, english_letter) {
+                Ok(output) => match documents(&output) {
                     Some((cv_text, letter)) => {
                         score_cv(pair.cv, cv_text, pair.lang, &cv, &labels, &mut fail);
                         if let Some(letter) = letter {
@@ -333,12 +320,11 @@ fn expectations(pair: &str) -> BTreeSet<&'static str> {
         .collect()
 }
 
-fn documents(output: &Output, english_letter: bool) -> Option<(&str, Option<&str>)> {
+fn documents(output: &Output) -> Option<(&str, Option<&str>)> {
     match output.documents.as_slice() {
-        [cv, letter] if english_letter && cv.kind == "cv" && letter.kind == "cover_letter" => {
+        [cv, letter] if cv.kind == "cv" && letter.kind == "cover_letter" => {
             Some((&cv.content, Some(&letter.content)))
         }
-        [cv] if !english_letter && cv.kind == "cv" => Some((&cv.content, None)),
         _ => None,
     }
 }
@@ -791,17 +777,30 @@ fn score_letter(
         fail(TOP_REQUIREMENTS, format!("covered {covered}; need {minimum}; not covered: {uncovered:?}; requirement quotes: {requirement_quotes:?}"));
     }
     if !prepared.is_empty() {
-        let rendered_id = prepared
-            .iter()
-            .find(|(_, paragraph)| body.unwrap_or_default().contains(paragraph));
-        let ids: Vec<_> = prepared.iter().map(|(id, _)| *id).collect();
-        let detail = match rendered_id {
-            Some((id, _)) => {
-                format!("{id:?} matches rendered text, but has no Prepared Paragraph provenance")
+        let sources = &output.letter.as_ref().unwrap().prepared_paragraphs;
+        let body = body.unwrap_or_default().join("\n");
+        if sources.len() != prepared.len() {
+            fail(
+                FULL_CHECK,
+                format!(
+                    "expected {} prepared sources, found {}",
+                    prepared.len(),
+                    sources.len()
+                ),
+            );
+        }
+        for (id, paragraph) in prepared {
+            let matches = sources
+                .iter()
+                .filter(|entry| entry.title == *id && entry.text == *paragraph)
+                .count();
+            if matches != 1 || body.matches(*paragraph).count() != 1 {
+                fail(
+                    FULL_CHECK,
+                    format!("{id:?} must appear verbatim once with provenance"),
+                );
             }
-            None => format!("none of {ids:?} appears verbatim in the body"),
-        };
-        fail(FULL_CHECK, detail);
+        }
     }
 }
 
@@ -906,7 +905,7 @@ fn score_sources(
                     .any(|line| {
                         let mut fields = line.split('|');
                         fields.next().map(|id| id.trim_start_matches('*')) == Some(key)
-                            && fields.next() == Some(label)
+                            && fields.nth(usize::from(pair.lang == "de")) == Some(label)
                     }),
             };
             if !valid {
@@ -952,7 +951,10 @@ fn score_sources(
         }
         let mut words = Vec::new();
         words.extend(paragraph.topic.iter().map(&mut verify_template));
-        words.push(verify_template(&paragraph.lead));
+        let lead = verify_template(&paragraph.lead);
+        if !lead.is_empty() {
+            words.push(lead);
+        }
         let mut lines = Vec::new();
         for line in &paragraph.lines {
             let source = quote_key(&line.text);
@@ -971,7 +973,14 @@ fn score_sources(
             requirement_quotes.insert(plain(&line.text));
             lines.push(line.text.strip_suffix('.').unwrap_or(&line.text));
         }
-        if let Some((last, preceding)) = lines.split_last() {
+        if pair.lang == "de" && !lines.is_empty() {
+            let text = lines.join("; ");
+            words.push(if text.ends_with(['!', '?', '.']) {
+                text
+            } else {
+                format!("{text}.")
+            });
+        } else if let Some((last, preceding)) = lines.split_last() {
             // Compare literal source wording, allowing only the case of a
             // regular sentence-initial word to differ. In particular "aWS"
             // cannot pass for "AWS", regardless of the production normalizer.
@@ -1003,8 +1012,13 @@ fn score_sources(
     if let Some(motivation) = &parts.motivation {
         profile.push(verify_template(motivation));
     }
-    if !profile.is_empty() {
+    if let Some(paragraph) = &parts.prepared.motivation {
+        blocks.push(paragraph.text.clone());
+    } else if !profile.is_empty() {
         blocks.push(profile.join("\n"));
+    }
+    if let Some(paragraph) = &parts.prepared.closing {
+        blocks.push(paragraph.text.clone());
     }
     blocks.push(
         parts
@@ -1100,8 +1114,7 @@ fn letter_form(
     require("applicant name", &|line| line == applicant)?;
     require("21 November 2026 date", &|line| {
         if lang == "de" {
-            let date = line.rsplit_once(", ").map_or(line, |(_, date)| date);
-            matches!(date, "21.11.2026" | "21. November 2026" | "2026-11-21")
+            line == "21.11.2026"
         } else {
             line == "21 November 2026"
         }
