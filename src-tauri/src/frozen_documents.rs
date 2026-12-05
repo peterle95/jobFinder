@@ -54,15 +54,58 @@ impl Origin<'_> {
     }
 }
 
-/// A Document Generator: the component that writes a CV or cover letter.
-/// Commands, storage and the UI never branch on it; `execute` holds the only
-/// choice between the two implementations.
+/// A Document Generator: the component that writes a CV or cover letter
+/// (ADR 0011). This `impl` and the two adapters, `algorithm_attempt` and
+/// `opencode_attempt`, are the only code that tells the generators apart.
+/// Commands, storage and the UI read a generator's `capabilities` and
+/// `identity` instead, and one generator never falls back to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Generator {
     /// The built-in algorithm in `documents.rs`; it runs on this device.
     Algorithm,
     /// The external OpenCode agent with its own provider configuration.
     OpenCode,
+}
+
+/// What a generator accepts and needs. The UI offers a control only when the
+/// generator takes it, and `Generator::configure` rejects the rest.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Capabilities {
+    /// Writes in a requested Document Language.
+    pub(crate) document_language: bool,
+    /// Writes a short-form CV.
+    pub(crate) short_form: bool,
+    /// Uses the Prepared Paragraphs in the cover letter.
+    pub(crate) prepared_paragraphs: bool,
+    /// Runs only while OpenCode is ready.
+    pub(crate) requires_opencode: bool,
+    /// A direct draft reads the sources the user selects rather than the
+    /// Primary CV set in Settings.
+    pub(crate) reads_selected_sources: bool,
+    /// Its explanation lists the CV lines behind each requirement.
+    pub(crate) explains_cv_evidence: bool,
+}
+
+/// How a generator's Runs record what wrote them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Identity {
+    pub(crate) provider: &'static str,
+    pub(crate) endpoint: &'static str,
+    pub(crate) prompt_version: &'static str,
+    pub(crate) contract_version: &'static str,
+    /// Recorded unless the generator reports the model it used.
+    pub(crate) model: &'static str,
+    /// Recorded unless the generator reports its effort.
+    pub(crate) effort: &'static str,
+}
+
+/// A generator with the options it accepted for one request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Configured {
+    generator: Generator,
+    short_form: bool,
+    language: Option<DocumentLanguage>,
 }
 
 impl Generator {
@@ -74,6 +117,85 @@ impl Generator {
             Self::Algorithm => "algorithm",
             Self::OpenCode => "opencode",
         }
+    }
+
+    pub(crate) fn capabilities(self) -> Capabilities {
+        match self {
+            Self::Algorithm => Capabilities {
+                document_language: true,
+                short_form: true,
+                prepared_paragraphs: true,
+                requires_opencode: false,
+                reads_selected_sources: false,
+                explains_cv_evidence: true,
+            },
+            Self::OpenCode => Capabilities {
+                document_language: false,
+                short_form: false,
+                prepared_paragraphs: false,
+                requires_opencode: true,
+                reads_selected_sources: true,
+                explains_cv_evidence: false,
+            },
+        }
+    }
+
+    pub(crate) fn identity(self) -> Identity {
+        match self {
+            Self::Algorithm => Identity {
+                provider: documents::PROVIDER,
+                endpoint: documents::ENDPOINT,
+                prompt_version: documents::PROMPT_VERSION,
+                contract_version: documents::CONTRACT_VERSION,
+                model: documents::MODEL,
+                effort: documents::EFFORT,
+            },
+            Self::OpenCode => Identity {
+                provider: "opencode",
+                endpoint: "unknown",
+                prompt_version: opencode::DOCUMENTS_PROMPT_VERSION,
+                contract_version: opencode::CONTRACT_VERSION,
+                model: "unresolved",
+                effort: "inherited",
+            },
+        }
+    }
+
+    /// Accept the request options this generator takes. Asking for one it does
+    /// not take is the fixed `invalid` request error.
+    pub(crate) fn configure(
+        self,
+        short_form: bool,
+        language: Option<DocumentLanguage>,
+    ) -> Result<Configured, storage::StorageError> {
+        let capabilities = self.capabilities();
+        if (short_form && !capabilities.short_form)
+            || (language.is_some() && !capabilities.document_language)
+        {
+            return Err(storage::invalid_request());
+        }
+        Ok(Configured {
+            generator: self,
+            short_form,
+            language,
+        })
+    }
+
+    /// Capture the selected sources for a direct draft, when this generator
+    /// reads them; otherwise it reads the Primary CV set in Settings itself.
+    pub(crate) fn direct_snapshots(
+        self,
+        config: &Config,
+        paths: Vec<String>,
+    ) -> Result<Vec<sources::SourceSnapshot>, storage::StorageError> {
+        if !self.capabilities().reads_selected_sources {
+            return Ok(Vec::new());
+        }
+        let paths: Vec<_> = paths.into_iter().map(std::path::PathBuf::from).collect();
+        sources::snapshot(config, &paths).map_err(|error| storage::StorageError {
+            code: error.code,
+            message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
+        })
     }
 
     pub(crate) fn from_id(id: &str) -> Option<Self> {
@@ -95,19 +217,17 @@ impl Generator {
     /// Whether this generator can run now. The built-in generator needs nothing
     /// beyond the saved configuration, which the commands check afterwards.
     pub(crate) async fn check_readiness(self) -> Result<(), storage::StorageError> {
-        match self {
-            Self::Algorithm => Ok(()),
-            Self::OpenCode => {
-                let diagnostic = opencode::diagnostic().await;
-                if diagnostic.status != "ready" {
-                    return Err(storage::StorageError {
-                        code: "opencode_unavailable",
-                        message: diagnostic.message,
-                    });
-                }
-                Ok(())
-            }
+        if !self.capabilities().requires_opencode {
+            return Ok(());
         }
+        let diagnostic = opencode::diagnostic().await;
+        if diagnostic.status != "ready" {
+            return Err(storage::StorageError {
+                code: "opencode_unavailable",
+                message: diagnostic.message,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -123,20 +243,18 @@ struct Produced {
     workspace: Option<tempfile::TempDir>,
 }
 
-/// Run the chosen generator on captured inputs, settle cancellation and cleanup,
-/// then return exactly the requested documents.
+/// Run the configured generator on captured inputs, settle cancellation and
+/// cleanup, then return exactly the requested documents.
 pub(crate) async fn execute(
     config: &Config,
-    generator: Generator,
+    configured: Configured,
     origin: Origin<'_>,
     kinds: &[String],
     company: Option<&storage::CompanyContext>,
-    short_form: bool,
-    requested_language: Option<DocumentLanguage>,
     operation: &Operation<'_>,
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
-    let (posting, report, snapshots, prefix): (_, _, Vec<(&str, &[u8])>, _) = match &origin {
+    let (posting, report, snapshots): (_, _, Vec<(&str, &[u8])>) = match &origin {
         Origin::Evaluation {
             posting,
             report,
@@ -149,7 +267,6 @@ pub(crate) async fn execute(
                 .iter()
                 .map(|s| (s.source_path.as_str(), s.content.as_slice()))
                 .collect(),
-            "jobfinder-frozen-documents-",
         ),
         Origin::Direct { posting, snapshots } => (
             *posting,
@@ -158,65 +275,25 @@ pub(crate) async fn execute(
                 .iter()
                 .map(|s| (s.source_path.as_str(), s.content.as_slice()))
                 .collect(),
-            "jobfinder-direct-documents-",
         ),
     };
-    // The opt-in posting excerpt belongs to the built-in German letter only.
-    let company_without_excerpt = company
-        .filter(|company| {
-            generator == Generator::OpenCode
-                && company.source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE)
-        })
-        .map(|company| storage::CompanyContext {
-            name: company.name.clone(),
-            role: company.role.clone(),
-            focus: None,
-            source: None,
-            source_url: None,
-        });
     let inputs = Inputs {
         posting,
         report,
         snapshots: &snapshots,
         kinds,
-        company: company_without_excerpt.as_ref().or(company),
+        company,
         started,
     };
-    let produced = match generator {
-        Generator::Algorithm => {
-            let current;
-            let prepared = if !kinds.iter().any(|kind| kind == "cover_letter") {
-                sources::PreparedInput::NotConfigured
-            } else {
-                match &origin {
-                    Origin::Evaluation {
-                        prepared_paragraphs,
-                        ..
-                    } => sources::PreparedInput::from_snapshot(*prepared_paragraphs),
-                    Origin::Direct { .. } => {
-                        current = sources::prepared_paragraphs(config);
-                        current.as_bytes()
-                    }
-                }
-            };
-            // A saved Evaluation reads its frozen snapshots; a direct draft
-            // reads the Primary CV set in Settings now.
-            let primary_cv = match &origin {
-                Origin::Evaluation { .. } => documents::CvSource::Frozen(&snapshots),
-                Origin::Direct { .. } => documents::CvSource::Current,
-            };
-            algorithm_attempt(
-                config,
-                &inputs,
-                short_form,
-                requested_language,
-                primary_cv,
-                prepared,
-            )
-        }
-        Generator::OpenCode => {
-            opencode_attempt(config, &origin, &inputs, prefix, operation).await?
-        }
+    let produced = match configured.generator {
+        Generator::Algorithm => algorithm_attempt(
+            config,
+            &origin,
+            &inputs,
+            configured.short_form,
+            configured.language,
+        ),
+        Generator::OpenCode => opencode_attempt(config, &origin, &inputs, operation).await?,
     };
     #[cfg(test)]
     operation_tests::pause(config, operation_tests::Phase::OutputReady).await;
@@ -334,12 +411,32 @@ pub(crate) fn explanation(attempt: &storage::GenerationAttempt) -> Option<serde_
 /// generation, recorded like any other rejected attempt.
 fn algorithm_attempt(
     config: &Config,
+    origin: &Origin<'_>,
     inputs: &Inputs<'_>,
     short_form: bool,
     requested_language: Option<DocumentLanguage>,
-    primary_cv: documents::CvSource<'_>,
-    prepared: sources::PreparedInput<&[u8]>,
 ) -> Produced {
+    let current;
+    let prepared = if !inputs.kinds.iter().any(|kind| kind == "cover_letter") {
+        sources::PreparedInput::NotConfigured
+    } else {
+        match origin {
+            Origin::Evaluation {
+                prepared_paragraphs,
+                ..
+            } => sources::PreparedInput::from_snapshot(*prepared_paragraphs),
+            Origin::Direct { .. } => {
+                current = sources::prepared_paragraphs(config);
+                current.as_bytes()
+            }
+        }
+    };
+    // A saved Evaluation reads its frozen snapshots; a direct draft reads the
+    // Primary CV set in Settings now.
+    let primary_cv = match origin {
+        Origin::Evaluation { .. } => documents::CvSource::Frozen(inputs.snapshots),
+        Origin::Direct { .. } => documents::CvSource::Current,
+    };
     let request = documents::Request {
         posting: inputs.posting,
         report: inputs.report,
@@ -387,17 +484,18 @@ fn algorithm_attempt(
             Some(("failed", error.code, error)),
         ),
     };
+    let identity = Generator::Algorithm.identity();
     Produced {
         attempt: Ok(storage::GenerationAttempt {
             result: Ok(documents),
             lifecycle: "completed",
-            provider: documents::PROVIDER,
-            endpoint: documents::ENDPOINT,
-            prompt_version: documents::PROMPT_VERSION,
-            contract_version: documents::CONTRACT_VERSION,
+            provider: identity.provider,
+            endpoint: identity.endpoint,
+            prompt_version: identity.prompt_version,
+            contract_version: identity.contract_version,
             prompt,
-            model: documents::MODEL.into(),
-            effort: documents::EFFORT.into(),
+            model: identity.model.into(),
+            effort: identity.effort.into(),
             diagnostics,
             duration_ms: 0,
             stage_timings: storage::StageTimings {
@@ -418,20 +516,35 @@ async fn opencode_attempt(
     config: &Config,
     origin: &Origin<'_>,
     inputs: &Inputs<'_>,
-    prefix: &str,
     operation: &Operation<'_>,
 ) -> Result<Produced, storage::StorageError> {
     let kinds = inputs.kinds;
+    let prefix = match origin {
+        Origin::Evaluation { .. } => "jobfinder-frozen-documents-",
+        Origin::Direct { .. } => "jobfinder-direct-documents-",
+    };
     let workspace = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in(&config.working_directory)
         .map_err(|_| origin.error(Failure::WorkingDirectory))?;
     let mapping = materialize(workspace.path(), inputs.snapshots)?;
     let directory = workspace.path().to_string_lossy();
+    // The opt-in posting excerpt belongs to the built-in German letter only.
+    let company_without_excerpt = inputs
+        .company
+        .filter(|company| company.source.as_deref() == Some(crate::company::GERMAN_EXCERPT_SOURCE))
+        .map(|company| storage::CompanyContext {
+            name: company.name.clone(),
+            role: company.role.clone(),
+            focus: None,
+            source: None,
+            source_url: None,
+        });
     // Only the cover letter uses the company details, so a CV-only request
     // neither sends nor lists them.
-    let company = inputs
-        .company
+    let company = company_without_excerpt
+        .as_ref()
+        .or(inputs.company)
         .filter(|_| kinds.iter().any(|kind| kind == "cover_letter"));
     let prompt = opencode::documents_prompt(
         inputs.posting,
@@ -517,17 +630,20 @@ async fn opencode_attempt(
         truncated: false,
     };
     record_explanation(&mut diagnostics, explanation);
+    let identity = Generator::OpenCode.identity();
     Ok(Produced {
         attempt: Ok(storage::GenerationAttempt {
             result: Ok(documents),
             lifecycle: "completed",
-            provider: "opencode",
-            endpoint: "unknown",
-            prompt_version: opencode::DOCUMENTS_PROMPT_VERSION,
-            contract_version: opencode::CONTRACT_VERSION,
+            provider: identity.provider,
+            endpoint: identity.endpoint,
+            prompt_version: identity.prompt_version,
+            contract_version: identity.contract_version,
             prompt,
-            model: output.resolved_model.unwrap_or_else(|| "unresolved".into()),
-            effort: output.effort.unwrap_or_else(|| "inherited".into()),
+            model: output
+                .resolved_model
+                .unwrap_or_else(|| identity.model.into()),
+            effort: output.effort.unwrap_or_else(|| identity.effort.into()),
             diagnostics,
             duration_ms: 0,
             stage_timings: storage::StageTimings {
@@ -597,6 +713,126 @@ mod tests {
             .as_array()
             .unwrap()
             .len()
+    }
+
+    fn config(repository: &tempfile::TempDir) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "repository": setup::display_path(&repository.path().canonicalize().unwrap()),
+            "workingDirectory": "",
+            "dbHost": "", "dbPort": 0, "dbName": "", "dbUser": "",
+        }))
+        .unwrap()
+    }
+
+    fn code<T>(result: Result<T, storage::StorageError>) -> Option<&'static str> {
+        result.err().map(|error| error.code)
+    }
+
+    #[test]
+    fn the_built_in_generator_takes_the_language_short_form_and_prepared_paragraphs() {
+        let capabilities = Generator::Algorithm.capabilities();
+        assert!(capabilities.document_language);
+        assert!(capabilities.short_form);
+        assert!(capabilities.prepared_paragraphs);
+        assert!(capabilities.explains_cv_evidence);
+        assert!(!capabilities.requires_opencode);
+        assert!(!capabilities.reads_selected_sources);
+    }
+
+    #[test]
+    fn opencode_needs_opencode_and_reads_the_selected_sources() {
+        let capabilities = Generator::OpenCode.capabilities();
+        assert!(capabilities.requires_opencode);
+        assert!(capabilities.reads_selected_sources);
+        assert!(!capabilities.document_language);
+        assert!(!capabilities.short_form);
+        assert!(!capabilities.prepared_paragraphs);
+        assert!(!capabilities.explains_cv_evidence);
+    }
+
+    #[test]
+    fn each_generator_names_itself_in_its_runs() {
+        let algorithm = Generator::Algorithm.identity();
+        assert_eq!(
+            (
+                algorithm.provider,
+                algorithm.endpoint,
+                algorithm.prompt_version,
+                algorithm.contract_version,
+                algorithm.model,
+                algorithm.effort,
+            ),
+            (
+                "local",
+                "local",
+                "documents.algorithm.v4",
+                "jobfinder.run.v1",
+                "jobfinder.algorithm",
+                "deterministic",
+            )
+        );
+        let opencode = Generator::OpenCode.identity();
+        assert_eq!(
+            (
+                opencode.provider,
+                opencode.endpoint,
+                opencode.prompt_version,
+                opencode.contract_version,
+                opencode.model,
+                opencode.effort,
+            ),
+            (
+                "opencode",
+                "unknown",
+                "documents.v3",
+                "jobfinder.run.v1",
+                "unresolved",
+                "inherited",
+            )
+        );
+    }
+
+    #[test]
+    fn a_generator_rejects_options_it_does_not_take() {
+        assert_eq!(
+            code(Generator::OpenCode.configure(true, None)),
+            Some("invalid")
+        );
+        assert_eq!(
+            code(Generator::OpenCode.configure(false, Some(DocumentLanguage::German))),
+            Some("invalid")
+        );
+        assert_eq!(code(Generator::OpenCode.configure(false, None)), None);
+        assert_eq!(
+            code(Generator::Algorithm.configure(true, Some(DocumentLanguage::German))),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_generator_that_reads_selected_sources_captures_them() {
+        let repository = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("cv.md");
+        std::fs::write(&path, "CV").unwrap();
+        let paths = vec![path.to_string_lossy().into_owned()];
+        let config = config(&repository);
+        assert!(Generator::Algorithm
+            .direct_snapshots(&config, paths.clone())
+            .unwrap()
+            .is_empty());
+        let rejected = Generator::OpenCode
+            .direct_snapshots(&config, paths)
+            .err()
+            .unwrap();
+        assert_eq!(rejected.message, "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.");
+        let inside = repository.path().join("cv.md");
+        std::fs::write(&inside, "CV").unwrap();
+        let captured = Generator::OpenCode
+            .direct_snapshots(&config, vec![inside.to_string_lossy().into_owned()])
+            .unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].content, b"CV");
     }
 
     #[test]

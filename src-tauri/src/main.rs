@@ -419,6 +419,7 @@ async fn generate_documents(
     let loaded = store.load();
     let generator =
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
+    let configured = generator.configure(request.short_form, request.document_language)?;
     generator.check_readiness().await?;
     if command_store::is_session_id(&request.evaluation_id) {
         return Err(storage::StorageError { code: "session_only", message: "Connect Postgres and start a new Evaluation to save Generated Documents. Session work is not migrated." });
@@ -455,10 +456,10 @@ async fn generate_documents(
                 message: "Existing generated content is protected. Choose Replace to explicitly replace it, or keep the saved edits.",
             });
         }
-        let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
+        let generation = frozen_documents::execute(&config, configured, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
             prepared_paragraphs: evaluation.prepared_paragraphs.as_deref(),
-        }, &kinds, company.as_ref(), request.short_form, request.document_language, &operation).await?;
+        }, &kinds, company.as_ref(), &operation).await?;
         storage::persist_generation(
             &pool,
             &request.evaluation_id,
@@ -483,6 +484,7 @@ async fn generate_documents_direct(
     let loaded = store.load();
     let generator =
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
+    let configured = generator.configure(request.short_form, request.document_language)?;
     generator.check_readiness().await?;
     let kinds = storage::validate_direct_documents_request(&request)?;
     let company = storage::validate_company_context(request.company.as_ref())?;
@@ -490,29 +492,17 @@ async fn generate_documents_direct(
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
-    // The built-in generator reads the Primary CV set in Settings itself.
-    let snapshots = match generator {
-        frozen_documents::Generator::Algorithm => Vec::new(),
-        frozen_documents::Generator::OpenCode => sources::snapshot(
-            &config,
-            &request.paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),
-        ).map_err(|error| storage::StorageError {
-            code: error.code,
-            message: "The requested sources could not be captured within the saved boundary. Review the selected paths and retry; no documents were generated.",
-        })?,
-    };
+    let snapshots = generator.direct_snapshots(&config, request.paths)?;
     let operation = active_runs.begin()?;
     let attempt = frozen_documents::execute(
         &config,
-        generator,
+        configured,
         frozen_documents::Origin::Direct {
             posting: &request.posting,
             snapshots: &snapshots,
         },
         &kinds,
         company.as_ref(),
-        request.short_form,
-        request.document_language,
         &operation,
     )
     .await?;
