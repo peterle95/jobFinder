@@ -433,14 +433,14 @@ async fn opencode_attempt(
     let company = inputs
         .company
         .filter(|_| kinds.iter().any(|kind| kind == "cover_letter"));
-    let prompt = match inputs.report {
-        Some(report) => {
-            opencode::documents_prompt(inputs.posting, report, &directory, &mapping, kinds, company)
-        }
-        None => {
-            opencode::documents_prompt_direct(inputs.posting, &directory, &mapping, kinds, company)
-        }
-    };
+    let prompt = opencode::documents_prompt(
+        inputs.posting,
+        inputs.report,
+        &directory,
+        &mapping,
+        kinds,
+        company,
+    );
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let model_started = std::time::Instant::now();
