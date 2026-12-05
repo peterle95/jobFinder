@@ -2683,6 +2683,61 @@ mod tests {
         assert!(!prompt.contains("company_details"));
     }
 
+    /// Inputs that exercise every part of a documents prompt: an accepted
+    /// report with criteria, confirmed company details, several frozen files
+    /// and both kinds.
+    fn pinned_prompt_inputs() -> (Value, crate::storage::CompanyContext, Vec<(String, String)>, Vec<String>) {
+        (
+            json!({
+                "score": 72,
+                "recommendation": "Apply",
+                "strengths": ["Rust services", "Team lead"],
+                "gaps": ["Kubernetes"],
+                "criteria": [{
+                    "title": "Rust delivery",
+                    "weight": 60,
+                    "status": "meets",
+                    "rationale": "Built and shipped Rust services.",
+                    "qualification": { "statement": "Shipped Rust services", "verdict": "have", "source": "confirmed_by_you" },
+                    "evidence": [{ "source": r"C:\career\cv.md", "excerpt": "left out" }]
+                }, {
+                    "title": "Kubernetes",
+                    "weight": 20,
+                    "status": "misses",
+                    "rationale": "No cluster work found."
+                }]
+            }),
+            confirmed(Some("Contoso"), Some("Data Engineer"), Some("builds analytics for retailers.")),
+            vec![
+                (r"C:\career\cv.md".into(), "snapshot-0.bin".into()),
+                (r"C:\career\letters.md".into(), "snapshot-1.bin".into()),
+            ],
+            vec!["cv".into(), "cover_letter".into()],
+        )
+    }
+
+    #[test]
+    fn documents_prompts_stay_byte_identical_for_both_origins() {
+        let (report, company, sources, kinds) = pinned_prompt_inputs();
+        let saved = documents_prompt(
+            "Senior Rust engineer\nBerlin",
+            &report,
+            r"C:\work\jobfinder-frozen-documents-1",
+            &sources,
+            &kinds,
+            Some(&company),
+        );
+        let direct = documents_prompt_direct(
+            "Senior Rust engineer\nBerlin",
+            r"C:\work\jobfinder-direct-documents-1",
+            &sources,
+            &kinds,
+            Some(&company),
+        );
+        assert_eq!(saved, include_str!("fixtures/opencode-documents-prompt-saved.txt"));
+        assert_eq!(direct, include_str!("fixtures/opencode-documents-prompt-direct.txt"));
+    }
+
     #[test]
     fn direct_documents_prompt_grounds_without_an_accepted_report() {
         let source_path = r"C:\career\profile.md";
