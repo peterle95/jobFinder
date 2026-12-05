@@ -3563,6 +3563,9 @@ fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
         "ready"
     );
     let posting = include_str!("fixtures/examples/clean-de/posting.txt");
+    // The built-in generator ignores `paths`: it reads the Primary CV set in
+    // Settings for the Document Language, here the German one, even though
+    // only the English file is passed.
     let mut request = json!({"request": {"posting": posting, "paths": [english], "kinds": ["cv"]}});
     let generated = fixture
         .call("generate_documents_direct", request.clone())
@@ -3573,7 +3576,10 @@ fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
     assert!(
         content.contains("### Praktikantin Softwareentwicklung – Harbour Kite\n08/2024 – 02/2025")
     );
-    assert!(!content.contains("Alex Example"));
+    assert!(
+        !content.contains("Alex Example"),
+        "the English file in `paths` must not supply German wording"
+    );
 
     std::fs::write(&german, cv.replace("Nora Linden", "Nora Updated")).unwrap();
     let generated = fixture
