@@ -31,14 +31,14 @@ pub(super) enum Slot {
 }
 
 impl Slot {
-    fn render(&self, language: Language) -> String {
+    fn render(&self, language: DocumentLanguage) -> String {
         match self {
             Self::Role(value)
             | Self::Company(value)
             | Self::Cv { value, .. }
             | Self::Description(value) => value.clone(),
             Self::Date(date) => date
-                .format(if language == Language::German {
+                .format(if language == DocumentLanguage::German {
                     "%d.%m.%Y"
                 } else {
                     "%-d %B %Y"
@@ -46,7 +46,7 @@ impl Slot {
                 .to_string(),
             Self::Technologies(matches) => join_inline(
                 &matches.iter().map(|item| item.name).collect::<Vec<_>>(),
-                if language == Language::German {
+                if language == DocumentLanguage::German {
                     "und"
                 } else {
                     "and"
@@ -85,8 +85,8 @@ pub(super) enum TemplateId {
 }
 
 impl TemplateId {
-    fn pattern(self, language: Language) -> &'static str {
-        if language == Language::German {
+    fn pattern(self, language: DocumentLanguage) -> &'static str {
+        if language == DocumentLanguage::German {
             return self.german_pattern();
         }
         match self {
@@ -155,7 +155,7 @@ impl TemplateId {
 #[derive(Debug)]
 pub(super) struct Template {
     pub(super) id: TemplateId,
-    pub(super) language: Language,
+    pub(super) language: DocumentLanguage,
     pub(super) slots: Vec<Slot>,
     /// An explicit factual status that may be on a different CV line from its values.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -180,7 +180,7 @@ impl Template {
     }
 }
 
-fn template(language: Language, id: TemplateId, slots: impl Into<Vec<Slot>>) -> Template {
+fn template(language: DocumentLanguage, id: TemplateId, slots: impl Into<Vec<Slot>>) -> Template {
     Template {
         id,
         language,
@@ -198,7 +198,7 @@ pub(super) struct EvidenceParagraph {
 
 impl EvidenceParagraph {
     pub(super) fn render(&self) -> String {
-        let text = if self.lead.language == Language::German {
+        let text = if self.lead.language == DocumentLanguage::German {
             self.lines
                 .iter()
                 .map(|line| line.text.strip_suffix('.').unwrap_or(&line.text))
@@ -348,17 +348,12 @@ pub(super) fn compose(
     matcher: &Matcher,
     request: &Request<'_>,
     technologies: &[MatchedTechnology],
-    document_language: DocumentLanguage,
+    language: DocumentLanguage,
     prepared: super::prepared::Selection,
     warnings: Vec<String>,
 ) -> Letter {
     use TemplateId::*;
-    let german = document_language == DocumentLanguage::German;
-    let language = if german {
-        Language::German
-    } else {
-        Language::English
-    };
+    let german = language == DocumentLanguage::German;
     let template = |id, slots: Vec<Slot>| template(language, id, slots);
     let name = cv.name();
     let company = present(request.company);
@@ -583,7 +578,7 @@ fn select_evidence(
     requirements: &[Requirement],
     matcher: &Matcher,
     profile: &[String],
-    language: Language,
+    language: DocumentLanguage,
 ) -> Vec<EvidenceParagraph> {
     struct Candidate<'a> {
         job: Option<String>,
@@ -649,7 +644,7 @@ fn select_evidence(
                 .filter_map(|key| {
                     Some((
                         key,
-                        matching::concept_label(key, language == Language::German)?,
+                        matching::concept_label(key, language == DocumentLanguage::German)?,
                     ))
                 })
                 .max_by(|(a, _), (b, _)| {
@@ -677,7 +672,7 @@ fn select_evidence(
                 Some(template(
                     language,
                     TemplateId::JobLead,
-                    facts::job_slots(entry, language == Language::German)?,
+                    facts::job_slots(entry, language == DocumentLanguage::German)?,
                 ))
             });
             EvidenceParagraph {

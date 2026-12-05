@@ -379,7 +379,7 @@ async fn document_language_options(
     evaluation_id: Option<String>,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
-) -> Result<frozen_documents::LanguageOptions, storage::StorageError> {
+) -> Result<documents::language::LanguageOptions, storage::StorageError> {
     let config = store.load().config.ok_or(storage::StorageError {
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
@@ -389,14 +389,23 @@ async fn document_language_options(
         let evaluation = backend.load(&id).await;
         backend.close().await;
         let evaluation = evaluation?;
-        Ok(frozen_documents::language_options(
+        let snapshots: Vec<_> = evaluation
+            .snapshots
+            .iter()
+            .map(|snapshot| (snapshot.source_path.as_str(), snapshot.content.as_slice()))
+            .collect();
+        Ok(documents::language::language_options(
             &config,
             &evaluation.posting,
-            Some(&evaluation.snapshots),
+            documents::CvSource::Frozen(&snapshots),
         ))
     } else {
         storage::validate_submission(&posting, 0)?;
-        Ok(frozen_documents::language_options(&config, &posting, None))
+        Ok(documents::language::language_options(
+            &config,
+            &posting,
+            documents::CvSource::Current,
+        ))
     }
 }
 
@@ -481,15 +490,9 @@ async fn generate_documents_direct(
         code: "configuration",
         message: "Save a valid local configuration before generating documents.",
     })?;
+    // The built-in generator reads the Primary CV set in Settings itself.
     let snapshots = match generator {
-        frozen_documents::Generator::Algorithm => {
-            let language = frozen_documents::document_language(
-                &config,
-                &request.posting,
-                request.document_language,
-            );
-            vec![frozen_documents::capture_direct_primary_cv(&config, language)?]
-        }
+        frozen_documents::Generator::Algorithm => Vec::new(),
         frozen_documents::Generator::OpenCode => sources::snapshot(
             &config,
             &request.paths.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>(),

@@ -5,20 +5,28 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
         .iter()
         .map(|title| json!({"title": title, "status": "meets"}))
         .collect();
-    compose(&Request {
-        posting: "",
-        report: Some(&json!({"criteria": criteria})),
-        snapshots: &[("cv.md", cv.as_bytes())],
-        kinds: &["cv".into(), "cover_letter".into()],
-        company: None,
-        role: None,
-        focus: None,
-        source: None,
-        source_url: None,
-        short_form: false,
-        letter_date: LETTER_TEST_DATE,
-        requested_language: None,
-    })
+    let primary_cv = PrimaryCv {
+        path: "cv.md".into(),
+        text: cv.into(),
+    };
+    compose(
+        &Request {
+            posting: "",
+            report: Some(&json!({"criteria": criteria})),
+            kinds: &["cv".into(), "cover_letter".into()],
+            company: None,
+            role: None,
+            focus: None,
+            source: None,
+            source_url: None,
+            short_form: false,
+            letter_date: LETTER_TEST_DATE,
+            requested_language: None,
+        },
+        DocumentLanguage::English,
+        &primary_cv,
+        PreparedInput::NotConfigured,
+    )
     .unwrap()
 }
 
