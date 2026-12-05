@@ -3,7 +3,7 @@
 //! Fixed rules; no model and no network. English phrases can prefill fields;
 //! German excerpts are offered separately for explicit confirmation.
 
-use crate::documents::{language, Language};
+use crate::documents::{text_language, DocumentLanguage};
 use crate::evaluation::{
     filter::{company_heading, known_heading},
     requirements,
@@ -117,13 +117,13 @@ pub fn from_posting(posting: &str) -> Suggestion {
         .map(|role| strip_gender(&role))
         .filter(|role| !role.is_empty());
     let german_section = !section.is_empty()
-        && language(
+        && text_language(
             &section
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>()
                 .join(" "),
-        ) == Language::German;
+        ) == Some(DocumentLanguage::German);
     // In the two-line layout the company field holds line 1 ("Contoso GmbH"),
     // while the section may call the company something shorter ("Contoso"),
     // so the phrase may also strip the section's own name.
@@ -443,7 +443,7 @@ fn phrase(sentence: &str, name: Option<&str>) -> Option<String> {
 /// The phrase for a description read from a company website: the step-7
 /// rules applied to its first sentence. `None` for German text.
 pub(crate) fn website_focus(description: &str, name: Option<&str>) -> Option<String> {
-    if language(description) == Language::German {
+    if text_language(description) == Some(DocumentLanguage::German) {
         return None;
     }
     let end = description

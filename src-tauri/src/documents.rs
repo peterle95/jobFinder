@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod language;
 mod letter;
 mod matching;
 mod prepared;
@@ -20,6 +21,10 @@ mod prepared;
 mod scorecard;
 mod technologies;
 
+pub(crate) use language::{
+    has_german_wording, posting_language, primary_cv_looks_like_other_language, resolve,
+    text_language, CvSource, DocumentLanguage, PrimaryCv,
+};
 use matching::{meaningful_tokens, Key, Tokens};
 
 #[cfg(test)]
@@ -45,7 +50,6 @@ const LETTER_TEST_DATE: NaiveDate = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap
 pub(crate) struct Request<'a> {
     pub posting: &'a str,
     pub report: Option<&'a Value>,
-    pub snapshots: &'a [(&'a str, &'a [u8])],
     pub kinds: &'a [String],
     pub short_form: bool,
     pub letter_date: NaiveDate,
@@ -133,48 +137,18 @@ pub(crate) struct CoverageEvidence {
     pub text: String,
 }
 
-pub(crate) fn compose(request: &Request<'_>) -> Result<Output, StorageError> {
-    if request.kinds.is_empty() {
-        return Err(error("invalid", "At least one document kind is required."));
-    }
-    let (path, bytes) = request.snapshots.first().ok_or_else(|| {
-        error(
-        "primary_cv_missing",
-        "Add an English Primary CV in Settings. The first career-material file is the Primary CV.",
-    )
-    })?;
-    compose_for_language(request, path, bytes, DocumentLanguage::English, true)
-}
-
-pub(crate) fn compose_for_language(
+/// Write the requested documents in `language` from the resolved Primary CV
+/// (`language::resolve`).
+pub(crate) fn compose(
     request: &Request<'_>,
-    path: &str,
-    bytes: &[u8],
     language: DocumentLanguage,
-    legacy: bool,
-) -> Result<Output, StorageError> {
-    compose_with_prepared(
-        request,
-        path,
-        bytes,
-        language,
-        legacy,
-        PreparedInput::NotConfigured,
-    )
-}
-
-pub(crate) fn compose_with_prepared(
-    request: &Request<'_>,
-    path: &str,
-    bytes: &[u8],
-    language: DocumentLanguage,
-    legacy: bool,
+    primary_cv: &PrimaryCv,
     prepared_input: PreparedInput<&[u8]>,
 ) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
     }
-    let text = primary_cv_text(path, bytes, language, legacy)?;
+    let text = primary_cv.text.as_str();
     let has_letter = request.kinds.iter().any(|kind| kind == "cover_letter");
     let cv = parse_cv(text, language);
     let direct_letter = (has_letter && request.report.is_none())
@@ -259,8 +233,9 @@ pub(crate) fn compose_with_prepared(
         .map(|letter| prepared_provenance(prepared_input, &letter.prepared_paragraphs));
     let prompt = build_prompt(
         request,
-        path,
-        bytes,
+        &primary_cv.path,
+        // The text is the snapshot's bytes, checked as UTF-8 and unchanged.
+        primary_cv.text.as_bytes(),
         &requirements,
         &coverage,
         &technologies
@@ -281,205 +256,6 @@ pub(crate) fn compose_with_prepared(
 
 fn error(code: &'static str, message: &'static str) -> StorageError {
     StorageError { code, message }
-}
-
-// ---------------------------------------------------------------------------
-// Primary CV loading and language gate
-// ---------------------------------------------------------------------------
-
-pub(crate) fn primary_cv_text<'a>(
-    path: &str,
-    bytes: &'a [u8],
-    selected: DocumentLanguage,
-    legacy: bool,
-) -> Result<&'a str, StorageError> {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "md" | "markdown" | "txt") {
-        return Err(error(
-            "primary_cv_unsupported",
-            "The Primary CV must be a Markdown (.md) or text (.txt) file. Convert it and select it first in Settings.",
-        ));
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| {
-        error(
-        "primary_cv_encoding",
-        "The Primary CV is not valid UTF-8 text. Save it as UTF-8 Markdown or text, then retry.",
-    )
-    })?;
-    if legacy && language(text) != Language::English {
-        return Err(error(
-            "primary_cv_not_english",
-            "The Primary CV does not look English. Add an English Primary CV in Settings. jobFinder does not translate documents.",
-        ));
-    }
-    if !legacy && selected.contradicts(explicit_cv_language(text)) {
-        let message = match selected {
-            DocumentLanguage::English => "The English Primary CV looks German. Check the file chosen in Settings. jobFinder does not translate documents.",
-            DocumentLanguage::German => "The German Primary CV looks English. Check the file chosen in Settings. jobFinder does not translate documents.",
-        };
-        return Err(error("primary_cv_language_mismatch", message));
-    }
-    Ok(text)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum DocumentLanguage {
-    English,
-    German,
-}
-
-impl DocumentLanguage {
-    pub(crate) fn other(self) -> Self {
-        match self {
-            Self::English => Self::German,
-            Self::German => Self::English,
-        }
-    }
-
-    fn contradicts(self, detected: Option<Self>) -> bool {
-        detected == Some(self.other())
-    }
-}
-
-/// Detect the whole posting, independent of CV headings and requirement extraction.
-pub(crate) fn posting_language(text: &str) -> Option<DocumentLanguage> {
-    let (mut english, mut german) = (0usize, 0usize);
-    for word in text.split(|character: char| !character.is_alphabetic()) {
-        let word = word
-            .to_lowercase()
-            .replace('ä', "a")
-            .replace('ö', "o")
-            .replace('ü', "u");
-        if matches!(word.as_str(), "in" | "an") {
-            continue;
-        }
-        match (
-            ENGLISH_STOPWORDS.contains(&word.as_str()),
-            GERMAN_STOPWORDS.contains(&word.as_str()),
-        ) {
-            (true, false) => english += 1,
-            (false, true) => german += 1,
-            _ => {}
-        }
-    }
-    if english >= 5 && english >= 2 * german {
-        Some(DocumentLanguage::English)
-    } else if german >= 5 && german >= 2 * english {
-        Some(DocumentLanguage::German)
-    } else {
-        None
-    }
-}
-
-/// Short phrases need less text than a whole posting, but still need two
-/// distinct German function words or common company-description verbs,
-/// and no uniquely English function words.
-pub(crate) fn has_german_wording(text: &str) -> bool {
-    if posting_language(text) == Some(DocumentLanguage::German) {
-        return true;
-    }
-    let words: BTreeSet<_> = text
-        .split(|ch: char| !ch.is_alphabetic())
-        .map(|word| {
-            word.to_lowercase()
-                .replace('ä', "a")
-                .replace('ö', "o")
-                .replace('ü', "u")
-        })
-        .collect();
-    !words.iter().any(|word| {
-        ENGLISH_STOPWORDS.contains(&word.as_str()) && !GERMAN_STOPWORDS.contains(&word.as_str())
-    }) && words
-        .iter()
-        .filter(|word| {
-            let word = word.as_str();
-            !ENGLISH_STOPWORDS.contains(&word)
-                && (GERMAN_STOPWORDS.contains(&word)
-                    || matches!(
-                        word,
-                        "entwickelt"
-                            | "entwickeln"
-                            | "bietet"
-                            | "bieten"
-                            | "unterstutzt"
-                            | "unterstutzen"
-                    ))
-        })
-        .take(2)
-        .count()
-        == 2
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Language {
-    English,
-    German,
-    Unknown,
-}
-
-pub(crate) fn language(text: &str) -> Language {
-    let (english, german) = cv_heading_counts(text);
-    if german > 0 && german >= english {
-        return Language::German;
-    }
-    if english > 0 {
-        return Language::English;
-    }
-    let words: Vec<String> = text
-        .split(|character: char| !character.is_alphabetic())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if words.is_empty() {
-        return Language::Unknown;
-    }
-    let german_hits = words
-        .iter()
-        .filter(|word| GERMAN_STOPWORDS.contains(&word.as_str()))
-        .count();
-    let english_hits = words
-        .iter()
-        .filter(|word| ENGLISH_STOPWORDS.contains(&word.as_str()))
-        .count();
-    let german_ratio = german_hits as f32 / words.len() as f32;
-    let english_ratio = english_hits as f32 / words.len() as f32;
-    if german_hits >= 5 && german_ratio > 0.06 {
-        Language::German
-    } else if english_hits >= 5 && english_ratio > 0.03 {
-        Language::English
-    } else {
-        Language::Unknown
-    }
-}
-
-fn cv_heading_counts(text: &str) -> (usize, usize) {
-    let headings = section_headings(text);
-    let german = headings
-        .iter()
-        .filter(|heading| GERMAN_HEADINGS.contains(&heading.as_str()))
-        .count();
-    let english = headings
-        .iter()
-        .filter(|heading| ENGLISH_HEADINGS.contains(&heading.as_str()))
-        .count();
-    (english, german)
-}
-
-fn explicit_cv_language(text: &str) -> Option<DocumentLanguage> {
-    let (english, german) = cv_heading_counts(text);
-    match (english, german) {
-        (0, 0) => posting_language(text),
-        (english, 0) if english > 0 => Some(DocumentLanguage::English),
-        (0, _) => Some(DocumentLanguage::German),
-        (english, german) if english >= 2 * german => Some(DocumentLanguage::English),
-        (english, german) if german >= 2 * english => Some(DocumentLanguage::German),
-        _ => None,
-    }
 }
 
 const GERMAN_HEADINGS: &[&str] = &[
@@ -521,21 +297,6 @@ const ENGLISH_HEADINGS: &[&str] = &[
     "personal projects",
     "certifications",
     "certificates",
-];
-
-const GERMAN_STOPWORDS: &[&str] = &[
-    "der", "die", "das", "und", "mit", "fur", "von", "im", "bei", "den", "dem", "des", "ein",
-    "eine", "einer", "eines", "zu", "zur", "zum", "auf", "aus", "als", "ist", "sind", "war",
-    "waren", "wird", "werden", "wurde", "wurden", "hat", "haben", "hatte", "hatten", "nicht",
-    "oder", "sowie", "ich", "wir", "sie", "ihr", "ihre", "ihren", "diesem", "dieser", "diese",
-    "nach", "uber", "unter", "wahrend", "durch", "um", "am", "an",
-];
-
-const ENGLISH_STOPWORDS: &[&str] = &[
-    "the", "and", "with", "for", "from", "of", "to", "in", "on", "at", "as", "is", "are", "was",
-    "were", "be", "been", "this", "that", "these", "those", "you", "your", "we", "our", "they",
-    "their", "it", "its", "have", "has", "had", "will", "would", "can", "could", "should", "must",
-    "not", "or", "by", "an", "a",
 ];
 
 fn section_headings(text: &str) -> Vec<String> {
@@ -1803,6 +1564,28 @@ Frontend developer with experience building React and TypeScript applications.
         })
     }
 
+    /// A Primary CV as the resolver hands it to composition.
+    fn resolved_cv(path: &str, text: &str) -> PrimaryCv {
+        PrimaryCv {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    /// Compose in English from `cv` without Prepared Paragraphs.
+    fn compose_english(
+        request: &Request<'_>,
+        path: &str,
+        cv: &str,
+    ) -> Result<Output, StorageError> {
+        compose(
+            request,
+            DocumentLanguage::English,
+            &resolved_cv(path, cv),
+            PreparedInput::NotConfigured,
+        )
+    }
+
     fn compose_with(report: &Value, kinds: &[&str]) -> Output {
         compose_with_posting(
             report,
@@ -1812,26 +1595,27 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     fn compose_with_posting(report: &Value, kinds: &[&str], posting: &str) -> Output {
-        let bytes = CV.as_bytes();
-        let snapshots = [("cv.md", bytes)];
         let kinds = kinds
             .iter()
             .map(|kind| (*kind).to_owned())
             .collect::<Vec<_>>();
-        compose(&Request {
-            posting,
-            report: Some(report),
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: Some("Acme"),
-            role: Some("Frontend Developer"),
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        compose_english(
+            &Request {
+                posting,
+                report: Some(report),
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: Some("Acme"),
+                role: Some("Frontend Developer"),
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            CV,
+        )
         .unwrap()
     }
 
@@ -1894,20 +1678,23 @@ Frontend developer with experience building React and TypeScript applications.
             {"title": "React", "weight": 3, "status": "meets"}
         ]});
         for report in [None, Some(&report)] {
-            let output = compose(&Request {
-                posting: "Required:\n- React\n\nPreferred:\n- Rust",
-                report,
-                snapshots: &[("cv.md", primary.as_bytes())],
-                kinds: &["cv".into()],
-                short_form: false,
-                letter_date: LETTER_TEST_DATE,
-                requested_language: None,
-                company: None,
-                role: None,
-                focus: None,
-                source: None,
-                source_url: None,
-            })
+            let output = compose_english(
+                &Request {
+                    posting: "Required:\n- React\n\nPreferred:\n- Rust",
+                    report,
+                    kinds: &["cv".into()],
+                    short_form: false,
+                    letter_date: LETTER_TEST_DATE,
+                    requested_language: None,
+                    company: None,
+                    role: None,
+                    focus: None,
+                    source: None,
+                    source_url: None,
+                },
+                "cv.md",
+                primary,
+            )
             .unwrap();
             let lines: Vec<_> = output.documents[0]
                 .content
@@ -1967,7 +1754,6 @@ Frontend developer with experience building React and TypeScript applications.
             let request = Request {
                 posting: "Requirements:\nRust",
                 report,
-                snapshots: &[("cv.md", primary.as_bytes())],
                 kinds: &["cv".into(), "cover_letter".into()],
                 short_form: true,
                 letter_date: LETTER_TEST_DATE,
@@ -1978,19 +1764,23 @@ Frontend developer with experience building React and TypeScript applications.
                 source: None,
                 source_url: None,
             };
-            let short = compose(&request).unwrap();
+            let short = compose_english(&request, "cv.md", primary).unwrap();
             let lines: Vec<_> = short.documents[0]
                 .content
                 .lines()
                 .filter(|line| !line.is_empty())
                 .collect();
             assert_eq!(lines, expected);
-            let full = compose(&Request {
-                short_form: false,
-                letter_date: LETTER_TEST_DATE,
-                requested_language: None,
-                ..request
-            })
+            let full = compose_english(
+                &Request {
+                    short_form: false,
+                    letter_date: LETTER_TEST_DATE,
+                    requested_language: None,
+                    ..request
+                },
+                "cv.md",
+                primary,
+            )
             .unwrap();
             assert_eq!(short.documents[1].content, full.documents[1].content);
             assert_eq!(short.coverage, full.coverage);
@@ -2087,20 +1877,23 @@ Frontend developer with experience building React and TypeScript applications.
     fn plain_text_skill_lists_keep_unmatched_items() {
         let primary =
             "Alex Example\n\nSkills\nRust, Kubernetes\n\nExperience\n- Built Rust services.\n";
-        let output = compose(&Request {
-            posting: "Requirements:\nRust",
-            report: None,
-            snapshots: &[("cv.txt", primary.as_bytes())],
-            kinds: &["cv".into()],
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting: "Requirements:\nRust",
+                report: None,
+                kinds: &["cv".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.txt",
+            primary,
+        )
         .unwrap();
         assert!(output.documents[0].content.contains("Rust"));
         assert!(output.documents[0].content.contains("Rust, Kubernetes"));
@@ -2196,22 +1989,24 @@ Frontend developer with experience building React and TypeScript applications.
         role: Option<&str>,
         focus: Option<&str>,
     ) -> (String, LetterEvidence) {
-        let snapshots = [("cv.md", cv.as_bytes())];
         let kinds = vec!["cover_letter".to_owned()];
-        let output = compose(&Request {
-            posting,
-            report: Some(report),
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company,
-            role,
-            focus,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting,
+                report: Some(report),
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company,
+                role,
+                focus,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            cv,
+        )
         .unwrap();
         let content = output.documents[0].content.clone();
         (content, output.letter.unwrap())
@@ -2224,7 +2019,6 @@ Frontend developer with experience building React and TypeScript applications.
         let request = Request {
             posting: "Requirements:\n- Rust",
             report: None,
-            snapshots: &[],
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
@@ -2235,12 +2029,10 @@ Frontend developer with experience building React and TypeScript applications.
             source: None,
             source_url: None,
         };
-        let output = compose_with_prepared(
+        let output = compose(
             &request,
-            "cv.md",
-            cv.as_bytes(),
             DocumentLanguage::English,
-            false,
+            &resolved_cv("cv.md", cv),
             PreparedInput::Captured(input.as_bytes()),
         )
         .unwrap();
@@ -2262,7 +2054,6 @@ Frontend developer with experience building React and TypeScript applications.
             let request = Request {
                 posting: "Frontend Developer at Acme\n\n## Internship\nGeneral information.\n\nRequirements:\n- Rust",
                 report,
-                snapshots: &[],
                 kinds: &["cover_letter".into()],
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
@@ -2273,12 +2064,10 @@ Frontend developer with experience building React and TypeScript applications.
                 source: None,
                 source_url: None,
             };
-            let output = compose_with_prepared(
+            let output = compose(
                 &request,
-                "cv.md",
-                cv.as_bytes(),
                 DocumentLanguage::English,
-                false,
+                &resolved_cv("cv.md", cv),
                 PreparedInput::Captured(input.as_bytes()),
             )
             .unwrap();
@@ -2302,7 +2091,6 @@ Frontend developer with experience building React and TypeScript applications.
         let request = Request {
             posting: "Developer at Remote\nRequirements:\nRust",
             report: Some(&report),
-            snapshots: &[("cv.md", cv.as_bytes())],
             kinds: &["cover_letter".into()],
             short_form: false,
             letter_date: LETTER_TEST_DATE,
@@ -2313,12 +2101,10 @@ Frontend developer with experience building React and TypeScript applications.
             source: None,
             source_url: None,
         };
-        let output = compose_with_prepared(
+        let output = compose(
             &request,
-            "cv.md",
-            cv.as_bytes(),
             DocumentLanguage::English,
-            false,
+            &resolved_cv("cv.md", cv),
             PreparedInput::Captured(input.as_bytes()),
         )
         .unwrap();
@@ -2345,7 +2131,6 @@ Frontend developer with experience building React and TypeScript applications.
         let request = Request {
             posting: "Anforderungen:\nRust",
             report: Some(&report),
-            snapshots: &[],
             kinds: &["cover_letter".to_owned()],
             short_form: false,
             letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
@@ -2357,12 +2142,11 @@ Frontend developer with experience building React and TypeScript applications.
             source_url: None,
         };
         let generate = |request: &Request<'_>| {
-            compose_for_language(
+            compose(
                 request,
-                "cv-de.md",
-                cv.as_bytes(),
                 DocumentLanguage::German,
-                false,
+                &resolved_cv("cv-de.md", cv),
+                PreparedInput::NotConfigured,
             )
             .unwrap()
         };
@@ -2444,20 +2228,23 @@ Frontend developer with experience building React and TypeScript applications.
         let cv = "# Alex Example\n\n## Experience\n\n\
             - Maintained Postgres databases for the team.\n- Used AWS for backups.\n";
         let posting = "About us:\nWe use AWS.\n\nRequirements:\n- Maintain PostgreSQL databases.";
-        let output = compose(&Request {
-            posting,
-            report: None,
-            snapshots: &[("cv.md", cv.as_bytes())],
-            kinds: &["cover_letter".into()],
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting,
+                report: None,
+                kinds: &["cover_letter".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            cv,
+        )
         .unwrap();
         let parts = output.letter_parts.unwrap();
         let matched = parts
@@ -2584,20 +2371,23 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn direct_english_letter_can_use_a_posting_with_only_duties() {
-        let output = compose(&Request {
-            posting: "Responsibilities:\nBuild reusable React components for portals.",
-            report: None,
-            snapshots: &[("cv.md", CV.as_bytes())],
-            kinds: &["cover_letter".into()],
-            short_form: false,
-            letter_date: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting: "Responsibilities:\nBuild reusable React components for portals.",
+                report: None,
+                kinds: &["cover_letter".into()],
+                short_form: false,
+                letter_date: NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            CV,
+        )
         .unwrap();
         let letter = &output.documents[0].content;
         assert!(letter.starts_with("Alex Example\n\n5 November 2026\n\n**Application for"));
@@ -2849,29 +2639,29 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn secondary_materials_never_supply_wording_and_empty_bullet_jobs_are_retained() {
+    fn unmatched_requirements_add_no_wording_and_empty_bullet_jobs_are_retained() {
+        // Secondary career materials never reach composition: the resolver
+        // hands over the Primary CV only (see `language::tests`).
         let primary = "# Alex Example\n\n## Experience\n\n### Current role\n2023 - present\n\n### Earlier role\n- Built Rust services.\n\n## Projects\n\n### Unrelated project\n- Designed posters.\n";
-        let secondary = "# Other evidence\n\n## Experience\n\n- Operated Kubernetes clusters.\n";
         let report =
             json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
-        let snapshots = [
-            ("primary.md", primary.as_bytes()),
-            ("supporting.md", secondary.as_bytes()),
-        ];
-        let output = compose(&Request {
-            posting: "",
-            report: Some(&report),
-            snapshots: &snapshots,
-            kinds: &["cv".into(), "cover_letter".into()],
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting: "",
+                report: Some(&report),
+                kinds: &["cv".into(), "cover_letter".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "primary.md",
+            primary,
+        )
         .unwrap();
         let cv = &output.documents[0].content;
         assert!(cv.contains("### Current role"));
@@ -2887,23 +2677,24 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn missing_company_and_role_use_neutral_opening() {
-        let bytes = CV.as_bytes();
-        let snapshots = [("cv.md", bytes)];
         let kinds = vec!["cover_letter".to_owned()];
-        let output = compose(&Request {
-            posting: "",
-            report: Some(&report()),
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting: "",
+                report: Some(&report()),
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            CV,
+        )
         .unwrap();
         assert!(output.documents[0]
             .content
@@ -2911,72 +2702,26 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn german_primary_cv_is_blocked() {
-        let german = "# Alex Beispiel\n\n## Berufserfahrung\n\n### Entwickler - Firma\n\n- Entwicklung von React-Anwendungen mit TypeScript.\n";
-        let bytes = german.as_bytes();
-        let snapshots = [("cv.md", bytes)];
-        let kinds = vec!["cv".to_owned()];
-        let error = compose(&Request {
-            posting: "Requirements:\nReact",
-            report: None,
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error.code, "primary_cv_not_english");
-    }
-
-    #[test]
-    fn missing_primary_cv_is_blocked() {
-        let kinds = vec!["cv".to_owned()];
-        let error = compose(&Request {
-            posting: "Requirements:\nReact",
-            report: None,
-            snapshots: &[],
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
-        .err()
-        .unwrap();
-        assert_eq!(error.code, "primary_cv_missing");
-    }
-
-    #[test]
     fn direct_requirements_use_heading_weights_and_select_cv_lines() {
         let posting = "Requirements:\nReact and TypeScript\nREST APIs\nNice to have:\nKubernetes";
-        let bytes = CV.as_bytes();
-        let snapshots = [("cv.md", bytes)];
         let kinds = vec!["cv".to_owned()];
-        let output = compose(&Request {
-            posting,
-            report: None,
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: None,
-            role: None,
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        let output = compose_english(
+            &Request {
+                posting,
+                report: None,
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            CV,
+        )
         .unwrap();
         let cv = &output.documents[0].content;
         assert!(cv.contains("Built reusable React and TypeScript components"));
@@ -3046,13 +2791,10 @@ Frontend developer with experience building React and TypeScript applications.
 
     #[test]
     fn prompts_record_the_confirmed_company_details() {
-        let bytes = CV.as_bytes();
-        let snapshots = [("cv.md", bytes)];
         let kinds = vec!["cover_letter".to_owned()];
         let request = Request {
             posting: "Requirements:\nReact and TypeScript",
             report: None,
-            snapshots: &snapshots,
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
@@ -3063,7 +2805,7 @@ Frontend developer with experience building React and TypeScript applications.
             source: Some("website"),
             source_url: Some("https://contoso.example/about"),
         };
-        let output = compose(&request).unwrap();
+        let output = compose_english(&request, "cv.md", CV).unwrap();
         assert!(output.documents[0]
             .content
             .contains("I am applying for the Data Engineer position at Contoso."));
@@ -3112,7 +2854,6 @@ I enjoy Rust.
             posting: "Requirements:
 Rust",
             report: None,
-            snapshots: &[("cv.md", cv.as_bytes())],
             kinds: &kinds,
             short_form: false,
             letter_date: LETTER_TEST_DATE,
@@ -3123,12 +2864,10 @@ Rust",
             source: None,
             source_url: None,
         };
-        let output = compose_with_prepared(
+        let output = compose(
             &request,
-            "cv.md",
-            cv.as_bytes(),
             DocumentLanguage::English,
-            false,
+            &resolved_cv("cv.md", cv),
             PreparedInput::Captured(prepared.as_bytes()),
         )
         .unwrap();
@@ -3160,12 +2899,10 @@ Rust",
             requested_language: None,
             ..request
         };
-        let output = compose_with_prepared(
+        let output = compose(
             &request,
-            "cv.md",
-            cv.as_bytes(),
             DocumentLanguage::English,
-            false,
+            &resolved_cv("cv.md", cv),
             PreparedInput::NotConfigured,
         )
         .unwrap();
@@ -3193,25 +2930,27 @@ Rust",
 ";
 
     fn innosolv(report: Option<&Value>, kinds: &[&str]) -> Output {
-        let snapshots = [("cv.md", TECHNOLOGY_CV.as_bytes())];
         let kinds = kinds
             .iter()
             .map(|kind| (*kind).to_owned())
             .collect::<Vec<_>>();
-        compose(&Request {
-            posting: INNOSOLV,
-            report,
-            snapshots: &snapshots,
-            kinds: &kinds,
-            short_form: false,
-            letter_date: LETTER_TEST_DATE,
-            requested_language: None,
-            company: Some("InnoSolv GmbH"),
-            role: Some("Software Developer"),
-            focus: None,
-            source: None,
-            source_url: None,
-        })
+        compose_english(
+            &Request {
+                posting: INNOSOLV,
+                report,
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: Some("InnoSolv GmbH"),
+                role: Some("Software Developer"),
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            TECHNOLOGY_CV,
+        )
         .unwrap()
     }
 

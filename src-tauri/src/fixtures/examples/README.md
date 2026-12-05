@@ -14,7 +14,7 @@ These are the five pairs agreed in [#75](https://github.com/peterle95/jobFinder/
 
 These are scenarios for the Scorecard in [#98](https://github.com/peterle95/jobFinder/issues/98). Both languages request a CV and cover letter and exercise explicit Primary CV selection.
 
-- **Direct draft:** use the pair's `posting.txt` as the requirement source. **Saved Evaluation:** use that posting's hand-written `evaluation.json` as the accepted report input to `compose_for_language`. InnoSolv uses the same German Criteria for both pairs, with both CVs frozen and the other language first. Only the selected Primary CV supplies wording.
+- **Direct draft:** use the pair's `posting.txt` as the requirement source. **Saved Evaluation:** use that posting's hand-written `evaluation.json` as the accepted report input to `compose`. InnoSolv uses the same German Criteria for both pairs, with both CVs frozen and the other language first. Only the selected Primary CV supplies wording.
 - **Bare:** score without a Company Description or Prepared Paragraphs. **Full:** requests include the confirmed `companyDescriptions` phrase and the UTF-8 `prepared-<language>.md` input. The Scorecard checks each expected paragraph appears once, verbatim, with its source identity. Requests use the company and role from `posting.labels.json`, the fixed date 2026-11-21, and no contact person. InnoSolv asks applicants not to send a letter; the Scorecard generates one only as a test.
 
 ## Expected answers
