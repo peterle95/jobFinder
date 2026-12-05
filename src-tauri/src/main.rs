@@ -409,6 +409,12 @@ async fn document_language_options(
     }
 }
 
+/// The Document Generators the UI offers and what each takes (ADR 0011).
+#[tauri::command]
+fn document_generators() -> frozen_documents::Catalogue {
+    frozen_documents::catalogue()
+}
+
 #[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
@@ -639,6 +645,7 @@ fn main() {
             retry_evaluation,
             recalculate_evaluation,
             document_language_options,
+            document_generators,
             generate_documents,
             generate_documents_direct,
             save_generated_document,

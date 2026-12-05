@@ -231,6 +231,36 @@ impl Generator {
     }
 }
 
+/// The generators the UI offers, with what each takes and needs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Catalogue {
+    default_generator: &'static str,
+    generators: Vec<GeneratorInfo>,
+}
+
+#[derive(serde::Serialize)]
+struct GeneratorInfo {
+    id: &'static str,
+    /// The provider its Runs record, so a Run can be traced to its generator.
+    provider: &'static str,
+    capabilities: Capabilities,
+}
+
+pub(crate) fn catalogue() -> Catalogue {
+    Catalogue {
+        default_generator: setup::DEFAULT_DOCUMENT_GENERATOR,
+        generators: Generator::ALL
+            .into_iter()
+            .map(|generator| GeneratorInfo {
+                id: generator.id(),
+                provider: generator.identity().provider,
+                capabilities: generator.capabilities(),
+            })
+            .collect(),
+    }
+}
+
 /// What a generator produced before the shared acceptance handoff.
 struct Produced {
     /// `Err` is an adapter request rejection before execution; it fabricates no Run.
@@ -833,6 +863,42 @@ mod tests {
             .unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].content, b"CV");
+    }
+
+    #[test]
+    fn the_catalogue_offers_every_generator_with_what_it_takes() {
+        assert_eq!(
+            serde_json::to_value(catalogue()).unwrap(),
+            serde_json::json!({
+                "defaultGenerator": "algorithm",
+                "generators": [
+                    {
+                        "id": "algorithm",
+                        "provider": "local",
+                        "capabilities": {
+                            "documentLanguage": true,
+                            "shortForm": true,
+                            "preparedParagraphs": true,
+                            "requiresOpencode": false,
+                            "readsSelectedSources": false,
+                            "explainsCvEvidence": true,
+                        },
+                    },
+                    {
+                        "id": "opencode",
+                        "provider": "opencode",
+                        "capabilities": {
+                            "documentLanguage": false,
+                            "shortForm": false,
+                            "preparedParagraphs": false,
+                            "requiresOpencode": true,
+                            "readsSelectedSources": true,
+                            "explainsCvEvidence": false,
+                        },
+                    },
+                ],
+            })
+        );
     }
 
     #[test]
