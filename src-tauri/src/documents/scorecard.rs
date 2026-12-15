@@ -1,10 +1,11 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
 use super::{
-    compose_with_prepared,
+    compose,
     letter::{Slot, Template},
-    technologies, DocumentLanguage, Language, Output, Request, LETTER_TEST_DATE,
+    resolve, technologies, text_language, CvSource, DocumentLanguage, Output, Request,
+    LETTER_TEST_DATE,
 };
-use crate::{frozen_documents, setup};
+use crate::setup;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
@@ -182,24 +183,16 @@ fn run(pair: Pair) {
         .to_string(),
         pair.id,
     );
-    let direct = frozen_documents::capture_direct_primary_cv(&config, language);
-    let direct_snapshots: Vec<_> = direct
-        .iter()
-        .map(|snapshot| (snapshot.source_path.as_str(), snapshot.content.as_slice()))
-        .collect();
     let mut failures = BTreeMap::<String, Vec<String>>::new();
     let mut harness_errors = Vec::new();
     for source in SOURCES {
         let saved = source == "saved";
-        let run_snapshots = if saved { &snapshots } else { &direct_snapshots };
-        let selected = if saved {
-            frozen_documents::frozen_primary_cv(&config, run_snapshots, language)
+        let cv_source = if saved {
+            CvSource::Frozen(&snapshots)
         } else {
-            direct
-                .as_ref()
-                .map(|_| direct_snapshots[0])
-                .map_err(Clone::clone)
+            CvSource::Current
         };
+        let selected = resolve(&config, pair.posting, Some(language), cv_source).primary_cv;
         for variant in VARIANTS {
             let run = format!("{} / {source} / {variant}", pair.id);
             let mut fail = |check: &str, detail: String| {
@@ -213,28 +206,29 @@ fn run(pair: Pair) {
             let request = Request {
                 posting: pair.posting,
                 report: saved.then_some(&evaluation),
-                snapshots: run_snapshots,
                 kinds: &kinds,
                 short_form: false,
                 letter_date: LETTER_TEST_DATE,
+                requested_language: None,
                 company: Some(&posting.company),
                 role: Some(&posting.role),
                 focus: full.then(|| posting.company_descriptions[pair.lang].as_str()),
                 source: full.then_some("user"),
                 source_url: None,
             };
-            let output = selected.clone().and_then(|(path, bytes)| {
-                compose_with_prepared(
-                    &request,
-                    path,
-                    bytes,
-                    language,
-                    false,
-                    crate::sources::PreparedInput::from_snapshot(
-                        full.then_some(pair.prepared.as_bytes()),
-                    ),
-                )
-            });
+            let output = selected
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|primary_cv| {
+                    compose(
+                        &request,
+                        language,
+                        primary_cv,
+                        crate::sources::PreparedInput::from_snapshot(
+                            full.then_some(pair.prepared.as_bytes()),
+                        ),
+                    )
+                });
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target/scorecard")
                 .join(format!("{}-{source}-{variant}", pair.id));
@@ -822,9 +816,9 @@ fn score_sources(
     let cv_lines: BTreeSet<_> = source_lines.iter().map(|line| unmarked(line)).collect();
     let mut template_lines = BTreeSet::new();
     let wanted_language = if pair.lang == "en" {
-        Language::English
+        DocumentLanguage::English
     } else {
-        Language::German
+        DocumentLanguage::German
     };
     let requirements_only = pair
         .posting
@@ -870,8 +864,8 @@ fn score_sources(
                         && line.contains(value)
                 }
                 Slot::Description(value) => {
-                    let detected = super::language(value);
-                    if detected != Language::Unknown && detected != wanted_language {
+                    let detected = text_language(value);
+                    if detected.is_some_and(|detected| detected != wanted_language) {
                         fail(
                             LANGUAGE,
                             format!("wrong Company Description language: {value:?}"),

@@ -5,184 +5,11 @@ use crate::operation_tests;
 use crate::{
     active_operation::Operation,
     documents,
-    documents::DocumentLanguage::{self, English, German},
+    documents::DocumentLanguage,
     opencode,
     setup::{self, Config},
     sources, storage,
 };
-
-pub(crate) fn document_language(
-    config: &Config,
-    posting: &str,
-    requested: Option<DocumentLanguage>,
-) -> DocumentLanguage {
-    requested
-        .unwrap_or_else(|| suggested_language(config, documents::posting_language(posting), None))
-}
-
-fn suggested_language(
-    config: &Config,
-    detected: Option<DocumentLanguage>,
-    frozen: Option<&[SnapshotRef<'_>]>,
-) -> DocumentLanguage {
-    detected.unwrap_or_else(|| {
-        let english_set = match frozen {
-            Some(snapshots) if config.uses_legacy_primary_cv() => !snapshots.is_empty(),
-            _ => primary_cv_path(config, English).is_some(),
-        };
-        if english_set {
-            English
-        } else {
-            German
-        }
-    })
-}
-
-fn primary_cv_path(config: &Config, language: DocumentLanguage) -> Option<&str> {
-    match language {
-        English if config.uses_legacy_primary_cv() => config.career_material_paths.first(),
-        English => config.english_primary_cv_path.as_ref(),
-        German => config.german_primary_cv_path.as_ref(),
-    }
-    .map(String::as_str)
-}
-
-fn missing_cv(language: DocumentLanguage, alternative: bool) -> storage::StorageError {
-    let message = match (language, alternative) {
-        (English, false) => "No English Primary CV is set. Add one in Settings. jobFinder does not translate documents.",
-        (English, true) => "No English Primary CV is set. Add one in Settings, or choose German. jobFinder does not translate documents.",
-        (German, false) => "No German Primary CV is set. Add one in Settings. jobFinder does not translate documents.",
-        (German, true) => "No German Primary CV is set. Add one in Settings, or choose English. jobFinder does not translate documents.",
-    };
-    storage::StorageError {
-        code: "primary_cv_missing",
-        message,
-    }
-}
-
-fn not_frozen(language: DocumentLanguage, alternative: bool) -> storage::StorageError {
-    let message = match (language, alternative) {
-        (English, false) => "This Evaluation was started without the English Primary CV now set in Settings. Start a new Evaluation to use it.",
-        (English, true) => "This Evaluation was started without the English Primary CV now set in Settings. Start a new Evaluation to use it, or choose German.",
-        (German, false) => "This Evaluation was started without the German Primary CV now set in Settings. Start a new Evaluation to use it.",
-        (German, true) => "This Evaluation was started without the German Primary CV now set in Settings. Start a new Evaluation to use it, or choose English.",
-    };
-    storage::StorageError {
-        code: "primary_cv_not_in_evaluation",
-        message,
-    }
-}
-
-fn with_alternative<T>(
-    language: DocumentLanguage,
-    result: Result<T, storage::StorageError>,
-    other_usable: impl FnOnce() -> bool,
-) -> Result<T, storage::StorageError> {
-    result.map_err(|error| match error.code {
-        "primary_cv_missing" => missing_cv(language, other_usable()),
-        "primary_cv_not_in_evaluation" => not_frozen(language, other_usable()),
-        _ => error,
-    })
-}
-
-type SnapshotRef<'a> = (&'a str, &'a [u8]);
-
-pub(crate) fn frozen_primary_cv<'a>(
-    config: &Config,
-    snapshots: &[SnapshotRef<'a>],
-    language: DocumentLanguage,
-) -> Result<SnapshotRef<'a>, storage::StorageError> {
-    let legacy = language == English && config.uses_legacy_primary_cv();
-    let (path, bytes) = if legacy {
-        // With no Primary CV fields in Settings (#81), the first frozen
-        // snapshot stays the English Primary CV even if the live list changes.
-        snapshots
-            .first()
-            .copied()
-            .ok_or_else(|| missing_cv(language, false))?
-    } else {
-        let configured =
-            primary_cv_path(config, language).ok_or_else(|| missing_cv(language, false))?;
-        snapshots
-            .iter()
-            .copied()
-            .find(|(path, _)| {
-                setup::same_path(std::path::Path::new(configured), std::path::Path::new(path))
-            })
-            .ok_or_else(|| not_frozen(language, false))?
-    };
-    documents::primary_cv_text(path, bytes, language, legacy)?;
-    Ok((path, bytes))
-}
-
-fn capture_primary_cv(
-    config: &Config,
-    language: DocumentLanguage,
-) -> Result<sources::SourceSnapshot, storage::StorageError> {
-    let path = primary_cv_path(config, language).ok_or_else(|| missing_cv(language, false))?;
-    let snapshot =
-        sources::snapshot_primary_cv(config, path).map_err(|error| storage::StorageError {
-            code: "primary_cv_unavailable",
-            message: error.message,
-        })?;
-    documents::primary_cv_text(
-        &snapshot.source_path,
-        &snapshot.content,
-        language,
-        config.uses_legacy_primary_cv(),
-    )?;
-    Ok(snapshot)
-}
-
-pub(crate) fn capture_direct_primary_cv(
-    config: &Config,
-    language: DocumentLanguage,
-) -> Result<sources::SourceSnapshot, storage::StorageError> {
-    with_alternative(language, capture_primary_cv(config, language), || {
-        capture_primary_cv(config, language.other()).is_ok()
-    })
-}
-
-#[derive(serde::Serialize)]
-pub(crate) struct LanguageOptions {
-    detected: Option<DocumentLanguage>,
-    selected: DocumentLanguage,
-    english: Option<&'static str>,
-    german: Option<&'static str>,
-}
-
-pub(crate) fn language_options(
-    config: &Config,
-    posting: &str,
-    snapshots: Option<&[storage::Snapshot]>,
-) -> LanguageOptions {
-    let detected = documents::posting_language(posting);
-    let frozen = snapshots.map(|snapshots| {
-        snapshots
-            .iter()
-            .map(|snapshot| (snapshot.source_path.as_str(), snapshot.content.as_slice()))
-            .collect::<Vec<_>>()
-    });
-    let check = |language| match &frozen {
-        Some(snapshots) => frozen_primary_cv(config, snapshots, language).map(|_| ()),
-        None => capture_primary_cv(config, language).map(|_| ()),
-    };
-    let english = check(English);
-    let german = check(German);
-    let english_usable = english.is_ok();
-    let german_usable = german.is_ok();
-    let selected = suggested_language(config, detected, frozen.as_deref());
-    LanguageOptions {
-        detected,
-        selected,
-        english: with_alternative(English, english, || german_usable)
-            .err()
-            .map(|error| error.message),
-        german: with_alternative(German, german, || english_usable)
-            .err()
-            .map(|error| error.message),
-    }
-}
 
 pub(crate) enum Origin<'a> {
     Evaluation {
@@ -309,7 +136,7 @@ pub(crate) async fn execute(
     operation: &Operation<'_>,
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
-    let (posting, report, snapshots, prefix): (_, _, Vec<SnapshotRef<'_>>, _) = match &origin {
+    let (posting, report, snapshots, prefix): (_, _, Vec<(&str, &[u8])>, _) = match &origin {
         Origin::Evaluation {
             posting,
             report,
@@ -372,7 +199,20 @@ pub(crate) async fn execute(
                     }
                 }
             };
-            algorithm_attempt(config, &inputs, short_form, requested_language, prepared)
+            // A saved Evaluation reads its frozen snapshots; a direct draft
+            // reads the Primary CV set in Settings now.
+            let primary_cv = match &origin {
+                Origin::Evaluation { .. } => documents::CvSource::Frozen(&snapshots),
+                Origin::Direct { .. } => documents::CvSource::Current,
+            };
+            algorithm_attempt(
+                config,
+                &inputs,
+                short_form,
+                requested_language,
+                primary_cv,
+                prepared,
+            )
         }
         Generator::OpenCode => {
             opencode_attempt(config, &origin, &inputs, prefix, operation).await?
@@ -497,15 +337,16 @@ fn algorithm_attempt(
     inputs: &Inputs<'_>,
     short_form: bool,
     requested_language: Option<DocumentLanguage>,
+    primary_cv: documents::CvSource<'_>,
     prepared: sources::PreparedInput<&[u8]>,
 ) -> Produced {
     let request = documents::Request {
         posting: inputs.posting,
         report: inputs.report,
-        snapshots: inputs.snapshots,
         kinds: inputs.kinds,
         short_form,
         letter_date: chrono::Local::now().date_naive(),
+        requested_language,
         company: inputs.company.and_then(|company| company.name.as_deref()),
         role: inputs.company.and_then(|company| company.role.as_deref()),
         focus: inputs.company.and_then(|company| company.focus.as_deref()),
@@ -517,38 +358,11 @@ fn algorithm_attempt(
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let composition_started = std::time::Instant::now();
     let mut diagnostics = Vec::new();
-    let saved_snapshots = inputs.report.map(|_| inputs.snapshots);
-    let language = requested_language.unwrap_or_else(|| {
-        suggested_language(
-            config,
-            documents::posting_language(inputs.posting),
-            saved_snapshots,
-        )
-    });
-    let output = (|| {
-        let (path, bytes) = if let Some(snapshots) = saved_snapshots {
-            with_alternative(
-                language,
-                frozen_primary_cv(config, snapshots, language),
-                || frozen_primary_cv(config, snapshots, language.other()).is_ok(),
-            )?
-        } else {
-            *inputs
-                .snapshots
-                .first()
-                .ok_or_else(|| missing_cv(language, false))?
-        };
-        let legacy = config.uses_legacy_primary_cv() && language == English;
-        match prepared {
-            sources::PreparedInput::NotConfigured if legacy => documents::compose(&request),
-            sources::PreparedInput::NotConfigured => {
-                documents::compose_for_language(&request, path, bytes, language, false)
-            }
-            _ => {
-                documents::compose_with_prepared(&request, path, bytes, language, legacy, prepared)
-            }
-        }
-    })();
+    let resolution = documents::resolve(config, inputs.posting, requested_language, primary_cv);
+    let language = resolution.language;
+    let output = resolution
+        .primary_cv
+        .and_then(|primary_cv| documents::compose(&request, language, &primary_cv, prepared));
     let (documents, prompt, failure) = match output {
         Ok(output) => {
             let explanation = Explanation {
@@ -569,7 +383,7 @@ fn algorithm_attempt(
         }
         Err(error) => (
             Vec::new(),
-            documents::failure_prompt(&request),
+            documents::failure_prompt(&request, language),
             Some(("failed", error.code, error)),
         ),
     };

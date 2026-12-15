@@ -3563,6 +3563,9 @@ fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
         "ready"
     );
     let posting = include_str!("fixtures/examples/clean-de/posting.txt");
+    // The built-in generator ignores `paths`: it reads the Primary CV set in
+    // Settings for the Document Language, here the German one, even though
+    // only the English file is passed.
     let mut request = json!({"request": {"posting": posting, "paths": [english], "kinds": ["cv"]}});
     let generated = fixture
         .call("generate_documents_direct", request.clone())
@@ -3573,7 +3576,10 @@ fn direct_german_documents_use_current_primary_cv_and_preserve_job_dates() {
     assert!(
         content.contains("### Praktikantin Softwareentwicklung – Harbour Kite\n08/2024 – 02/2025")
     );
-    assert!(!content.contains("Alex Example"));
+    assert!(
+        !content.contains("Alex Example"),
+        "the English file in `paths` must not supply German wording"
+    );
 
     std::fs::write(&german, cv.replace("Nora Linden", "Nora Updated")).unwrap();
     let generated = fixture
@@ -3969,13 +3975,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
         ("endpoint", "local"),
         ("model", "jobfinder.algorithm"),
         ("effort", "deterministic"),
-        ("promptVersion", "documents.algorithm.v3"),
+        ("promptVersion", "documents.algorithm.v4"),
         ("contractVersion", "jobfinder.run.v1"),
     ] {
         assert_eq!(run[field], expected, "{field}");
     }
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
-    assert_eq!(prompt["version"], "documents.algorithm.v3");
+    assert_eq!(prompt["version"], "documents.algorithm.v4");
     assert_eq!(prompt["origin"], "evaluation");
     assert_eq!(prompt["shortForm"], false);
     for document in documents.as_array().unwrap() {
@@ -4039,12 +4045,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
     assert_eq!(failed["provider"], "local");
-    assert_eq!(failed["promptVersion"], "documents.algorithm.v3");
+    assert_eq!(failed["promptVersion"], "documents.algorithm.v4");
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v3", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
+        json!({"version": "documents.algorithm.v4", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
+            "documentLanguage": "english", "requestedLanguage": null, "postingLanguage": null,
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
     assert_eq!(failed["diagnostics"].as_array().unwrap().len(), 1);
@@ -4310,5 +4317,5 @@ fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
     let run = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(documents[0]["generationRunId"], run["id"]);
     assert_eq!(run["provider"], "local");
-    assert_eq!(run["promptVersion"], "documents.algorithm.v3");
+    assert_eq!(run["promptVersion"], "documents.algorithm.v4");
 }

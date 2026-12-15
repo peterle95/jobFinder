@@ -127,24 +127,11 @@ fn config_error(status: &'static str, message: &'static str) -> Diagnostic {
 }
 
 fn saved_settings_message(config: &Config) -> &'static str {
-    use crate::documents::{primary_cv_text, DocumentLanguage};
+    use crate::documents::{primary_cv_looks_like_other_language, DocumentLanguage};
 
-    let mismatch = |path: Option<&str>, language| {
-        path.and_then(|path| crate::sources::snapshot_primary_cv(config, path).ok())
-            .and_then(|snapshot| {
-                primary_cv_text(&snapshot.source_path, &snapshot.content, language, false).err()
-            })
-            .is_some_and(|error| error.code == "primary_cv_language_mismatch")
-    };
     match (
-        mismatch(
-            config.english_primary_cv_path.as_deref(),
-            DocumentLanguage::English,
-        ),
-        mismatch(
-            config.german_primary_cv_path.as_deref(),
-            DocumentLanguage::German,
-        ),
+        primary_cv_looks_like_other_language(config, DocumentLanguage::English),
+        primary_cv_looks_like_other_language(config, DocumentLanguage::German),
     ) {
         (true, true) => "Settings saved. Warning: The English Primary CV looks German, and the German Primary CV looks English. Check the files chosen in Settings.",
         (true, false) => "Settings saved. Warning: The English Primary CV looks German. Check the file chosen in Settings.",
