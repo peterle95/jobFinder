@@ -73,8 +73,34 @@ fn employer_section(text: &str) -> bool {
         )
 }
 
+fn benefit_heading(text: &str) -> bool {
+    let heading = heading(text);
+    let ascii = heading.replace('ü', "ue").replace('ö', "oe");
+    matches!(
+        heading.as_str(),
+        "benefits"
+            | "perks"
+            | "what we offer"
+            | "our offer"
+            | "wir bieten"
+            | "wir bieten dir"
+            | "wir bieten ihnen"
+            | "was wir bieten"
+            | "das bieten wir dir"
+            | "das bieten wir ihnen"
+            | "deine benefits"
+            | "ihre benefits"
+            | "unser angebot"
+            | "deine vorteile"
+            | "was du davon hast"
+            | "warum wir"
+    ) || heading.contains("gründe für")
+        || ascii.contains("gruende fuer")
+}
+
 fn context_heading(text: &str) -> bool {
-    employer_section(text)
+    benefit_heading(text)
+        || employer_section(text)
         || matches!(
             heading(text).as_str(),
             "benefits"
@@ -218,7 +244,12 @@ pub(crate) fn known_heading(text: &str) -> bool {
         || responsibility_heading(text)
         || matches!(
             heading(text).as_str(),
-            "the role" | "about the role" | "das erwartet dich" | "das erwartet sie"
+            "the role"
+                | "about the role"
+                | "das erwartet dich"
+                | "das erwartet sie"
+                | "was dich erwartet"
+                | "wir suchen macher:innen"
         )
         || posting_intro(text)
 }
@@ -447,6 +478,12 @@ fn exclusion(requirement: &CandidateRequirement, text: &str) -> Option<&'static 
     ) {
         return Some("Employer background or benefits, not a candidate qualification.");
     }
+    if benefit_heading(&requirement.heading)
+        && !explicit_qualification(text)
+        && importance(text).is_none()
+    {
+        return Some("Employer background or benefits, not a candidate qualification.");
+    }
     if !explicit_qualification(text)
         && contains_any(
             text,
@@ -465,6 +502,13 @@ fn exclusion(requirement: &CandidateRequirement, text: &str) -> Option<&'static 
                 "flexible arbeitszeiten",
                 "tage urlaub",
                 "kostenloses obst",
+                "hybrides arbeiten",
+                "mobiles arbeiten",
+                "homeoffice",
+                "jobrad",
+                "jobticket",
+                "obstkorb",
+                "weiterbildungsbudget",
             ],
         )
     {
@@ -794,6 +838,7 @@ mod tests {
         "bewerbungsprozess",
         "was du davon hast",
         "wie es weitergeht",
+        "warum wir",
     ];
 
     #[test]
@@ -823,6 +868,174 @@ mod tests {
             assert!(!context_heading(value), "{value}");
             assert!(!company_heading(value), "{value}");
         }
+    }
+
+    #[test]
+    fn german_benefit_headings_exclude_lines_but_preserve_explicit_qualifications() {
+        for value in [
+            "Starke Gründe für Beispiel GmbH",
+            "Starke Gründe für Beispiel GmbH:",
+            "Warum wir?",
+            "Warum wir",
+        ] {
+            assert!(context_heading(value), "{value}");
+            assert!(!company_heading(value), "{value}");
+        }
+        let posting = "Das bringst du mit\n\
+            Du hast Erfahrung mit TypeScript.\n\
+            Starke Gründe für Beispiel GmbH\n\
+            Ein tolles Team und flache Hierarchien\n\
+            30 Tage Urlaub\n\
+            Warum wir?\n\
+            Hybrides Arbeiten\n\
+            Du hast Erfahrung mit Node.js";
+        let (selected, report) = prepare(posting);
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Du hast Erfahrung mit TypeScript.",
+                "Du hast Erfahrung mit Node.js"
+            ]
+        );
+        for text in [
+            "Ein tolles Team und flache Hierarchien",
+            "30 Tage Urlaub",
+            "Hybrides Arbeiten",
+        ] {
+            let item = report
+                .items
+                .iter()
+                .find(|item| item.requirement.text == text)
+                .unwrap_or_else(|| panic!("missing report item for {text}"));
+            assert!(!item.included, "{text}");
+            assert!(
+                item.reason.starts_with("Employer background or benefits"),
+                "{text}: {}",
+                item.reason
+            );
+        }
+        assert!(direct_requirements(posting).iter().all(|r| !matches!(
+            r.text.as_str(),
+            "Ein tolles Team und flache Hierarchien" | "Hybrides Arbeiten"
+        )));
+    }
+
+    #[test]
+    fn recognised_german_benefit_headings_get_employer_reason() {
+        for heading in ["Was wir bieten", "Deine Vorteile"] {
+            let posting = format!(
+                "{heading}\nEin tolles Team und flache Hierarchien\nDu hast Erfahrung mit TypeScript."
+            );
+            let (selected, report) = prepare(&posting);
+            assert_eq!(
+                selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                ["Du hast Erfahrung mit TypeScript."],
+                "{heading}"
+            );
+            let item = report
+                .items
+                .iter()
+                .find(|item| item.requirement.text == "Ein tolles Team und flache Hierarchien")
+                .unwrap_or_else(|| panic!("missing report item for {heading}"));
+            assert!(
+                item.reason.starts_with("Employer background or benefits"),
+                "{heading}: {}",
+                item.reason
+            );
+            assert!(
+                !direct_requirements(&posting)
+                    .iter()
+                    .any(|r| r.text == "Du hast Erfahrung mit TypeScript."),
+                "{heading} explicit line must stay out of the direct draft"
+            );
+        }
+    }
+
+    #[test]
+    fn german_slogan_headings_are_not_requirements() {
+        for value in ["Wir suchen Macher:innen", "Was dich erwartet"] {
+            assert!(known_heading(value), "{value}");
+        }
+        let posting = "Wir suchen Macher:innen\n\
+            Wir sind ein Softwareunternehmen\n\
+            Was dich erwartet\n\
+            Du entwickelst REST-APIs mit PostgreSQL.\n\
+            Das bringst du mit\n\
+            Du hast Erfahrung mit TypeScript.\n\
+            Deine Aufgaben\n\
+            Du automatisierst Importe mit Python.";
+        let (selected, report) = prepare(posting);
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "Du entwickelst REST-APIs mit PostgreSQL.",
+                "Du hast Erfahrung mit TypeScript."
+            ]
+        );
+        for heading in [
+            "Wir suchen Macher:innen",
+            "Was dich erwartet",
+            "Das bringst du mit",
+            "Deine Aufgaben",
+        ] {
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .all(|item| item.requirement.text != heading),
+                "{heading} became a requirement"
+            );
+        }
+    }
+
+    #[test]
+    fn german_perk_lines_are_excluded_even_under_unrecognized_headings() {
+        let perks = [
+            "30 Tage Urlaub",
+            "Hybrides Arbeiten",
+            "Homeoffice nach Absprache",
+            "Jobrad",
+            "Obstkorb",
+            "Weiterbildungsbudget für deine Entwicklung",
+        ];
+        let posting = format!(
+            "Dein Profil\n{}\nDu hast Erfahrung mit Urlaubsplanung.",
+            perks.join("\n")
+        );
+        let (selected, report) = prepare(&posting);
+        assert_eq!(
+            selected.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["Du hast Erfahrung mit Urlaubsplanung."]
+        );
+        for perk in perks {
+            let item = report
+                .items
+                .iter()
+                .find(|item| item.requirement.text == perk)
+                .unwrap_or_else(|| panic!("missing report item for {perk}"));
+            assert!(!item.included, "{perk}");
+            assert!(
+                item.reason.starts_with("Employer background or benefits"),
+                "{perk}: {}",
+                item.reason
+            );
+        }
+        let unrecognized = format!(
+            "Gut zu wissen\n{}\nDu hast Erfahrung mit TypeScript.",
+            perks.join("\n")
+        );
+        let (selected, _) = prepare(&unrecognized);
+        assert!(selected.iter().all(|r| !perks.contains(&r.text.as_str())));
+        assert!(selected
+            .iter()
+            .any(|r| r.text == "Du hast Erfahrung mit TypeScript."));
+        assert_eq!(
+            direct_requirements(&unrecognized)
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Du hast Erfahrung mit TypeScript."]
+        );
     }
 
     #[test]
