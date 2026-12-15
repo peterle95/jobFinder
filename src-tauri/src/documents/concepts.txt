@@ -71,7 +71,7 @@ portal|portals|Portale|portal,portals|portal,portale,portalen|
 dashboard|dashboards|Dashboards|dashboard,dashboards|dashboard,dashboards|
 workflow|workflows|Arbeitsabläufe|workflow,workflows|workflow,workflows,arbeitsablauf,arbeitsablaeufe,arbeitsablaeufen,ablauf,ablaeufe,ablaeufen|
 pipeline|pipelines|Pipelines|pipeline,pipelines|pipeline,pipelines|
-component|components|Komponenten|component,components|komponente,komponenten|
+component|components|Komponenten|component,components|komponente,komponenten,web komponente,web komponenten,webkomponente,webkomponenten,komponentenbasiert,komponentenbasierte,komponentenbasierten,komponentenbasierter,komponentenbasiertes,komponentenbasiertem|
 module|modules|Module|module,modules|modul,module,modulen|
 *library|software libraries|Softwarebibliotheken|software library,software libraries,code library,code libraries|softwarebibliothek,softwarebibliotheken|
 framework|frameworks|Frameworks|framework,frameworks|framework,frameworks|
@@ -129,6 +129,7 @@ navigation|navigation|Navigation|navigation,navigate,navigates,navigated|navigat
 *keyboard-navigation|keyboard navigation|Tastaturnavigation|keyboard navigation|tastaturnavigation,tastatur navigation|
 
 # Methods
+seo|search engine optimization|Suchmaschinenoptimierung|seo,search engine optimization,search engine optimisation|seo,suchmaschinenoptimierung,suchmaschinen optimierung|
 agile|agile methods|Agile Methoden|agile|agil,agile,agiler,agilen,agiles,agilem|
 scrum|Scrum|Scrum|scrum|scrum|
 kanban|Kanban|Kanban|kanban|kanban|
