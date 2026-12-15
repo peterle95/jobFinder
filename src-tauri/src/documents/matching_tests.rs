@@ -1,5 +1,55 @@
 use super::*;
 
+#[test]
+fn german_component_forms_select_verbatim_cv_evidence() {
+    let output = compose_for_requirements(
+        "# Nora Linden\n\n## Experience\n\n### Developer\n\n- Built reusable components for a booking form.\n- Designed a dashboard for dispatchers.\n",
+        &[
+            "Komponenten",
+            "Web-Komponenten",
+            "Webkomponenten",
+            "komponentenbasiert",
+            "komponentenbasierten",
+            "komponentenbasierte",
+            "Webdesign",
+        ],
+    );
+    for requirement in &output.coverage.requirements[..6] {
+        assert_eq!(
+            requirement.evidence.first().map(|line| line.text.as_str()),
+            Some("Built reusable components for a booking form."),
+            "{}",
+            requirement.title
+        );
+    }
+    assert!(output.coverage.requirements[6].evidence.is_empty());
+}
+
+#[test]
+fn seo_and_suchmaschinenoptimierung_select_each_others_cv_evidence() {
+    for (bullet, title) in [
+        (
+            "Audited SEO for the booking portal.",
+            "Suchmaschinenoptimierung",
+        ),
+        ("Betreute die Suchmaschinenoptimierung.", "SEO"),
+        ("Reviewed search engine optimisation.", "SEO"),
+    ] {
+        let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {bullet}\n");
+        let output = compose_for_requirements(&cv, &[title, "Optimierung"]);
+        let requirements = &output.coverage.requirements;
+        assert_eq!(
+            requirements[0]
+                .evidence
+                .first()
+                .map(|line| line.text.as_str()),
+            Some(bullet),
+            "{title}"
+        );
+        assert!(requirements[1].evidence.is_empty());
+    }
+}
+
 fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
     let criteria: Vec<Value> = titles
         .iter()
