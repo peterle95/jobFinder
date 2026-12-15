@@ -280,7 +280,7 @@ impl Letter {
             .filter(|_| !self.profile.is_empty() || !self.evidence.is_empty())
         {
             if !motivation.is_empty() {
-                motivation.push('\n');
+                motivation.push_str("\n\n");
             }
             motivation.push_str(&template.render());
         }
@@ -427,7 +427,7 @@ pub(super) fn compose(
             ..template(MostRecentJob, role.slots().into())
         });
     }
-    if let Some(degree) = facts::highest_completed_degree(cv, german) {
+    if let Some(degree) = facts::highest_completed_degree(cv, german, request.letter_date) {
         opening.push(Template {
             support: Some(degree.status_line.into()),
             ..template(
@@ -585,7 +585,7 @@ fn profile(cv: &Cv) -> Vec<String> {
             Some(
                 lines[start..=end]
                     .iter()
-                    .map(|line| line.markdown().to_owned())
+                    .map(|line| line.markdown().trim_end().to_owned())
                     .collect(),
             )
         })

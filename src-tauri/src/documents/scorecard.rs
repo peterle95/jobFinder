@@ -237,6 +237,13 @@ fn run(pair: Pair) {
                     Some((cv_text, letter)) => {
                         score_cv(pair.cv, cv_text, pair.lang, &cv, &labels, &mut fail);
                         if let Some(letter) = letter {
+                            for line in letter.lines() {
+                                if line != line.trim_end() {
+                                    harness_errors.push(format!(
+                                        "{run}: rendered letter line ends with whitespace: {line:?}"
+                                    ));
+                                }
+                            }
                             score_letter(
                                 letter, &pair, &posting, &cv, &labels, prepared, full, &output,
                                 &mut fail,
@@ -1005,14 +1012,21 @@ fn score_sources(
         }
         blocks.push(words.join(" "));
     }
-    let mut profile = parts.profile.clone();
-    if let Some(motivation) = &parts.motivation {
-        profile.push(verify_template(motivation));
+    let mut profile = parts.profile.join("\n");
+    if let Some(motivation) = parts
+        .motivation
+        .as_ref()
+        .filter(|_| !parts.profile.is_empty() || !parts.evidence.is_empty())
+    {
+        if !profile.is_empty() {
+            profile.push_str("\n\n");
+        }
+        profile.push_str(&verify_template(motivation));
     }
     if let Some(paragraph) = &parts.prepared.motivation {
         blocks.push(paragraph.text.clone());
     } else if !profile.is_empty() {
-        blocks.push(profile.join("\n"));
+        blocks.push(profile);
     }
     if let Some(paragraph) = &parts.prepared.closing {
         blocks.push(paragraph.text.clone());
@@ -1030,7 +1044,10 @@ fn score_sources(
         fail(check, detail);
     }
     for line in &parts.profile {
-        if !source_lines.contains(line.as_str()) {
+        if !source_lines
+            .iter()
+            .any(|source| source.trim_end() == line.as_str())
+        {
             fail(
                 LETTER_SOURCES,
                 format!("Profile line not in the CV: {line:?}"),
