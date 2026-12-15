@@ -37,7 +37,8 @@ plan|planning|Planung|plan,plans,planned,planning|planung,planungen,planen,plant
 estimate|estimation|Aufwandsschätzung|estimate,estimates,estimated,estimating,estimation|aufwandsschaetzung,aufwandsschaetzungen,abschaetzen,abgeschaetzt|
 evaluate|evaluation|Auswertung|evaluate,evaluates,evaluated,evaluating,evaluation,evaluations|evaluation,evaluationen,evaluieren,evaluiert,auswertung,auswertungen,auswerten,ausgewertet|
 measure|measurement|Messung|measure,measures,measured,measuring,measurement,measurements|messung,messungen,messen,misst,gemessen|
-track|tracking|Nachverfolgung|track,tracks,tracked,tracking|nachverfolgung,nachverfolgen,nachverfolgt|
+track|tracking|Nachverfolgung|track,tracks,tracked|nachverfolgung,nachverfolgen,nachverfolgt|
+*analytics|analytics|Web-Analytics|analytics,web analytics,tracking,tracking events|tracking,webtracking,web tracking,webanalytics|
 update|updating|Aktualisierung|update,updates,updated,updating|aktualisierung,aktualisierungen,aktualisieren,aktualisiert|
 install|installation|Installation|install,installs,installed,installing,installation,installations|installation,installationen,installieren,installiert|
 operate|operation|Betrieb|operate,operates,operated,operating,operation,operations|betrieb,betriebe,betrieben,betreiben,betreibt|
@@ -158,8 +159,7 @@ kanban|Kanban|Kanban|kanban|kanban|
 
 # Soft skills
 communication|communication|Kommunikation|communication,communicate,communicates,communicated,communicating,communicator|kommunikation,kommunizieren,kommuniziert,kommunikativ,kommunikative,kommunikativen|
-teamwork|teamwork|Teamfähigkeit|teamwork,team work|teamarbeit,teamfaehigkeit,teamfaehig,teamgeist|
-collaboration|collaboration|Zusammenarbeit|collaboration,collaborate,collaborates,collaborated,collaborating,collaborative|zusammenarbeit,zusammenarbeiten,zusammengearbeitet,kollaboration|
+teamwork|teamwork|Teamfähigkeit|teamwork,team work,collaboration,collaborate,collaborates,collaborated,collaborating,collaborative,cross functional team,cross functional teams|teamarbeit,teamfaehigkeit,teamfaehig,teamgeist,teamplayer,zusammenarbeit,zusammenarbeiten,zusammengearbeitet,kollaboration,im team|
 ownership|ownership|Eigenverantwortung|ownership|eigenverantwortung,eigenverantwortlich,eigenverantwortliche,eigenverantwortlichen|
 independence|independent work|Selbstständiges Arbeiten|independent,independently|selbststaendig,selbststaendige,selbststaendigen,selbststaendiger,selbststaendigkeit,selbstaendig,selbstaendige,selbstaendigen,selbstaendigkeit|
 *problem-solving|problem solving|Problemlösung|problem solving,problem solver|problemloesung,problemloesungen,problemloesungsfaehigkeit|

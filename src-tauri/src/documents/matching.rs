@@ -239,11 +239,14 @@ const EXPLICIT_COMPOUNDS: &[(&str, &[&str])] = &[
     ("restapi", &["rest", "api"]),
     ("restapis", &["rest", "api"]),
 ];
-/// A CI service is itself continuous integration and delivery.
+/// A CI service is itself continuous integration and delivery; an analytics
+/// tool is itself analytics.
 const TECHNOLOGY_CONCEPTS: &[(&str, &str)] = &[
     ("GitHub Actions", "ci-cd"),
     ("GitLab CI", "ci-cd"),
     ("Jenkins", "ci-cd"),
+    ("Google Analytics", "analytics"),
+    ("Matomo", "analytics"),
 ];
 const FRAMING_HEADS: &[&str] = &[
     "kenntnissen",
