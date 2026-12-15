@@ -46,6 +46,61 @@ test('fallback lines are marked as not matched to a posting requirement', () => 
   expect(text).toContain('Built Rust services for 2M users. From: Senior Engineer, Beta GmbH. Matches: Rust systems experience.');
 });
 
+const preparedParagraph = { title: 'Availability', line: 1, slot: 'closing' };
+const hintPattern = /No CV lines matched the posting requirements/;
+
+test('a legacy cover letter without preparedParagraphs and without requirement-matched lines hints at Prepared Paragraphs in Settings', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: letter('neutral', []) })} />);
+  const hint = screen.getByText(hintPattern);
+  expect(hint.textContent).toContain('Prepared Paragraphs');
+  expect(hint.textContent).toContain('Settings');
+  expect(panel().open).toBe(false);
+  expect(panel().contains(hint)).toBe(false);
+  expect(panel().textContent).toContain('No CV lines were quoted.');
+});
+
+test('fallback-only lines still show the hint without claiming that no CV lines were quoted', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter: letter('company', [fallbackLine]) })} />);
+  const hint = screen.getByText(hintPattern);
+  expect(hint.textContent).not.toContain('No CV lines were quoted');
+  expect(panel().textContent).toContain('Built accessible dashboards for customer teams.');
+  expect(panel().textContent).not.toContain('No CV lines were quoted.');
+});
+
+test('the hint is hidden when a requirement-matched line is present', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: letter('neutral', [requirementLine]) })} />);
+  expect(screen.queryByText(hintPattern)).toBeNull();
+});
+
+test.each([
+  ['no CV lines', []],
+  ['only fallback lines', [fallbackLine]],
+])('the hint is hidden when a Prepared Paragraph was used (%s)', (_, lines) => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: { ...letter('neutral', lines), preparedParagraphs: [preparedParagraph] } })} />);
+  expect(screen.queryByText(hintPattern)).toBeNull();
+});
+
+test('the hint is hidden for a CV document', () => {
+  render(<DocumentExplanation kind="cv" explanation={explanation({
+    coverLetter: letter('neutral', []),
+    cv: { requirements: [{ title: 'Rust', status: 'meets', evidence: [] }] },
+  })} />);
+  expect(screen.queryByText(hintPattern)).toBeNull();
+});
+
+test('the hint is hidden for an OpenCode cover letter', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ generator: 'opencode', company, coverLetter: letter('neutral', []) })} />);
+  expect(screen.queryByText(hintPattern)).toBeNull();
+});
+
+test.each([
+  ['a string', 'none'],
+  ['a malformed entry', [{ title: 3 }]],
+])('malformed preparedParagraphs (%s) counts as none used and does not crash', (_, preparedParagraphs) => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: { ...letter('neutral', []), preparedParagraphs } })} />);
+  expect(screen.getByText(hintPattern)).not.toBeNull();
+});
+
 test.each([
   ['website', 'https://www.acme.example/about', 'from www.acme.example'],
   ['website', 'not a url', 'from the company website'],

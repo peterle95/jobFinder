@@ -71,6 +71,30 @@ The built-in generator described here supersedes the English-only and wording-so
 
 **Prepared Paragraphs.** Optionally select a UTF-8 Markdown file in your vault in Settings to reuse your motivation and availability wording in built-in cover letters. Start each entry with a `##` title, then a line like `lang: en | slot: motivation | topics: frontend, remote`, a blank line, and one prose paragraph. Use `en` or `de` and `motivation` or `closing`; omit `topics` for a fallback entry. The letter uses at most one entry in each slot in the chosen language, preferring the most distinct matching topics, then file order. It inserts the prose unchanged, without replacing placeholders. Invalid entries and unreadable files produce a warning without blocking generation. Direct drafts read the current file; saved generation and Replace use the copy captured when the Evaluation started. This file is not automatically included as Evaluation evidence or sent to OpenCode.
 
+For example, with one motivation and one closing paragraph per language:
+
+```prepared-paragraphs
+## Motivation (English)
+lang: en | slot: motivation | topics: frontend
+
+I enjoy building accessible interfaces that stay fast and easy to use.
+
+## Availability (English)
+lang: en | slot: closing
+
+I would be glad to talk about how my experience could help your team.
+
+## Motivation (Deutsch)
+lang: de | slot: motivation | topics: frontend
+
+Ich baue gerne zugängliche Oberflächen, die schnell und einfach zu nutzen sind.
+
+## Verfügbarkeit (Deutsch)
+lang: de | slot: closing
+
+Ich freue mich auf ein Gespräch darüber, wie meine Erfahrung Ihrem Team helfen kann.
+```
+
 **Tailored CV.** Built-in direct drafts and saved CVs keep the full Primary CV by default. Relevant bullets, projects, and skills move earlier without changing section order or job chronology. Check **Short form** before generating or replacing a CV to drop unmatched bullets, projects, and skills while keeping at least one line per job. This applies to that request only, not to future drafts or Settings. The full default replaces the compact CV behavior described in [ADR 0009](docs/adr/0009-deterministic-document-generation.md) and [ADR 0011](docs/adr/0011-built-in-default-document-generator.md).
 
 **Upgrading from an OpenCode setup.** Settings saved before this release have no generator choice, so they load with the built-in generator as the default. Documents are then composed on this device without asking. To keep using OpenCode, select it under Settings → Document generator and save.
