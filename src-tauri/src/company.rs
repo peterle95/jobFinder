@@ -5,7 +5,7 @@
 
 use crate::documents::{text_language, DocumentLanguage};
 use crate::evaluation::{
-    filter::{company_heading, known_heading},
+    filter::{company_heading, known_heading, posting_intro},
     requirements,
 };
 use serde::Serialize;
@@ -71,9 +71,20 @@ pub struct Suggestion {
 }
 
 pub fn from_posting(posting: &str) -> Suggestion {
-    let section: Vec<(String, String)> = requirements(posting)
+    let items = requirements(posting);
+    // A section under the "About the job" wrapper counts only when its first
+    // sentence opens as a company description.
+    let wrapper_company = items
+        .iter()
+        .find(|item| posting_intro(&item.heading))
+        .is_some_and(|item| company_description_opening(&item.text));
+    let section: Vec<(String, String)> = items
         .into_iter()
-        .filter(|item| company_heading(&item.heading) || about_name(&item.heading).is_some())
+        .filter(|item| {
+            company_heading(&item.heading)
+                || about_name(&item.heading).is_some()
+                || (wrapper_company && posting_intro(&item.heading))
+        })
         .map(|item| (item.heading, item.text))
         .collect();
     let first_sentence = section.first().map(|(_, text)| text.as_str());
@@ -151,7 +162,7 @@ pub fn from_posting(posting: &str) -> Suggestion {
     let german_excerpt = section
         .first()
         .filter(|(heading, sentence)| {
-            company_heading(heading)
+            (company_heading(heading) || posting_intro(heading))
                 && german_excerpt_value(sentence)
                 && posting.contains(sentence.as_str())
                 && crate::documents::has_german_wording(sentence)
@@ -405,6 +416,40 @@ fn leading_name(sentence: &str) -> Option<&str> {
             .split_whitespace()
             .all(|word| capitalised(word) || word == "&"))
     .then_some(candidate)
+}
+
+/// A sentence opening that describes the company itself: first person plural
+/// ("Wir sind ...", "Als ... entwickeln wir ...", "We are ...") or the
+/// company's own name (`leading_name`). Only the opening is checked, so a
+/// company name mentioned later in a role paragraph does not qualify.
+/// Hiring announcements open with the same words ("We are looking for ...",
+/// "Wir sind auf der Suche nach ...", "Wir suchen ...") but describe the
+/// role, not the company.
+fn company_description_opening(sentence: &str) -> bool {
+    let lower = sentence.trim().to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let hiring = words.windows(2).take(4).any(|pair| {
+        matches!(pair[0], "are" | "is" | "re")
+            && matches!(pair[1], "looking" | "hiring" | "seeking" | "searching")
+    }) || words
+        .windows(3)
+        .take(4)
+        .any(|triple| triple == ["auf", "der", "suche"]);
+    if hiring {
+        return false;
+    }
+    matches!(
+        words.as_slice(),
+        ["wir", "sind", ..] | ["we", "are", ..] | ["we", "re", ..]
+    ) || (words.first() == Some(&"als")
+        && words.contains(&"wir")
+        && !words
+            .windows(2)
+            .any(|pair| pair == ["suchen", "wir"] || pair == ["wir", "suchen"]))
+        || leading_name(sentence).is_some()
 }
 
 /// The third-person phrase that completes "{name} ...", or `None`.
@@ -781,6 +826,81 @@ mod tests {
             .source_text
             .as_deref()
             .is_some_and(|text| text.starts_with("Wir sind ein")));
+    }
+
+    #[test]
+    fn a_company_paragraph_under_about_the_job_gives_a_german_excerpt() {
+        let posting = "Frontend-Entwicklerin\n\nÜber den Job\nAls Hersteller von Europas führender CRM-Plattform entwickeln wir Software für Handel und Vertrieb in der ganzen Region. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen.\n\nDeine Aufgaben\nDu baust neue Oberflächen für unsere Kunden.\n\nAnforderungen:\n- Erfahrung mit HTML und CSS";
+        let suggestion = suggest(posting);
+        assert!(suggestion.german_section);
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(
+            serde_json::to_value(&suggestion).unwrap()["germanExcerpt"],
+            "Als Hersteller von Europas führender CRM-Plattform entwickeln wir Software für Handel und Vertrieb in der ganzen Region."
+        );
+        // The English wrapper heading with a "Wir sind ..." paragraph counts too.
+        let posting = "Entwicklerin\n\nAbout the job\nWir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen.\n\nDeine Aufgaben\nDu baust neue Oberflächen.";
+        let suggestion = suggest(posting);
+        assert!(suggestion.german_section);
+        assert_eq!(
+            serde_json::to_value(&suggestion).unwrap()["germanExcerpt"],
+            "Wir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik."
+        );
+    }
+
+    #[test]
+    fn a_company_paragraph_under_about_the_job_gives_focus_and_source_text() {
+        let posting = "Backend Engineer\n\nAbout the job\nWe are a logistics software company based in Graz. We build tools for small farms.\n\nYour responsibilities\nYou will design dashboards for our customers.";
+        let suggestion = suggest(posting);
+        assert_eq!(
+            suggestion.focus.as_deref(),
+            Some("is a logistics software company based in Graz")
+        );
+        assert_eq!(
+            suggestion.source_text.as_deref(),
+            Some(
+                "We are a logistics software company based in Graz. We build tools for small farms."
+            )
+        );
+        assert!(!suggestion.german_section);
+        assert_eq!(suggestion.german_excerpt, None);
+        // A paragraph naming the company ("<Name> is ...") counts too.
+        let posting = "Backend Engineer\n\nAbout the job\nNorthwind is a logistics software company based in Graz. We build tools for small farms.\n\nYour responsibilities\nYou will design dashboards for our customers.";
+        let suggestion = suggest(posting);
+        assert_eq!(suggestion.name.as_deref(), Some("Northwind"));
+        assert_eq!(
+            suggestion.focus.as_deref(),
+            Some("is a logistics software company based in Graz")
+        );
+        assert_eq!(
+            suggestion.source_text.as_deref(),
+            Some(
+                "Northwind is a logistics software company based in Graz. We build tools for small farms."
+            )
+        );
+        assert!(!suggestion.german_section);
+        assert_eq!(suggestion.german_excerpt, None);
+    }
+
+    #[test]
+    fn role_or_requirements_text_under_about_the_job_gives_no_company_section() {
+        for posting in [
+            "Engineer\n\nAbout the job\nYou will build dashboards for our customers.\n\nRequirements:\n- Rust",
+            "Engineer\n\nAbout the job\nDu bringst Erfahrung mit Rust und SQL mit.\n\nDeine Aufgaben\nDu baust neue Oberflächen.",
+            "Engineer\n\nAbout the job\nWir suchen eine Entwicklerin oder einen Entwickler für unser Team.\n\nDeine Aufgaben\nDu baust neue Oberflächen.",
+            "Engineer\n\nAbout the job\nWir sind auf der Suche nach einer Backend-Entwicklerin.\n\nDeine Aufgaben\nDu baust neue Oberflächen.",
+            "Engineer\n\nAbout the job\nWe are looking for a backend engineer to build dashboards for our customers.\n\nYour responsibilities\nYou will design dashboards.",
+            "Engineer\n\nRequirements:\n- Rust and SQL",
+        ] {
+            assert_eq!(
+                suggest(posting),
+                Suggestion {
+                    role: Some("Engineer".into()),
+                    ..Suggestion::default()
+                },
+                "{posting}"
+            );
+        }
     }
 
     #[test]

@@ -356,7 +356,6 @@ fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement>
 
     let normalized = posting.replace("\r\n", "\n").replace('\r', "\n");
     let mut result = Vec::new();
-    let mut heading = String::new();
     let lines = normalized
         .lines()
         .map(str::trim)
@@ -368,6 +367,11 @@ fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement>
     } else {
         metadata
     };
+    // A wrapper heading skipped as opening metadata still heads its section.
+    let mut heading = opening[..start.min(opening.len())]
+        .iter()
+        .find(|line| filter::posting_intro(line))
+        .map_or_else(String::new, |line| (*line).to_owned());
     for line in lines.skip(start) {
         let line = unbullet(line);
         // Pasted ads often put the first qualification on the heading's line.
@@ -378,10 +382,6 @@ fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement>
             line
         };
         if line.is_empty() {
-            continue;
-        }
-        if filter::posting_intro(line) {
-            heading.clear();
             continue;
         }
         if line.len() <= 120

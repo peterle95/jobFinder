@@ -282,16 +282,14 @@ pub(crate) fn split_heading(line: &str) -> Option<(&str, &str)> {
         })
 }
 
-pub(super) fn posting_intro(text: &str) -> bool {
+pub(crate) fn posting_intro(text: &str) -> bool {
     matches!(heading(text).as_str(), "about the job" | "über den job")
 }
 
+/// The wrapper heading stays on its segments so the company suggestion can
+/// see it; none of the filter's heading predicates match it.
 pub(super) fn content_heading(label: &str) -> &str {
-    if posting_intro(label) {
-        ""
-    } else {
-        label
-    }
+    label
 }
 
 /// A known heading can also follow the last sentence without a line break.
