@@ -1,5 +1,56 @@
 use super::*;
 
+#[test]
+fn german_component_forms_select_verbatim_cv_evidence() {
+    let output = compose_for_requirements(
+        "# Nora Linden\n\n## Experience\n\n### Developer\n\n- Built reusable components for a booking form.\n- Designed a dashboard for dispatchers.\n",
+        &[
+            "Komponenten",
+            "Web-Komponenten",
+            "Webkomponenten",
+            "UIKomponenten",
+            "komponentenbasiert",
+            "komponentenbasierten",
+            "komponentenbasierte",
+            "Webdesign",
+        ],
+    );
+    for requirement in &output.coverage.requirements[..7] {
+        assert_eq!(
+            requirement.evidence.first().map(|line| line.text.as_str()),
+            Some("Built reusable components for a booking form."),
+            "{}",
+            requirement.title
+        );
+    }
+    assert!(output.coverage.requirements[7].evidence.is_empty());
+}
+
+#[test]
+fn seo_and_suchmaschinenoptimierung_select_each_others_cv_evidence() {
+    for (bullet, title) in [
+        (
+            "Audited SEO for the booking portal.",
+            "Suchmaschinenoptimierung",
+        ),
+        ("Betreute die Suchmaschinenoptimierung.", "SEO"),
+        ("Reviewed search engine optimisation.", "SEO"),
+    ] {
+        let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {bullet}\n");
+        let output = compose_for_requirements(&cv, &[title, "Optimierung"]);
+        let requirements = &output.coverage.requirements;
+        assert_eq!(
+            requirements[0]
+                .evidence
+                .first()
+                .map(|line| line.text.as_str()),
+            Some(bullet),
+            "{title}"
+        );
+        assert!(requirements[1].evidence.is_empty());
+    }
+}
+
 fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
     let criteria: Vec<Value> = titles
         .iter()
@@ -28,6 +79,41 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
         PreparedInput::NotConfigured,
     )
     .unwrap()
+}
+
+#[test]
+fn web_requirements_find_exact_evidence_without_reversing_tailwind_css() {
+    let tailwind = "Styled customer dashboards with Tailwind CSS.";
+    let css = "Maintained the help pages using CSS3.";
+    let html = "Built accessible forms with HTML5.";
+    let js = "Added keyboard shortcuts in JavaScript.";
+    let cv = format!(
+        "# Nora Linden\n\n## Experience\n\n### Developer\n\n- {tailwind}\n- {css}\n- {html}\n- {js}\n"
+    );
+    let output = compose_for_requirements(
+        &cv,
+        &[
+            "Strong knowledge of HTML, CSS and JavaScript",
+            "Sehr gute Kenntnisse in HTML, CSS und JavaScript",
+            "CSS",
+            "Tailwind CSS",
+        ],
+    );
+    let requirements = &output.coverage.requirements;
+    for requirement in &requirements[..2] {
+        for expected in [tailwind, css, html, js] {
+            assert!(requirement
+                .evidence
+                .iter()
+                .any(|line| line.text == expected));
+        }
+    }
+    assert!(requirements[2]
+        .evidence
+        .iter()
+        .any(|line| line.text == tailwind));
+    assert_eq!(requirements[3].evidence.len(), 1);
+    assert_eq!(requirements[3].evidence[0].text, tailwind);
 }
 
 #[test]
@@ -96,6 +182,48 @@ fn bilingual_concepts_select_untranslated_evidence_and_skills() {
 }
 
 #[test]
+fn german_requirement_filler_does_not_dilute_evidence() {
+    const BULLET: &str =
+        "Built React interfaces and worked in agile teams with PostgreSQL databases.";
+    let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {BULLET}\n");
+    let output = compose_for_requirements(
+        &cv,
+        &[
+            "Erste relevante Berufserfahrung mit React o.ä. im agilen Umfeld",
+            "Erste relevante passende Berufserfahrung: 2 Jahre agile Arbeit mit Datenbanken, Berichten, Migrationen und Kundenportalen im vergleichbaren Umfeld o. ä. oder Ähnliches",
+        ],
+    );
+    for requirement in &output.coverage.requirements {
+        assert!(
+            requirement.evidence.iter().any(|line| line.text == BULLET),
+            "missing evidence for {:?}",
+            requirement.title
+        );
+    }
+}
+
+#[test]
+fn german_filler_raises_react_and_agile_coverage() {
+    let report = json!({"criteria": [{
+        "title": "Erste relevante Berufserfahrung mit React o.ä. im agilen Umfeld",
+        "status": "meets"
+    }]});
+    let requirements = requirements_from_report(&report, None).unwrap();
+    let item = evidence_tokens("Built React interfaces in agile teams.");
+    // With unit weights the old tokenizer counted seven keys: React, agile,
+    // erste, relevante, o, ae, and Umfeld. React already bypassed rejection;
+    // the regression is the coverage score, not whether Evidence is accepted.
+    let mut before = requirements[0].clone();
+    before
+        .tokens
+        .keys
+        .extend(["erste", "relevante", "o", "ae", "umfeld"].map(|word| Key::Word(word.into())));
+    let matcher = Matcher::default();
+    assert_eq!(matcher.coverage(&before, &item), Some(2.0 / 7.0));
+    assert_eq!(matcher.coverage(&requirements[0], &item), Some(1.0));
+}
+
+#[test]
 fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
     // Two CV blocks, so each present key has weight 1 + ln(3/2).
     let cv = parse_cv(
@@ -108,7 +236,7 @@ fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
         {"title": "Full-Stack, TypeScript and Python", "status": "meets"},
         {"title": "Full-Stack and TypeScript", "status": "misses"}
     ]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     let item = meaningful_tokens("full-stack");
     let weight = 1.0 + (3.0_f32 / 2.0).ln();
     for (index, expected) in [(0, 0.5), (1, weight / (2.0 * weight + 1.0))] {
@@ -205,7 +333,7 @@ fn a_rule_compound_shares_its_rules_with_the_plain_word() {
         "title": "Zugriffskontrollen und Aufbewahrungsregeln für Kundendaten dokumentieren",
         "status": "meets"
     }]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     assert!(Matcher::new(&cv)
         .coverage(&requirements[0], &meaningful_tokens(BULLET))
         .is_some());
@@ -260,7 +388,7 @@ fn a_phrase_keeps_the_plain_concepts_of_its_words() {
         "Interview customers to map workflows and validate changes",
     ] {
         let report = json!({"criteria": [{"title": title, "status": "meets"}]});
-        let requirements = requirements_from_report(&report).unwrap();
+        let requirements = requirements_from_report(&report, None).unwrap();
         assert!(
             Matcher::new(&cv)
                 .coverage(&requirements[0], &meaningful_tokens(BULLET))
@@ -289,7 +417,7 @@ fn a_ci_service_is_evidence_for_ci_cd() {
         "title": "Drive Real-World Impact: Own the go-live process from CI/CD pipelines to runtime monitoring.",
         "status": "meets"
     }]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     assert!(Matcher::new(&cv)
         .coverage(&requirements[0], &meaningful_tokens(BULLET))
         .is_some());
