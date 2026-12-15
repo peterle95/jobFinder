@@ -416,7 +416,7 @@ pub(super) fn compose(
             ..template(MostRecentJob, role.slots().into())
         });
     }
-    if let Some(degree) = facts::highest_completed_degree(cv, german) {
+    if let Some(degree) = facts::highest_completed_degree(cv, german, request.letter_date) {
         opening.push(Template {
             support: Some(degree.status_line.into()),
             ..template(
