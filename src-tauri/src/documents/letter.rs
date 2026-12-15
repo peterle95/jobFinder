@@ -274,7 +274,7 @@ impl Letter {
             .filter(|_| !self.profile.is_empty() || !self.evidence.is_empty())
         {
             if !motivation.is_empty() {
-                motivation.push('\n');
+                motivation.push_str("\n\n");
             }
             motivation.push_str(&template.render());
         }
@@ -574,7 +574,7 @@ fn profile(cv: &Cv) -> Vec<String> {
             Some(
                 lines[start..=end]
                     .iter()
-                    .map(|line| line.markdown().to_owned())
+                    .map(|line| line.markdown().trim_end().to_owned())
                     .collect(),
             )
         })
