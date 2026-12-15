@@ -72,6 +72,7 @@ pub(super) enum TemplateId {
     CompanyDescription,
     CompanyExcerpt,
     CurrentJob,
+    MostRecentJob,
     CompletedDegree { uses_an: bool },
     Technologies,
     Topic(usize),
@@ -101,6 +102,7 @@ impl TemplateId {
             Self::CompanyDescription => "{} {}.",
             Self::CompanyExcerpt => unreachable!("only German letters offer posting excerpts"),
             Self::CurrentJob => "I currently work as {} at {}.",
+            Self::MostRecentJob => "Most recently, I worked as {} at {}.",
             Self::CompletedDegree { uses_an: true } => "I completed an {} at {}.",
             Self::CompletedDegree { .. } => "I completed a {} at {}.",
             Self::Technologies => "Your focus on {} matches my experience.",
@@ -133,6 +135,7 @@ impl TemplateId {
             Self::CompanyDescription => "{} {}.",
             Self::CompanyExcerpt => "In Ihrer Stellenanzeige heißt es: „{}“",
             Self::CurrentJob => "Meine aktuelle Tätigkeit: {} ({}).",
+            Self::MostRecentJob => "Zuletzt war ich als {} bei {} tätig.",
             Self::CompletedDegree { .. } => "Mein höchster Studienabschluss: {} ({}).",
             Self::Technologies => "In meinem Lebenslauf finden Sie {}.",
             Self::Topic(0) => "Am deutlichsten passt meine Erfahrung im Bereich {}.",
@@ -406,6 +409,11 @@ pub(super) fn compose(
         opening.push(Template {
             support: Some(marker.into()),
             ..template(CurrentJob, role.slots().into())
+        });
+    } else if let Some((role, period_line)) = facts::most_recent_job(cv, german) {
+        opening.push(Template {
+            support: Some(period_line.into()),
+            ..template(MostRecentJob, role.slots().into())
         });
     }
     if let Some(degree) = facts::highest_completed_degree(cv, german) {

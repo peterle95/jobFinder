@@ -72,9 +72,8 @@ pub(super) fn job_slots(entry: &Entry, german: bool) -> Option<[Slot; 3]> {
     Some([title, employer, cv_slot(period, period_line.markdown())])
 }
 
-pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
-    let jobs = cv
-        .sections
+fn experience_entries(cv: &Cv) -> impl Iterator<Item = &Entry> {
+    cv.sections
         .iter()
         .filter(|s| s.kind == SectionKind::Experience)
         .filter_map(|section| match &section.content {
@@ -82,6 +81,18 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
             _ => None,
         })
         .flatten()
+}
+
+fn parsed_role<'a>(entry: &'a Entry, german: bool) -> Option<Role<'a>> {
+    if german && entry.unparsed_german {
+        None
+    } else {
+        role(entry)
+    }
+}
+
+pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
+    let jobs = experience_entries(cv)
         .filter_map(|entry| {
             let mut primary = false;
             let mut current = None;
@@ -103,11 +114,7 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
                     }
                 }
             }
-            let role = if german && entry.unparsed_german {
-                None
-            } else {
-                role(entry)
-            };
+            let role = parsed_role(entry, german);
             Some((primary, role, current?, ended))
         })
         .collect::<Vec<_>>();
@@ -122,6 +129,54 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
         only
     };
     (!ended).then_some((role?, marker))
+}
+
+/// The latest-ended Experience entry, for use when no job is current.
+/// A headed entry with no clean closed period (current, open-ended, undated,
+/// reversed or multiply dated) could be the latest, so it blocks the
+/// sentence. An older entry whose title/company does not parse does not:
+/// only the latest-by-end-date entry needs a parsable role.
+pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
+    let mut candidates: Vec<(Date, Option<Role<'_>>, &str)> = Vec::new();
+    for entry in experience_entries(cv) {
+        if entry.heading.is_none() {
+            continue;
+        }
+        let mut period: Option<(Date, Date, &str)> = None;
+        for line in metadata(entry) {
+            let Some(text) = line.text() else { continue };
+            let text = emphasized(text);
+            if is_current(text, german) {
+                return None;
+            }
+            if let Some((start, end)) = period_bounds(text, german) {
+                let Some(end) = end else { return None };
+                if period.is_some() {
+                    return None;
+                }
+                period = Some((start, end, line.markdown()));
+            }
+        }
+        let (start, end, period_line) = period?;
+        if !matches!(
+            end.ordering(start),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ) {
+            return None;
+        }
+        candidates.push((end, parsed_role(entry, german), period_line));
+    }
+    let winner = (0..candidates.len()).find(|&index| {
+        let end = candidates[index].0;
+        candidates
+            .iter()
+            .enumerate()
+            .all(|(other_index, (other, ..))| {
+                other_index == index || end.ordering(*other) == Some(std::cmp::Ordering::Greater)
+            })
+    })?;
+    let (_, role, period_line) = candidates.into_iter().nth(winner)?;
+    Some((role?, period_line))
 }
 
 fn emphasized(text: &str) -> &str {
@@ -156,6 +211,7 @@ fn is_current(text: &str, german: bool) -> bool {
         .any(|status| text.eq_ignore_ascii_case(status))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Date {
     year: u16,
     month: Option<u8>,
@@ -164,9 +220,51 @@ struct Date {
 impl Date {
     fn is_after(self, other: Self) -> bool {
         // A year-only endpoint provides no basis for ordering months in that year.
-        self.year > other.year
-            || (self.year == other.year && self.month.zip(other.month).is_some_and(|(a, b)| a > b))
+        self.ordering(other) == Some(std::cmp::Ordering::Greater)
     }
+
+    fn ordering(self, other: Self) -> Option<std::cmp::Ordering> {
+        if self.year != other.year {
+            return Some(self.year.cmp(&other.year));
+        }
+        match (self.month, other.month) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            (None, None) => Some(std::cmp::Ordering::Equal),
+            _ => None,
+        }
+    }
+}
+
+fn month_number(name: &str) -> Option<u8> {
+    if let Ok(month) = name.parse::<chrono::Month>() {
+        return Some(month.number_from_month() as u8);
+    }
+    // German month names, with umlauts folded (März also parses as Maerz).
+    let mut folded = String::with_capacity(name.len());
+    for character in name.trim_end_matches('.').to_lowercase().chars() {
+        match character {
+            'ä' => folded.push_str("ae"),
+            'ö' => folded.push_str("oe"),
+            'ü' => folded.push_str("ue"),
+            'ß' => folded.push_str("ss"),
+            _ => folded.push(character),
+        }
+    }
+    Some(match folded.as_str() {
+        "januar" | "jan" => 1,
+        "februar" | "feb" => 2,
+        "maerz" | "marz" | "mrz" => 3,
+        "april" | "apr" => 4,
+        "mai" => 5,
+        "juni" | "jun" => 6,
+        "juli" | "jul" => 7,
+        "august" | "aug" => 8,
+        "september" | "sep" | "sept" => 9,
+        "oktober" | "okt" => 10,
+        "november" | "nov" => 11,
+        "dezember" | "dez" => 12,
+        _ => return None,
+    })
 }
 
 fn date(text: &str) -> Option<Date> {
@@ -186,10 +284,7 @@ fn date(text: &str) -> Option<Date> {
     } else if let Some((y, m)) = text.split_once('-') {
         (year(y)?, Some(month(m)?))
     } else if let Some((name, y)) = text.split_once(' ') {
-        (
-            year(y)?,
-            Some(name.parse::<chrono::Month>().ok()?.number_from_month() as u8),
-        )
+        (year(y)?, Some(month_number(name)?))
     } else {
         (year(text)?, None)
     };
@@ -302,4 +397,172 @@ pub(super) fn highest_completed_degree(cv: &Cv, german: bool) -> Option<Degree<'
             })
         })
         .then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::documents::{parse_cv, DocumentLanguage};
+
+    fn most_recent(text: &str, german: bool) -> Option<(String, String, String)> {
+        let cv = parse_cv(
+            text,
+            if german {
+                DocumentLanguage::German
+            } else {
+                DocumentLanguage::English
+            },
+        );
+        let (role, support) = most_recent_job(&cv, german)?;
+        let [title, employer] = role.slots();
+        let value = |slot: Slot| match slot {
+            Slot::Cv { value, .. } => value,
+            _ => panic!("expected a CV slot"),
+        };
+        Some((value(title), value(employer), support.to_owned()))
+    }
+
+    fn en_cv(body: &str) -> String {
+        format!("# Alex Example\n\n## Experience\n\n{body}")
+    }
+
+    #[test]
+    fn german_most_recent_uses_latest_closed_role_with_german_months() {
+        let cv = "# Alex Example\n\n## Berufserfahrung\n\n\
+            ### Frontend-Entwicklerin – Cedar Works\n\
+            März 2025 – Juni 2026\n\n\
+            - Entwickelte Rust-Werkzeuge.\n\n\
+            ### Werkstudentin – Elm Labs\n\
+            Januar 2024 – Februar 2025\n\n\
+            - Dokumentierte Rust-Werkzeuge.\n";
+        let expected = Some((
+            "Frontend-Entwicklerin".to_owned(),
+            "Cedar Works".to_owned(),
+            "März 2025 – Juni 2026".to_owned(),
+        ));
+        assert_eq!(most_recent(cv, true), expected);
+        // ASCII-folded umlauts parse as the same German month.
+        assert_eq!(
+            most_recent(&cv.replace("März", "Maerz"), true),
+            Some((
+                "Frontend-Entwicklerin".to_owned(),
+                "Cedar Works".to_owned(),
+                "Maerz 2025 – Juni 2026".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn english_most_recent_uses_latest_closed_role() {
+        let cv = en_cv(
+            "### Senior Developer – Cedar Works\n\
+             March 2025 – June 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer – Elm Labs\n\
+             2022 - 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(
+            most_recent(&cv, false),
+            Some((
+                "Senior Developer".to_owned(),
+                "Cedar Works".to_owned(),
+                "March 2025 – June 2026".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn most_recent_skips_missing_dates() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer - Elm Labs\n\
+             2022 - 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_skips_reversed_dates() {
+        let cv = en_cv(
+            "### Developer - Cedar Works\n\
+             June 2026 – March 2025\n\n\
+             - Built Rust tools.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_skips_tied_latest_end_dates() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\
+             March 2025 – June 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer - Elm Labs\n\
+             2024 – June 2026\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_skips_year_only_against_month_end_dates() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\
+             2025 - 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer - Elm Labs\n\
+             January 2026 – June 2026\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_skips_unparsable_title_or_company() {
+        let cv = en_cv(
+            "### Senior Developer\n\
+             March 2025 – June 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer - Elm Labs\n\
+             2022 - 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_ignores_older_unparsable_entry() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\
+             March 2025 – June 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Working Student\n\
+             January 2022 – December 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(
+            most_recent(&cv, false),
+            Some((
+                "Senior Developer".to_owned(),
+                "Cedar Works".to_owned(),
+                "March 2025 – June 2026".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn most_recent_skips_when_a_job_is_current() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\
+             March 2025 – present\n\n\
+             - Built Rust tools.\n\n\
+             ### Developer - Elm Labs\n\
+             2022 - 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(most_recent(&cv, false), None);
+    }
 }

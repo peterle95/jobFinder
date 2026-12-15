@@ -399,6 +399,74 @@ fn a_phrase_keeps_the_plain_concepts_of_its_words() {
 }
 
 #[test]
+fn german_teamgeist_finds_collaborated_evidence() {
+    const BULLET: &str = "Collaborated with the design team to refine the booking form.";
+    let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {BULLET}\n");
+    for title in [
+        "Teamgeist",
+        "teamfähig",
+        "Teamplayer",
+        "Zusammenarbeit",
+        "teamwork",
+        "collaboration",
+    ] {
+        let output = compose_for_requirements(&cv, &[title]);
+        assert!(
+            output.coverage.requirements[0]
+                .evidence
+                .iter()
+                .any(|line| line.text == BULLET),
+            "{title}"
+        );
+    }
+
+    const GERMAN_BULLET: &str = "Entwickelte im Team mit den Designern einen Buchungsablauf.";
+    let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {GERMAN_BULLET}\n");
+    let output = compose_for_requirements(&cv, &["Teamgeist"]);
+    assert!(output.coverage.requirements[0]
+        .evidence
+        .iter()
+        .any(|line| line.text == GERMAN_BULLET));
+
+    const CROSS_FUNCTIONAL_BULLET: &str =
+        "Worked in a cross-functional team to ship the booking form.";
+    let cv =
+        format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {CROSS_FUNCTIONAL_BULLET}\n");
+    let output = compose_for_requirements(&cv, &["Teamgeist"]);
+    assert!(output.coverage.requirements[0]
+        .evidence
+        .iter()
+        .any(|line| line.text == CROSS_FUNCTIONAL_BULLET));
+}
+
+#[test]
+fn generic_team_mention_does_not_count_as_teamwork_evidence() {
+    let cv = "# Nora Linden\n\n## Experience\n\n### Developer\n\n\
+              - Sent the weekly summary to the team on Friday.\n";
+    let output = compose_for_requirements(cv, &["Teamgeist"]);
+    assert!(output.coverage.requirements[0].evidence.is_empty());
+}
+
+#[test]
+fn german_tracking_requirement_finds_analytics_evidence() {
+    for bullet in [
+        "Implemented web analytics and tracking events for the booking portal.",
+        "Used Google Analytics to measure signup funnels.",
+        "Set up Matomo to measure signup funnels for the booking portal.",
+    ] {
+        let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {bullet}\n");
+        let output = compose_for_requirements(&cv, &["Erfahrung mit Tracking"]);
+        assert!(
+            output.coverage.requirements[0]
+                .evidence
+                .iter()
+                .any(|line| line.text == bullet),
+            "{bullet}"
+        );
+    }
+}
+
+#[test]
 fn a_ci_service_is_evidence_for_ci_cd() {
     const BULLET: &str = "Containerised the dashboard with Docker and added a GitHub Actions deployment check that exercised the most common request paths before each release.";
     let cv = parse_cv(

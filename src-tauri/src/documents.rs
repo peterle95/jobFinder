@@ -30,7 +30,7 @@ use matching::{evidence_tokens, meaningful_tokens, requirement_tokens, Key, Toke
 #[cfg(test)]
 mod matching_tests;
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v4";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v5";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -2168,6 +2168,7 @@ Frontend developer with experience building React and TypeScript applications.
         )));
         assert!(letter.contains("Acme entwickelt Werkzeuge für die Logistik und für den Handel."));
         assert!(letter.contains("Meine aktuelle Tätigkeit: Entwicklerin (Cedar Works)."));
+        assert!(!letter.contains("Zuletzt war ich"), "{letter}");
         assert!(letter.contains("Bachelor in Informatik (Pine College)."));
         assert!(!letter.contains("Oak University"));
         assert!(letter.contains(
@@ -2204,6 +2205,7 @@ Frontend developer with experience building React and TypeScript applications.
         ]});
         let (content, evidence) = letter_for(cv, &report, None, None, None);
         assert!(content.contains("I currently work as Developer at Cedar Works."));
+        assert!(!content.contains("Most recently"), "{content}");
         assert!(content.contains("I completed an MSc in Software Engineering at Fir University."));
         assert!(content
             .contains("As Engineer at Elm Labs (2022 - 2024), I maintained PostgreSQL services."));
@@ -2221,6 +2223,7 @@ Frontend developer with experience building React and TypeScript applications.
         );
         let (content, _) = letter_for(&ambiguous, &report, None, None, None);
         assert!(!content.contains("currently work"));
+        assert!(!content.contains("Most recently"), "{content}");
         assert!(!content.contains("I completed"));
 
         let undated = cv
@@ -2228,8 +2231,96 @@ Frontend developer with experience building React and TypeScript applications.
             .replace("completed in 2023", "2023");
         let (content, _) = letter_for(&undated, &report, None, None, None);
         assert!(!content.contains("currently work"));
+        assert!(!content.contains("Most recently"), "{content}");
         assert!(!content.contains("As Developer"));
         assert!(!content.contains("I completed"));
+    }
+
+    #[test]
+    fn english_letter_states_most_recent_role_when_no_job_is_current() {
+        use letter::TemplateId;
+        let cv = "# Alex Example\n\n## Experience\n\n\
+            ### Senior Developer – Cedar Works\n\
+            March 2025 – June 2026\n\n\
+            - Built Rust tools.\n\n\
+            ### Developer – Elm Labs\n\
+            2022 - 2024\n\n\
+            - Maintained services.\n";
+        let report =
+            json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
+        let kinds = vec!["cover_letter".to_owned()];
+        let output = compose_english(
+            &Request {
+                posting: "Requirements:\nRust tools",
+                report: Some(&report),
+                kinds: &kinds,
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: None,
+                role: None,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            "cv.md",
+            cv,
+        )
+        .unwrap();
+        let content = &output.documents[0].content;
+        assert!(
+            content.contains("Most recently, I worked as Senior Developer at Cedar Works."),
+            "{content}"
+        );
+        assert!(!content.contains("currently work"), "{content}");
+        let parts = output.letter_parts.unwrap();
+        let support = parts
+            .opening
+            .iter()
+            .find(|template| matches!(template.id, TemplateId::MostRecentJob))
+            .and_then(|template| template.support.as_deref());
+        assert_eq!(support, Some("March 2025 – June 2026"));
+    }
+
+    #[test]
+    fn german_letter_states_most_recent_role_when_no_job_is_current() {
+        let cv = "# Alex Example\n\n## Berufserfahrung\n\n\
+            ### Frontend-Entwicklerin – Cedar Works\n\
+            März 2025 – Juni 2026\n\n\
+            - Entwickelte Rust-Werkzeuge.\n\n\
+            ### Werkstudentin – Elm Labs\n\
+            Januar 2024 – Februar 2025\n\n\
+            - Dokumentierte Rust-Werkzeuge.\n";
+        let report = json!({"criteria": [
+            {"title": "Rust", "weight": 20, "status": "meets"}
+        ]});
+        let kinds = vec!["cover_letter".to_owned()];
+        let request = Request {
+            posting: "Anforderungen:\nRust",
+            report: Some(&report),
+            kinds: &kinds,
+            short_form: false,
+            letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+            requested_language: None,
+            company: Some("Acme"),
+            role: Some("Entwicklerin"),
+            focus: None,
+            source: None,
+            source_url: None,
+        };
+        let output = compose(
+            &request,
+            DocumentLanguage::German,
+            &resolved_cv("cv-de.md", cv),
+            PreparedInput::NotConfigured,
+        )
+        .unwrap();
+        let content = &output.documents[0].content;
+        assert!(
+            content.contains("Zuletzt war ich als Frontend-Entwicklerin bei Cedar Works tätig."),
+            "{content}"
+        );
+        assert!(!content.contains("Meine aktuelle Tätigkeit"), "{content}");
     }
 
     #[test]
@@ -2307,6 +2398,7 @@ Frontend developer with experience building React and TypeScript applications.
             );
             let (content, _) = letter_for(&cv, &report, None, None, None);
             assert!(!content.contains("I currently work as"), "{content}");
+            assert!(!content.contains("Most recently"), "{content}");
             assert!(!content.contains("As Engineer at Elm Labs"), "{content}");
             assert!(content.contains("I maintained Rust tools for a team."));
         }
@@ -2314,6 +2406,9 @@ Frontend developer with experience building React and TypeScript applications.
                   11/2024 – 2024\n\n- Maintained Rust tools for a team.\n";
         let (content, _) = letter_for(cv, &report, None, None, None);
         assert!(content.contains("As Engineer at Elm Labs (11/2024 – 2024), I maintained Rust"));
+        // A month start against a year-only end in the same year cannot be
+        // ordered, so no most-recent claim is made from it.
+        assert!(!content.contains("Most recently"), "{content}");
     }
 
     #[test]
@@ -2843,7 +2938,7 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn v4_prompts_record_the_language_choice_and_prepared_paragraphs() {
+    fn v5_prompts_record_the_language_choice_and_prepared_paragraphs() {
         let cv = "# Alex Example
 
 ## Profile
@@ -2882,7 +2977,7 @@ Rust",
         )
         .unwrap();
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v4");
+        assert_eq!(prompt["version"], "documents.algorithm.v5");
         assert_eq!(prompt["documentLanguage"], "english");
         assert_eq!(prompt["requestedLanguage"], "english");
         assert_eq!(prompt["postingLanguage"], Value::Null);
@@ -2897,7 +2992,7 @@ Rust",
         );
         let failed: Value =
             serde_json::from_str(&failure_prompt(&request, DocumentLanguage::German)).unwrap();
-        assert_eq!(failed["version"], "documents.algorithm.v4");
+        assert_eq!(failed["version"], "documents.algorithm.v5");
         assert_eq!(failed["documentLanguage"], "german");
         assert_eq!(failed["requestedLanguage"], "english");
         assert_eq!(failed["postingLanguage"], Value::Null);
@@ -3006,7 +3101,7 @@ Rust",
         let letter = output.letter.unwrap();
         assert_eq!(letter.technologies, ["Python", "TypeScript", "Claude Code"]);
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v4");
+        assert_eq!(prompt["version"], "documents.algorithm.v5");
         assert_eq!(
             prompt["technologies"],
             json!(["Python", "TypeScript", "Claude Code"])

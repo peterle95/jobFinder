@@ -86,6 +86,9 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
     technology("dbt", &["dbt"]),
     technology("Airflow", &["airflow"]),
     technology("pandas", &["pandas"]),
+    // Analytics
+    technology("Google Analytics", &["google analytics"]),
+    technology("Matomo", &["matomo"]),
     // Cloud and DevOps
     technology("AWS", &["aws"]),
     technology("Azure", &["azure"]),
