@@ -30,7 +30,7 @@ use matching::{evidence_tokens, meaningful_tokens, requirement_tokens, Key, Toke
 #[cfg(test)]
 mod matching_tests;
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v5";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v6";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -3411,7 +3411,7 @@ Rust",
         )
         .unwrap();
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v5");
+        assert_eq!(prompt["version"], "documents.algorithm.v6");
         assert_eq!(prompt["documentLanguage"], "english");
         assert_eq!(prompt["requestedLanguage"], "english");
         assert_eq!(prompt["postingLanguage"], Value::Null);
@@ -3426,7 +3426,7 @@ Rust",
         );
         let failed: Value =
             serde_json::from_str(&failure_prompt(&request, DocumentLanguage::German)).unwrap();
-        assert_eq!(failed["version"], "documents.algorithm.v5");
+        assert_eq!(failed["version"], "documents.algorithm.v6");
         assert_eq!(failed["documentLanguage"], "german");
         assert_eq!(failed["requestedLanguage"], "english");
         assert_eq!(failed["postingLanguage"], Value::Null);
@@ -3535,7 +3535,7 @@ Rust",
         let letter = output.letter.unwrap();
         assert_eq!(letter.technologies, ["Python", "TypeScript", "Claude Code"]);
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v5");
+        assert_eq!(prompt["version"], "documents.algorithm.v6");
         assert_eq!(
             prompt["technologies"],
             json!(["Python", "TypeScript", "Claude Code"])
