@@ -1596,6 +1596,12 @@ Frontend developer with experience building React and TypeScript applications.
         )
     }
 
+    fn assert_no_line_ends_with_whitespace(content: &str) {
+        for line in content.lines() {
+            assert_eq!(line, line.trim_end(), "line ends with whitespace: {line:?}");
+        }
+    }
+
     fn compose_with(report: &Value, kinds: &[&str]) -> Output {
         compose_with_posting(
             report,
@@ -2192,6 +2198,50 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
+    fn german_letter_trims_profile_trailing_whitespace_and_separates_motivation_as_paragraph() {
+        let cv = concat!(
+            "# Nora Linden\n\n## Profil\n\n",
+            "Systementwicklerin.  \n",
+            "  \n",
+            "Ich löse kleine Probleme gern sorgfältig.   \n\n",
+            "## Berufserfahrung\n\n### Entwicklerin – Cedar Works\n03/2025 – heute\n\n",
+            "- Entwickelte Werkzeuge mit Rust.\n",
+        );
+        let report = json!({"criteria": [
+            {"title": "Rust", "weight": 20, "status": "meets"}
+        ]});
+        let output = compose(
+            &Request {
+                posting: "Anforderungen:\nRust",
+                report: Some(&report),
+                kinds: &["cover_letter".to_owned()],
+                short_form: false,
+                letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+                requested_language: None,
+                company: Some("Acme"),
+                role: Some("Entwicklerin"),
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            DocumentLanguage::German,
+            &resolved_cv("cv-de.md", cv),
+            PreparedInput::NotConfigured,
+        )
+        .unwrap();
+        let content = &output.documents[0].content;
+        assert!(
+            content.contains(concat!(
+                "Systementwicklerin.\n\n",
+                "Ich löse kleine Probleme gern sorgfältig.\n\n",
+                "Diese Erfahrung möchte ich gern bei Acme einbringen."
+            )),
+            "{content}"
+        );
+        assert_no_line_ends_with_whitespace(content);
+    }
+
+    #[test]
     fn english_letter_only_states_explicitly_associated_job_and_degree_facts() {
         let cv = "# Alex Example\n\n## Experience\n\n\
             ### Developer - Cedar Works\n**03/2025 – present**\n\n- Built Rust tools.\n\
@@ -2454,6 +2504,31 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(content.contains("Systems developer.\n\nI enjoy solving small problems carefully."));
         assert!(content.contains("I would like to bring this experience to Elm Labs."));
         assert!(content.split_whitespace().count() < 250);
+    }
+
+    #[test]
+    fn english_letter_trims_profile_trailing_whitespace_and_separates_motivation_as_paragraph() {
+        let cv = concat!(
+            "# Nora Linden\n\n## Profile\n\n",
+            "Systems developer.  \n",
+            "  \n",
+            "I enjoy solving small problems carefully.   \n\n",
+            "## Experience\n\n### Developer - Cedar Works\n2023 - present\n\n",
+            "- Built Rust tools for accounting.\n",
+        );
+        let report = json!({"criteria": [
+            {"title": "Rust tools", "weight": 30, "status": "meets"}
+        ]});
+        let (content, _) = letter_for(cv, &report, Some("Elm Labs"), None, None);
+        assert!(
+            content.contains(concat!(
+                "Systems developer.\n\n",
+                "I enjoy solving small problems carefully.\n\n",
+                "I would like to bring this experience to Elm Labs."
+            )),
+            "{content}"
+        );
+        assert_no_line_ends_with_whitespace(&content);
     }
 
     #[test]
