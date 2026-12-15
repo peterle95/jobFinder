@@ -25,7 +25,7 @@ pub(crate) use language::{
     has_german_wording, posting_language, primary_cv_looks_like_other_language, resolve,
     text_language, CvSource, DocumentLanguage, PrimaryCv,
 };
-use matching::{evidence_tokens, meaningful_tokens, Key, Tokens};
+use matching::{evidence_tokens, meaningful_tokens, requirement_tokens, Key, Tokens};
 
 #[cfg(test)]
 mod matching_tests;
@@ -794,7 +794,7 @@ fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageE
             status,
             eligible,
             multiplier,
-            tokens: meaningful_tokens(title),
+            tokens: requirement_tokens(title),
         });
     }
     if requirements.is_empty() {
@@ -822,7 +822,7 @@ fn direct_letter_requirements(posting: &str) -> Vec<Requirement> {
         .into_iter()
         .map(|candidate| Requirement {
             weight: filter::direct_weight(&candidate),
-            tokens: meaningful_tokens(&candidate.text),
+            tokens: requirement_tokens(&candidate.text),
             title: candidate.text,
             status: "direct".into(),
             eligible: true,
@@ -845,7 +845,7 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
         .into_iter()
         .map(|requirement| {
             let weight = direct_weight(&requirement.heading);
-            let tokens = meaningful_tokens(&requirement.text);
+            let tokens = requirement_tokens(&requirement.text);
             Requirement {
                 title: requirement.text,
                 weight,
