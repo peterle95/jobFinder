@@ -25,7 +25,7 @@ pub(crate) use language::{
     has_german_wording, posting_language, primary_cv_looks_like_other_language, resolve,
     text_language, CvSource, DocumentLanguage, PrimaryCv,
 };
-use matching::{meaningful_tokens, Key, Tokens};
+use matching::{evidence_tokens, meaningful_tokens, Key, Tokens};
 
 #[cfg(test)]
 mod matching_tests;
@@ -899,7 +899,7 @@ impl Matcher {
     fn new(cv: &Cv) -> Self {
         let mut matcher = Self::default();
         for block in cv_blocks(cv) {
-            let tokens = meaningful_tokens(&block);
+            let tokens = evidence_tokens(&block);
             if tokens.is_empty() {
                 continue;
             }
@@ -1034,7 +1034,7 @@ fn compose_cv(
             .collect(),
     };
     let mut rank_and_record = |text: &str, job: Option<&str>| {
-        let (rank, matches) = score_block(requirements, matcher, &meaningful_tokens(text));
+        let (rank, matches) = score_block(requirements, matcher, &evidence_tokens(text));
         for requirement in matches {
             add_evidence(&mut coverage, requirement, job.map(str::to_owned), text);
         }

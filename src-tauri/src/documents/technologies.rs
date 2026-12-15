@@ -45,6 +45,9 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
     technology("Elixir", &["elixir"]),
     technology("Haskell", &["haskell"]),
     // Web and frameworks
+    technology("HTML", &["html", "html5"]),
+    technology("CSS", &["css", "css3"]),
+    technology("SCSS", &["scss", "Sass"]),
     technology("React", &["react", "reactjs", "react.js"]),
     technology("Angular", &["angular"]),
     technology("Vue", &["vue", "vue.js", "vuejs"]),
@@ -62,6 +65,9 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
     technology("Tauri", &["tauri"]),
     technology("Tailwind CSS", &["tailwind css", "tailwindcss", "tailwind"]),
     technology("GraphQL", &["graphql"]),
+    technology("NPM", &["npm"]),
+    technology("Webpack", &["webpack"]),
+    technology("Vite", &["vite"]),
     // Data
     technology("PostgreSQL", &["postgresql", "postgres"]),
     technology("MySQL", &["mysql"]),
@@ -277,6 +283,19 @@ mod tests {
             assert_eq!(mentioned(text).first().copied(), name, "{text:?}");
         }
         assert_eq!(mentioned("C, C++ and C#"), ["C++", "C#"]);
+    }
+
+    #[test]
+    fn web_technology_aliases_respect_case_and_boundaries() {
+        assert_eq!(
+            matched_names(
+                "HTML, CSS, SCSS, NPM, Webpack and Vite",
+                "HTML5, CSS3, Sass, npm, webpack and vite",
+                6,
+            ),
+            ["HTML", "CSS", "SCSS", "NPM", "Webpack", "Vite"]
+        );
+        assert!(mentioned("Don't sass people or mistake pnpm and invite for tools.").is_empty());
     }
 
     #[test]

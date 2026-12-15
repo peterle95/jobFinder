@@ -591,7 +591,7 @@ fn select_evidence(
         .map(|(job, text, entry)| Candidate {
             job,
             text,
-            tokens: meaningful_tokens(text),
+            tokens: evidence_tokens(text),
             entry,
         })
         .collect();

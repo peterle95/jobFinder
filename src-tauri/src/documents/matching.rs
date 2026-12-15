@@ -67,6 +67,17 @@ pub(super) fn meaningful_tokens(text: &str) -> Tokens {
     tokens
 }
 
+pub(super) fn evidence_tokens(text: &str) -> Tokens {
+    let mut tokens = meaningful_tokens(text);
+    // Tailwind CSS supports a CSS requirement. Expand only CV Evidence:
+    // CSS alone must not satisfy a Tailwind requirement, and Matched
+    // Technologies still require literal mentions in both sources.
+    if tokens.keys.contains(&Key::Technology("Tailwind CSS")) {
+        tokens.keys.insert(Key::Technology("CSS"));
+    }
+    tokens
+}
+
 // The alias remains case-insensitive for skills and technology lists.
 // Clear verb uses must not earn the one-technology exception in Evidence.
 fn react_is_verb(before: &str, after: &str) -> bool {
