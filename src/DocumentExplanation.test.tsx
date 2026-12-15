@@ -67,6 +67,15 @@ test('fallback-only lines still show the hint without claiming that no CV lines 
   expect(panel().textContent).not.toContain('No CV lines were quoted.');
 });
 
+test('a legacy line with an unknown matched value never counts as requirement-matched', () => {
+  const unknownLine = { text: 'Maintained billing services for internal teams.', job: 'Backend Developer - Elm Labs', matched: 'legacy_unknown', requirement: 'Rust systems experience' };
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: letter('neutral', [unknownLine]) })} />);
+  const text = panel().textContent;
+  expect(text).toContain('Maintained billing services for internal teams. From: Backend Developer - Elm Labs. Not matched to a posting requirement.');
+  expect(text).not.toContain('Matches: Rust systems experience.');
+  expect(screen.getByText(hintPattern)).not.toBeNull();
+});
+
 test('the hint is hidden when a requirement-matched line is present', () => {
   render(<DocumentExplanation kind="cover_letter" explanation={explanation({ coverLetter: letter('neutral', [requirementLine]) })} />);
   expect(screen.queryByText(hintPattern)).toBeNull();

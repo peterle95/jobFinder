@@ -1,8 +1,8 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
 use super::{
     compose,
-    letter::{Slot, Template},
-    resolve, technologies, text_language, CvSource, DocumentLanguage, Output, Request,
+    letter::{motivation_block, Slot, Template},
+    resolve, technologies, text_language, CvSource, DocumentLanguage, MatchedKind, Output, Request,
     LETTER_TEST_DATE,
 };
 use crate::setup;
@@ -971,8 +971,8 @@ fn score_sources(
                     format!("CV line quoted more than once: {:?}", line.text),
                 ));
             }
-            // Fallback lines quote the CV but are not requirement evidence.
-            if line.matched == "requirement" {
+            // Role-matched lines quote the CV but are not requirement evidence.
+            if line.matched == MatchedKind::Requirement {
                 requirement_quotes.insert(plain(&line.text));
             }
             lines.push(line.text.strip_suffix('.').unwrap_or(&line.text));
@@ -1012,17 +1012,12 @@ fn score_sources(
         }
         blocks.push(words.join(" "));
     }
-    let mut profile = parts.profile.join("\n");
-    if let Some(motivation) = parts
-        .motivation
-        .as_ref()
-        .filter(|_| !parts.profile.is_empty() || !parts.evidence.is_empty())
-    {
-        if !profile.is_empty() {
-            profile.push_str("\n\n");
-        }
-        profile.push_str(&verify_template(motivation));
-    }
+    let profile = motivation_block(
+        &parts.profile,
+        parts.evidence.is_empty(),
+        parts.motivation.as_ref(),
+        |template| verify_template(template),
+    );
     if let Some(paragraph) = &parts.prepared.motivation {
         blocks.push(paragraph.text.clone());
     } else if !profile.is_empty() {
