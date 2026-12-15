@@ -146,6 +146,27 @@ fn bilingual_concepts_select_untranslated_evidence_and_skills() {
 }
 
 #[test]
+fn german_requirement_filler_does_not_dilute_evidence() {
+    const BULLET: &str =
+        "Built React interfaces and worked in agile teams with PostgreSQL databases.";
+    let cv = format!("# Nora Linden\n\n## Experience\n\n### Developer\n\n- {BULLET}\n");
+    let output = compose_for_requirements(
+        &cv,
+        &[
+            "Erste relevante Berufserfahrung mit React o.ä. im agilen Umfeld",
+            "Erste relevante passende Berufserfahrung: 2 Jahre agile Arbeit mit Datenbanken, Berichten, Migrationen und Kundenportalen im vergleichbaren Umfeld o. ä. oder Ähnliches",
+        ],
+    );
+    for requirement in &output.coverage.requirements {
+        assert!(
+            requirement.evidence.iter().any(|line| line.text == BULLET),
+            "missing evidence for {:?}",
+            requirement.title
+        );
+    }
+}
+
+#[test]
 fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
     // Two CV blocks, so each present key has weight 1 + ln(3/2).
     let cv = parse_cv(

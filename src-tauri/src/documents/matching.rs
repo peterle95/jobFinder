@@ -67,6 +67,34 @@ pub(super) fn meaningful_tokens(text: &str) -> Tokens {
     tokens
 }
 
+pub(super) fn requirement_tokens(text: &str) -> Tokens {
+    let mut tokens = meaningful_tokens(text);
+    if tokens
+        .keys
+        .iter()
+        .any(|key| matches!(key, Key::Word(word) if is_german_requirement_noise(word)))
+        && (super::has_german_wording(text)
+            || text.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+                let word = word.to_lowercase();
+                matches!(
+                    word.as_str(),
+                    "jahr" | "jahre" | "jahren" | "berufserfahrung"
+                ) || GERMAN_FILLER
+                    .split_whitespace()
+                    .any(|filler| filler == word)
+            }))
+    {
+        tokens
+            .keys
+            .retain(|key| !matches!(key, Key::Word(word) if is_german_requirement_noise(word)));
+    }
+    tokens
+}
+
+fn is_german_requirement_noise(word: &str) -> bool {
+    word == "relevant" || word.chars().all(|ch| ch.is_ascii_digit())
+}
+
 // The alias remains case-insensitive for skills and technology lists.
 // Clear verb uses must not earn the one-technology exception in Evidence.
 fn react_is_verb(before: &str, after: &str) -> bool {
@@ -327,11 +355,16 @@ fn add_words(text: &str, tokens: &mut Tokens) {
         tokens.terms += 1;
         let word = words[i].1;
         if let Some(&(_, next)) = words.get(i + 1) {
-            if matches!((word, next), ("e", "g") | ("z", "b"))
-                && gap(i)
-                    .strip_prefix('.')
-                    .is_some_and(|rest| rest.chars().all(char::is_whitespace))
-            {
+            let dotted = gap(i)
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.chars().all(char::is_whitespace));
+            let filler = match (word, next) {
+                ("e", "g") | ("z", "b") => dotted,
+                ("o", "ae") => dotted && text[words[i + 1].0 + next.len()..].starts_with('.'),
+                ("oder", "aehnliches") => gap(i).trim().is_empty(),
+                _ => false,
+            };
+            if filler {
                 i += 2;
                 continue;
             }
@@ -374,6 +407,13 @@ fn add_words(text: &str, tokens: &mut Tokens) {
     }
 }
 
+// Ordinal, relevance, suitability, generic setting, and equivalence qualifiers.
+const GERMAN_FILLER: &str = "erste ersten erster erstes erstem \
+    relevante relevanten relevanter relevantes relevantem \
+    passend passende passenden passender passendes passendem \
+    umfeld umfelds umfeldes umfelde umfelder umfeldern \
+    vergleichbar vergleichbare vergleichbaren vergleichbarer vergleichbares vergleichbarem";
+
 fn is_noise(word: &str) -> bool {
     const ENGLISH: &str = "a an the and or of to in on for with from by as at is are am was were be been being \
         i me my mine he she him her his hers this that these those which who whom whose what where how \
@@ -407,6 +447,7 @@ fn is_noise(word: &str) -> bool {
                 ENGLISH
                     .split_whitespace()
                     .chain(GERMAN.split_whitespace())
+                    .chain(GERMAN_FILLER.split_whitespace())
                     .collect()
             })
             .contains(word)
@@ -415,6 +456,29 @@ fn is_noise(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn german_requirement_cleanup_keeps_topics_and_mixed_identifiers() {
+        let tokens = requirement_tokens(
+            "Erste relevanten passende vergleichbare Umfelder; 2 Jahre; \
+             o.ä., o. ä. oder Ähnliches; React, Agile und 2FA",
+        );
+        assert_eq!(
+            tokens.keys,
+            BTreeSet::from([
+                Key::Technology("React"),
+                Key::Concept("agile"),
+                Key::Word("2fa".into()),
+            ])
+        );
+        assert!(requirement_tokens("2 Jahre").is_empty());
+        assert_eq!(
+            requirement_tokens("2 relevant years with AE").keys,
+            ["2", "relevant", "ae"]
+                .map(|word| Key::Word(word.into()))
+                .into()
+        );
+    }
 
     #[test]
     fn every_curated_form_resolves_to_its_own_key_in_both_languages() {
