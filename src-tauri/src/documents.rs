@@ -2475,6 +2475,71 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
+    fn english_letter_infers_completed_degree_from_past_education_period() {
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### Bachelor of Science in Economics - Pine University\n\
+            Sept. 2014 - Apr. 2020\n";
+        let report =
+            json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
+        let (content, _) = letter_for(cv, &report, None, None, None);
+        assert!(
+            content.contains("I completed a Bachelor of Science in Economics at Pine University."),
+            "{content}"
+        );
+        let future = cv.replace("Sept. 2014 - Apr. 2020", "Sept. 2024 - Apr. 2028");
+        let (content, _) = letter_for(&future, &report, None, None, None);
+        assert!(!content.contains("I completed a Bachelor"), "{content}");
+    }
+
+    #[test]
+    fn german_letter_infers_completed_degree_from_past_education_period() {
+        let cv = "# Nora Linden\n\n## Ausbildung\n\n\
+            ### Bachelor in Informatik – Pine College\n\
+            Sept. 2014 – Apr. 2020\n";
+        let report = json!({"criteria": [
+            {"title": "Rust", "weight": 20, "status": "meets"}
+        ]});
+        let kinds = vec!["cover_letter".to_owned()];
+        let generate = |cv: &str| {
+            compose(
+                &Request {
+                    posting: "Anforderungen:\nRust",
+                    report: Some(&report),
+                    kinds: &kinds,
+                    short_form: false,
+                    letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
+                    requested_language: None,
+                    company: None,
+                    role: None,
+                    focus: None,
+                    source: None,
+                    source_url: None,
+                },
+                DocumentLanguage::German,
+                &resolved_cv("cv-de.md", cv),
+                PreparedInput::NotConfigured,
+            )
+            .unwrap()
+        };
+        let output = generate(cv);
+        let content = &output.documents[0].content;
+        assert!(
+            content
+                .contains("Mein höchster Studienabschluss: Bachelor in Informatik (Pine College)."),
+            "{content}"
+        );
+        let future = cv.replace("Sept. 2014 – Apr. 2020", "Sept. 2024 – Apr. 2028");
+        let output = generate(&future);
+        assert!(
+            !output.documents[0]
+                .content
+                .contains("Mein höchster Studienabschluss"),
+            "{}",
+            output.documents[0].content
+        );
+    }
+
+    #[test]
     fn direct_english_letter_can_use_a_posting_with_only_duties() {
         let output = compose_english(
             &Request {
