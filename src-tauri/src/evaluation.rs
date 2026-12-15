@@ -376,7 +376,7 @@ fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement>
         let line = unbullet(line);
         // Pasted ads often put the first qualification on the heading's line.
         let line = if let Some((label, rest)) = filter::split_heading(line) {
-            heading = filter::content_heading(label).to_owned();
+            heading = label.to_owned();
             unbullet(rest)
         } else {
             line
@@ -419,7 +419,7 @@ fn posting_segments(posting: &str, body_only: bool) -> Vec<CandidateRequirement>
                 }
             }
             if !next_heading.is_empty() {
-                heading = filter::content_heading(next_heading).to_owned();
+                heading = next_heading.to_owned();
             }
             rest = next_body;
         }

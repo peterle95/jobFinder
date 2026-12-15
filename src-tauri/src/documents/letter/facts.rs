@@ -72,9 +72,8 @@ pub(super) fn job_slots(entry: &Entry, german: bool) -> Option<[Slot; 3]> {
     Some([title, employer, cv_slot(period, period_line.markdown())])
 }
 
-pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
-    let jobs = cv
-        .sections
+fn experience_entries(cv: &Cv) -> impl Iterator<Item = &Entry> {
+    cv.sections
         .iter()
         .filter(|s| s.kind == SectionKind::Experience)
         .filter_map(|section| match &section.content {
@@ -82,6 +81,18 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
             _ => None,
         })
         .flatten()
+}
+
+fn parsed_role<'a>(entry: &'a Entry, german: bool) -> Option<Role<'a>> {
+    if german && entry.unparsed_german {
+        None
+    } else {
+        role(entry)
+    }
+}
+
+pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
+    let jobs = experience_entries(cv)
         .filter_map(|entry| {
             let mut primary = false;
             let mut current = None;
@@ -103,11 +114,7 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
                     }
                 }
             }
-            let role = if german && entry.unparsed_german {
-                None
-            } else {
-                role(entry)
-            };
+            let role = parsed_role(entry, german);
             Some((primary, role, current?, ended))
         })
         .collect::<Vec<_>>();
@@ -125,21 +132,13 @@ pub(super) fn current_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
 }
 
 /// The latest-ended Experience entry, for use when no job is current.
-/// Every headed entry must be a cleanly parsed closed period: a current,
-/// open-ended, undated, reversed, multiply dated or unparsable entry
-/// leaves the latest role unclear, so the sentence is skipped instead.
+/// A headed entry with no clean closed period (current, open-ended, undated,
+/// reversed or multiply dated) could be the latest, so it blocks the
+/// sentence. An older entry whose title/company does not parse does not:
+/// only the latest-by-end-date entry needs a parsable role.
 pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)> {
-    let mut candidates: Vec<(Date, Role<'_>, &str)> = Vec::new();
-    for entry in cv
-        .sections
-        .iter()
-        .filter(|s| s.kind == SectionKind::Experience)
-        .filter_map(|section| match &section.content {
-            Content::Entries { entries, .. } => Some(entries),
-            _ => None,
-        })
-        .flatten()
-    {
+    let mut candidates: Vec<(Date, Option<Role<'_>>, &str)> = Vec::new();
+    for entry in experience_entries(cv) {
         if entry.heading.is_none() {
             continue;
         }
@@ -165,12 +164,7 @@ pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)>
         ) {
             return None;
         }
-        let role = if german && entry.unparsed_german {
-            None
-        } else {
-            role(entry)
-        };
-        candidates.push((end, role?, period_line));
+        candidates.push((end, parsed_role(entry, german), period_line));
     }
     let winner = (0..candidates.len()).find(|&index| {
         let end = candidates[index].0;
@@ -182,7 +176,7 @@ pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)>
             })
     })?;
     let (_, role, period_line) = candidates.into_iter().nth(winner)?;
-    Some((role, period_line))
+    Some((role?, period_line))
 }
 
 fn emphasized(text: &str) -> &str {
@@ -226,8 +220,7 @@ struct Date {
 impl Date {
     fn is_after(self, other: Self) -> bool {
         // A year-only endpoint provides no basis for ordering months in that year.
-        self.year > other.year
-            || (self.year == other.year && self.month.zip(other.month).is_some_and(|(a, b)| a > b))
+        self.ordering(other) == Some(std::cmp::Ordering::Greater)
     }
 
     fn ordering(self, other: Self) -> Option<std::cmp::Ordering> {
@@ -247,18 +240,16 @@ fn month_number(name: &str) -> Option<u8> {
         return Some(month.number_from_month() as u8);
     }
     // German month names, with umlauts folded (März also parses as Maerz).
-    let folded: String = name
-        .trim_end_matches('.')
-        .to_lowercase()
-        .chars()
-        .map(|character| match character {
-            'ä' => "ae".to_owned(),
-            'ö' => "oe".to_owned(),
-            'ü' => "ue".to_owned(),
-            'ß' => "ss".to_owned(),
-            _ => character.to_string(),
-        })
-        .collect();
+    let mut folded = String::with_capacity(name.len());
+    for character in name.trim_end_matches('.').to_lowercase().chars() {
+        match character {
+            'ä' => folded.push_str("ae"),
+            'ö' => folded.push_str("oe"),
+            'ü' => folded.push_str("ue"),
+            'ß' => folded.push_str("ss"),
+            _ => folded.push(character),
+        }
+    }
     Some(match folded.as_str() {
         "januar" | "jan" => 1,
         "februar" | "feb" => 2,
@@ -540,6 +531,26 @@ mod tests {
              - Maintained services.\n",
         );
         assert_eq!(most_recent(&cv, false), None);
+    }
+
+    #[test]
+    fn most_recent_ignores_older_unparsable_entry() {
+        let cv = en_cv(
+            "### Senior Developer - Cedar Works\n\
+             March 2025 – June 2026\n\n\
+             - Built Rust tools.\n\n\
+             ### Working Student\n\
+             January 2022 – December 2024\n\n\
+             - Maintained services.\n",
+        );
+        assert_eq!(
+            most_recent(&cv, false),
+            Some((
+                "Senior Developer".to_owned(),
+                "Cedar Works".to_owned(),
+                "March 2025 – June 2026".to_owned(),
+            ))
+        );
     }
 
     #[test]

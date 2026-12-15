@@ -5,7 +5,10 @@
 
 use crate::documents::{text_language, DocumentLanguage};
 use crate::evaluation::{
-    filter::{company_heading, known_heading, posting_intro},
+    filter::{
+        company_heading, known_heading, posting_intro, qualification_heading,
+        responsibility_heading,
+    },
     requirements,
 };
 use serde::Serialize;
@@ -72,21 +75,49 @@ pub struct Suggestion {
 
 pub fn from_posting(posting: &str) -> Suggestion {
     let items = requirements(posting);
-    // A section under the "About the job" wrapper counts only when its first
-    // sentence opens as a company description.
+    let role_or_requirements =
+        |heading: &str| qualification_heading(heading) || responsibility_heading(heading);
+    let first_heading_index = items
+        .iter()
+        .position(|item| !item.heading.trim().is_empty());
+    let first_role_index = items
+        .iter()
+        .position(|item| role_or_requirements(&item.heading));
+    let before_role = |index: usize| first_role_index.map_or(true, |role_index| index < role_index);
+    // A section under the "About the job" wrapper counts only when the wrapper
+    // is the first content heading, precedes any role/requirements heading,
+    // and its first sentence opens as a company description.
     let wrapper_company = items
         .iter()
-        .find(|item| posting_intro(&item.heading))
-        .is_some_and(|item| company_description_opening(&item.text));
-    let section: Vec<(String, String)> = items
-        .into_iter()
-        .filter(|item| {
-            company_heading(&item.heading)
-                || about_name(&item.heading).is_some()
-                || (wrapper_company && posting_intro(&item.heading))
-        })
-        .map(|item| (item.heading, item.text))
-        .collect();
+        .enumerate()
+        .find(|(_, item)| posting_intro(&item.heading))
+        .is_some_and(|(index, item)| {
+            Some(index) == first_heading_index
+                && before_role(index)
+                && company_description_opening(&item.text)
+        });
+    // A heading-less first section counts under the same opening and position
+    // rules: the matching paragraph has no heading and precedes any
+    // role/requirements heading.
+    let headingless_start = items
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| item.heading.trim().is_empty() && before_role(*index))
+        .find(|(_, item)| company_description_opening(&item.text))
+        .map(|(index, _)| index);
+    let headingless_company = headingless_start.is_some();
+    let mut section: Vec<(String, String)> = Vec::new();
+    for (index, item) in items.into_iter().enumerate() {
+        let is_headingless =
+            headingless_start.is_some_and(|start| index >= start && item.heading.trim().is_empty());
+        if company_heading(&item.heading)
+            || about_name(&item.heading).is_some()
+            || (wrapper_company && posting_intro(&item.heading))
+            || is_headingless
+        {
+            section.push((item.heading, item.text));
+        }
+    }
     let first_sentence = section.first().map(|(_, text)| text.as_str());
     let lines: Vec<&str> = posting
         .lines()
@@ -162,7 +193,9 @@ pub fn from_posting(posting: &str) -> Suggestion {
     let german_excerpt = section
         .first()
         .filter(|(heading, sentence)| {
-            (company_heading(heading) || posting_intro(heading))
+            (company_heading(heading)
+                || posting_intro(heading)
+                || (headingless_company && heading.trim().is_empty()))
                 && german_excerpt_value(sentence)
                 && posting.contains(sentence.as_str())
                 && crate::documents::has_german_wording(sentence)
@@ -418,13 +451,93 @@ fn leading_name(sentence: &str) -> Option<&str> {
     .then_some(candidate)
 }
 
+/// Company-action verbs for "Wir {verb} ..." / "We {verb} ..." openings: the
+/// English bases are the `VERBS` table's, the German forms their counterparts.
+/// Hiring verbs ("suchen", "looking for") are deliberately absent.
+fn company_verb(word: &str) -> bool {
+    VERBS.iter().any(|(base, _)| *base == word)
+        || matches!(
+            word,
+            "entwickeln"
+                | "bauen"
+                | "erstellen"
+                | "gestalten"
+                | "produzieren"
+                | "herstellen"
+                | "liefern"
+                | "anbieten"
+                | "betreiben"
+                | "unterstützen"
+                | "ermöglichen"
+                | "verbinden"
+                | "vernetzen"
+                | "machen"
+        )
+}
+
+/// A `leading_name` that reads as a job title rather than a company: it names
+/// a role ("Backend Engineer is responsible ..."). Only the wrapper and
+/// heading-less paths use this guard; `leading_name` itself is unchanged for
+/// genuine company headings.
+fn role_title_opening(sentence: &str, name: &str) -> bool {
+    const ROLE_WORDS: &[&str] = &[
+        "engineer",
+        "developer",
+        "entwickler",
+        "entwicklerin",
+        "softwareentwickler",
+        "softwareentwicklerin",
+        "manager",
+        "consultant",
+        "berater",
+        "beraterin",
+        "designer",
+        "designerin",
+        "analyst",
+        "administrator",
+        "architect",
+        "specialist",
+        "spezialist",
+        "technician",
+        "techniker",
+    ];
+    let name_words: Vec<String> = name
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if name_words
+        .iter()
+        .any(|word| ROLE_WORDS.contains(&word.as_str()))
+    {
+        return true;
+    }
+    let lower = sentence.trim().to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.windows(2).take(10).any(|pair| {
+        matches!(pair[0], "is" | "are" | "ist" | "sind")
+            && matches!(
+                pair[1],
+                "responsible" | "verantwortlich" | "zuständig" | "beauftragt" | "tasked"
+            )
+    }) || words
+        .windows(3)
+        .take(10)
+        .any(|triple| triple == ["is", "in", "charge"])
+}
+
 /// A sentence opening that describes the company itself: first person plural
-/// ("Wir sind ...", "Als ... entwickeln wir ...", "We are ...") or the
-/// company's own name (`leading_name`). Only the opening is checked, so a
-/// company name mentioned later in a role paragraph does not qualify.
-/// Hiring announcements open with the same words ("We are looking for ...",
-/// "Wir sind auf der Suche nach ...", "Wir suchen ...") but describe the
-/// role, not the company.
+/// ("Wir sind ...", "Wir entwickeln ...", "Als ... entwickeln wir ...",
+/// "We are ...", "We develop ...") or the company's own name
+/// (`leading_name`, unless it reads as a role title). Only the opening is
+/// checked, so a company name mentioned later in a role paragraph does not
+/// qualify. Hiring announcements open with the same words ("We are looking
+/// for ...", "Wir sind auf der Suche nach ...", "Wir suchen ...") but
+/// describe the role, not the company.
 fn company_description_opening(sentence: &str) -> bool {
     let lower = sentence.trim().to_lowercase();
     let words: Vec<&str> = lower
@@ -441,15 +554,18 @@ fn company_description_opening(sentence: &str) -> bool {
     if hiring {
         return false;
     }
+    let first_person_verb =
+        words.len() >= 2 && matches!(words[0], "wir" | "we") && company_verb(words[1]);
     matches!(
         words.as_slice(),
         ["wir", "sind", ..] | ["we", "are", ..] | ["we", "re", ..]
-    ) || (words.first() == Some(&"als")
-        && words.contains(&"wir")
-        && !words
-            .windows(2)
-            .any(|pair| pair == ["suchen", "wir"] || pair == ["wir", "suchen"]))
-        || leading_name(sentence).is_some()
+    ) || first_person_verb
+        || (words.first() == Some(&"als")
+            && words.contains(&"wir")
+            && !words
+                .windows(2)
+                .any(|pair| pair == ["suchen", "wir"] || pair == ["wir", "suchen"]))
+        || leading_name(sentence).is_some_and(|name| !role_title_opening(sentence, name))
 }
 
 /// The third-person phrase that completes "{name} ...", or `None`.
@@ -880,6 +996,107 @@ mod tests {
         );
         assert!(!suggestion.german_section);
         assert_eq!(suggestion.german_excerpt, None);
+    }
+
+    #[test]
+    fn wir_entwickeln_and_we_develop_openings_under_about_the_job_give_a_company_section() {
+        let posting = "Entwicklerin\n\nAbout the job\nWir entwickeln Software für Handel und Vertrieb in der ganzen Region und arbeiten eng mit unseren Kunden zusammen. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen.\n\nDeine Aufgaben\nDu baust neue Oberflächen.";
+        let suggestion = suggest(posting);
+        assert!(suggestion.german_section);
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(
+            serde_json::to_value(&suggestion).unwrap()["germanExcerpt"],
+            "Wir entwickeln Software für Handel und Vertrieb in der ganzen Region und arbeiten eng mit unseren Kunden zusammen."
+        );
+        for (sentence, focus) in [
+            (
+                "We develop logistics software for small farms.",
+                "develops logistics software for small farms",
+            ),
+            (
+                "We build tools for small farms.",
+                "builds tools for small farms",
+            ),
+        ] {
+            let posting = format!(
+                "Backend Engineer\n\nAbout the job\n{sentence}\n\nYour responsibilities\nYou will design dashboards."
+            );
+            let suggestion = suggest(&posting);
+            assert_eq!(suggestion.focus.as_deref(), Some(focus), "{sentence}");
+            assert_eq!(
+                suggestion.source_text.as_deref(),
+                Some(sentence),
+                "{sentence}"
+            );
+            assert!(!suggestion.german_section, "{sentence}");
+            assert_eq!(suggestion.german_excerpt, None, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn company_paragraph_without_any_heading_gives_a_company_section() {
+        let posting = "Entwicklerin\n\nWir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen.\n\nDeine Aufgaben\nDu baust neue Oberflächen.";
+        let suggestion = suggest(posting);
+        assert!(suggestion.german_section);
+        assert_eq!(suggestion.focus, None);
+        assert_eq!(
+            serde_json::to_value(&suggestion).unwrap()["germanExcerpt"],
+            "Wir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik."
+        );
+        assert_eq!(
+            suggestion.source_text.as_deref(),
+            Some(
+                "Wir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik. Mit unseren Kunden arbeiten wir eng und partnerschaftlich zusammen."
+            )
+        );
+        let posting = "Backend Engineer\n\nWe are a logistics software company based in Graz. We build tools for small farms.\n\nYour responsibilities\nYou will design dashboards for our customers.";
+        let suggestion = suggest(posting);
+        assert_eq!(
+            suggestion.focus.as_deref(),
+            Some("is a logistics software company based in Graz")
+        );
+        assert_eq!(
+            suggestion.source_text.as_deref(),
+            Some(
+                "We are a logistics software company based in Graz. We build tools for small farms."
+            )
+        );
+        assert!(!suggestion.german_section);
+        assert_eq!(suggestion.german_excerpt, None);
+    }
+
+    #[test]
+    fn wrapper_after_a_role_or_requirements_heading_gives_no_company_section() {
+        for posting in [
+            "Engineer\n\nRequirements:\n- Rust and SQL\n\nAbout the job\nWir sind ein mittelständisches Unternehmen aus der Region und entwickeln seit 20 Jahren Software für die Logistik.\n\nDeine Aufgaben\nDu baust neue Oberflächen.",
+            "Engineer\n\nYour responsibilities\nYou will design dashboards.\n\nAbout the job\nWe are a logistics software company based in Graz. We build tools for small farms.",
+        ] {
+            assert_eq!(
+                suggest(posting),
+                Suggestion {
+                    role: Some("Engineer".into()),
+                    ..Suggestion::default()
+                },
+                "{posting}"
+            );
+        }
+    }
+
+    #[test]
+    fn role_title_opening_under_about_the_job_gives_no_company_section() {
+        for posting in [
+            "Engineer\n\nAbout the job\nBackend Engineer is responsible for building dashboards for our customers.\n\nRequirements:\n- Rust",
+            "Engineer\n\nAbout the job\nSenior Developer is responsible for building dashboards for our customers.\n\nRequirements:\n- Rust",
+        ] {
+            assert_eq!(
+                suggest(posting),
+                Suggestion {
+                    role: Some("Engineer".into()),
+                    ..Suggestion::default()
+                },
+                "{posting}"
+            );
+        }
     }
 
     #[test]
