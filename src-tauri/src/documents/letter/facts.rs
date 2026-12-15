@@ -31,6 +31,14 @@ fn role(entry: &Entry) -> Option<Role<'_>> {
     })
 }
 
+pub(super) fn role_title(entry: &Entry) -> Option<&str> {
+    Some(role(entry)?.title)
+}
+
+pub(super) fn role_slots(entry: &Entry, german: bool) -> Option<[Slot; 2]> {
+    Some(parsed_role(entry, german)?.slots())
+}
+
 fn association<'a>(text: &'a str, separators: &[&str]) -> Option<(&'a str, &'a str)> {
     let (left, right) = separators
         .iter()
@@ -179,6 +187,29 @@ pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)>
     })?;
     let (_, role, period_line) = candidates.into_iter().nth(winner)?;
     Some((role?, period_line))
+}
+
+/// Best-effort recency rank used only to choose fallback bullets: a
+/// current or open-ended period outranks any ended one, otherwise the
+/// period end orders entries (a year-only end counts as that year's
+/// start). Entries without a recognisable period have no rank; the
+/// caller then keeps CV order. This makes no claim in the letter: it
+/// only picks which Experience entry supplies the quoted bullets.
+pub(super) fn entry_recency(entry: &Entry, german: bool) -> Option<(bool, u16, u8)> {
+    for line in metadata(entry) {
+        let Some(text) = line.text() else { continue };
+        let text = emphasized(text);
+        if is_current(text, german) {
+            return Some((true, u16::MAX, u8::MAX));
+        }
+        if let Some((_, end)) = period_bounds(text, german) {
+            return Some(match end {
+                None => (true, u16::MAX, u8::MAX),
+                Some(date) => (false, date.year, date.month.unwrap_or(0)),
+            });
+        }
+    }
+    None
 }
 
 fn emphasized(text: &str) -> &str {

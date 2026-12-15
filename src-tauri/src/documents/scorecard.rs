@@ -971,7 +971,10 @@ fn score_sources(
                     format!("CV line quoted more than once: {:?}", line.text),
                 ));
             }
-            requirement_quotes.insert(plain(&line.text));
+            // Fallback lines quote the CV but are not requirement evidence.
+            if line.matched == "requirement" {
+                requirement_quotes.insert(plain(&line.text));
+            }
             lines.push(line.text.strip_suffix('.').unwrap_or(&line.text));
         }
         if pair.lang == "de" && !lines.is_empty() {

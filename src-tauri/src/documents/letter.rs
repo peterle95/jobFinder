@@ -78,6 +78,8 @@ pub(super) enum TemplateId {
     Topic(usize),
     EvidenceSubject,
     JobLead,
+    FallbackJobLead,
+    FallbackNeutralLead,
     CompanyMotivation,
     Interview,
     Thanks,
@@ -112,6 +114,8 @@ impl TemplateId {
             Self::Topic(_) => "Finally, my experience fits {}.",
             Self::EvidenceSubject => "I",
             Self::JobLead => "As {} at {} ({}), I",
+            Self::FallbackJobLead => "As {} at {}, among other things I:",
+            Self::FallbackNeutralLead => "Among other things I:",
             Self::CompanyMotivation => "I would like to bring this experience to {}.",
             Self::Interview => {
                 "I would welcome the opportunity to discuss my application in an interview."
@@ -144,6 +148,8 @@ impl TemplateId {
             Self::Topic(_) => "Schließlich passt meine Erfahrung im Bereich {}.",
             Self::EvidenceSubject => "",
             Self::JobLead => "Aus meiner Tätigkeit ({} · {} · {}):",
+            Self::FallbackJobLead => "Als {} bei {} habe ich unter anderem:",
+            Self::FallbackNeutralLead => "Unter anderem:",
             Self::CompanyMotivation => "Diese Erfahrung möchte ich gern bei {} einbringen.",
             Self::Interview => {
                 "Über die Gelegenheit zu einem persönlichen Gespräch freue ich mich."
@@ -312,14 +318,19 @@ impl Letter {
                 Slot::Description(focus) => {
                     // Retain the old display's meaning, without selecting a
                     // quote just because it resembles the Company Description.
+                    // Fallback lines are not requirement evidence, so they
+                    // cannot make the letter a company match either.
                     let phrase = meaningful_tokens(focus);
-                    form = if lines.iter().any(|line| {
-                        meaningful_tokens(&line.text)
-                            .keys
-                            .intersection(&phrase.keys)
-                            .count()
-                            >= COMPANY_MATCH_TOKENS
-                    }) {
+                    form = if lines
+                        .iter()
+                        .filter(|line| line.matched == "requirement")
+                        .any(|line| {
+                            meaningful_tokens(&line.text)
+                                .keys
+                                .intersection(&phrase.keys)
+                                .count()
+                                >= COMPANY_MATCH_TOKENS
+                        }) {
                         "company_match"
                     } else {
                         "company"
@@ -437,7 +448,7 @@ pub(super) fn compose(
     signature.extend(name.map(cv_name));
     signature.push(template(Enclosure, vec![]));
     let profile = profile(cv);
-    let evidence = select_evidence(cv, requirements, matcher, &profile, language);
+    let evidence = select_evidence(cv, requirements, matcher, &profile, language, role);
     let mut closing = vec![template(Interview, vec![])];
     if !german {
         closing.push(template(Thanks, vec![]));
@@ -587,6 +598,7 @@ fn select_evidence(
     matcher: &Matcher,
     profile: &[String],
     language: DocumentLanguage,
+    role: Option<&str>,
 ) -> Vec<EvidenceParagraph> {
     struct Candidate<'a> {
         job: Option<String>,
@@ -634,7 +646,7 @@ fn select_evidence(
             break;
         }
     }
-    selected
+    let paragraphs: Vec<_> = selected
         .into_iter()
         .enumerate()
         .map(|(index, (requirement, mut lines, candidates))| {
@@ -697,5 +709,119 @@ fn select_evidence(
                     .collect(),
             }
         })
-        .collect()
+        .collect();
+    if paragraphs.is_empty() {
+        return fallback_evidence(cv, profile, language, role, matcher)
+            .into_iter()
+            .collect();
+    }
+    paragraphs
+}
+
+/// When no requirement has evidence, quote the first two bullets of the
+/// Experience entry whose title best matches the posting role, scored by
+/// IDF-weighted overlap of meaningful title tokens (ties keep CV order).
+/// Without a title match the most recent entry supplies them, ranked by
+/// `facts::entry_recency` (a current or open-ended period first, then the
+/// latest period end; ties and entries without a period keep CV order).
+/// `facts::most_recent_job` is not reused here: it is deliberately strict
+/// about closed periods and returns nothing for the common current-job
+/// CV, while this choice only selects bullets and claims nothing.
+/// Fallback lines are verbatim but are not requirement evidence:
+/// `matched: "fallback"` with no requirement, so they never count
+/// towards coverage.
+fn fallback_evidence(
+    cv: &Cv,
+    profile: &[String],
+    language: DocumentLanguage,
+    role: Option<&str>,
+    matcher: &Matcher,
+) -> Option<EvidenceParagraph> {
+    struct FallbackCandidate<'a> {
+        entry: &'a Entry,
+        job: Option<String>,
+        lines: Vec<LetterLine>,
+    }
+    let fallback_lines = 2;
+    let seen: BTreeSet<_> = profile.iter().map(|line| inline(line.trim())).collect();
+    let mut candidates: Vec<FallbackCandidate<'_>> = Vec::new();
+    for (job, text, entry) in letter_bullets(cv) {
+        let Some(entry) = entry else { continue };
+        if seen.contains(&inline(text)) {
+            continue;
+        }
+        let index = match candidates.iter().position(|c| std::ptr::eq(c.entry, entry)) {
+            Some(index) => index,
+            None => {
+                candidates.push(FallbackCandidate {
+                    entry,
+                    job,
+                    lines: Vec::new(),
+                });
+                candidates.len() - 1
+            }
+        };
+        let job = candidates[index].job.clone();
+        candidates[index].lines.push(LetterLine {
+            job,
+            text: text.into(),
+            matched: "fallback",
+            requirement: None,
+        });
+    }
+    let role_tokens = role
+        .map(meaningful_tokens)
+        .filter(|tokens| !tokens.is_empty());
+    let mut best: Option<(usize, f32)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(role_tokens) = &role_tokens else {
+            break;
+        };
+        let title = facts::role_title(candidate.entry).unwrap_or_else(|| {
+            candidate
+                .entry
+                .heading
+                .as_ref()
+                .and_then(Line::text)
+                .unwrap_or_default()
+        });
+        let mut score = 0.0f32;
+        for key in meaningful_tokens(title)
+            .keys
+            .intersection(&role_tokens.keys)
+        {
+            score += matcher.weight(key);
+        }
+        if score > 0.0 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((index, score));
+        }
+    }
+    let winner = match best {
+        Some((index, _)) => index,
+        None => {
+            let german = language == DocumentLanguage::German;
+            let mut winner = 0;
+            let mut winner_rank: Option<(bool, u16, u8)> = None;
+            for (index, candidate) in candidates.iter().enumerate() {
+                let Some(rank) = facts::entry_recency(candidate.entry, german) else {
+                    continue;
+                };
+                if winner_rank.is_none_or(|rank_best| rank > rank_best) {
+                    winner = index;
+                    winner_rank = Some(rank);
+                }
+            }
+            winner
+        }
+    };
+    let mut candidate = candidates.into_iter().nth(winner)?;
+    candidate.lines.truncate(fallback_lines);
+    let lead = facts::role_slots(candidate.entry, language == DocumentLanguage::German)
+        .map(|slots| template(language, TemplateId::FallbackJobLead, slots))
+        .unwrap_or_else(|| template(language, TemplateId::FallbackNeutralLead, []));
+    Some(EvidenceParagraph {
+        topic: None,
+        lead,
+        lines: candidate.lines,
+    })
 }
