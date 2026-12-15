@@ -102,17 +102,30 @@ pub(crate) struct LetterEvidence {
     pub warnings: Vec<String>,
 }
 
+/// How a quoted CV line was selected. Serializes exactly as
+/// `"requirement"` or `"fallback"` (the role-matched quoting when no
+/// requirement matched), so stored explanations stay compatible.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub(crate) enum MatchedKind {
+    #[serde(rename = "requirement")]
+    Requirement,
+    #[serde(rename = "fallback")]
+    Fallback,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LetterLine {
     pub text: String,
     /// The CV entry heading, or the section heading without one.
     pub job: Option<String>,
-    /// `requirement`, `fallback` (role-matched paragraph quoting an
-    /// Experience entry when no requirement matched) or legacy `company`.
-    /// The count of requirement-matched lines is the number with
-    /// `matched == "requirement"` (equivalently, a non-null requirement).
-    pub matched: &'static str,
+    /// `Requirement`, or `Fallback` for the role-matched paragraph quoting
+    /// an Experience entry when no requirement matched. The count of
+    /// requirement-matched lines is the number with
+    /// `matched == MatchedKind::Requirement` (equivalently, a non-null
+    /// requirement). Legacy stored explanations may carry other values
+    /// (such as `company`); those are never requirement-matched.
+    pub matched: MatchedKind,
     /// The requirement that contributed most to the line's score.
     pub requirement: Option<String>,
 }
@@ -1959,17 +1972,17 @@ Frontend developer with experience building React and TypeScript applications.
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     Some("Frontend Developer - Acme"),
                     Some("Experience building React applications with TypeScript")
                 ),
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     Some("Frontend Developer - Acme"),
                     Some(API_AND_TESTING)
                 ),
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     Some("Frontend Developer - Acme"),
                     Some(API_AND_TESTING)
                 ),
@@ -2029,6 +2042,42 @@ Frontend developer with experience building React and TypeScript applications.
         .unwrap();
         let content = output.documents[0].content.clone();
         (content, output.letter.unwrap())
+    }
+
+    /// Compose a cover letter in either language for `cv` against `report`,
+    /// returning the full output so tests can also inspect coverage. The
+    /// German fixtures use their own letter date and CV path.
+    fn letter_output_for(
+        cv: &str,
+        report: &Value,
+        posting: &str,
+        role: Option<&str>,
+        language: DocumentLanguage,
+    ) -> Output {
+        let kinds = vec!["cover_letter".to_owned()];
+        let (letter_date, path) = match language {
+            DocumentLanguage::English => (LETTER_TEST_DATE, "cv.md"),
+            DocumentLanguage::German => (NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(), "cv-de.md"),
+        };
+        compose(
+            &Request {
+                posting,
+                report: Some(report),
+                kinds: &kinds,
+                short_form: false,
+                letter_date,
+                requested_language: None,
+                company: None,
+                role,
+                focus: None,
+                source: None,
+                source_url: None,
+            },
+            language,
+            &resolved_cv(path, cv),
+            PreparedInput::NotConfigured,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2286,7 +2335,15 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(!content.contains("currently work"));
         assert!(!content.contains("Most recently"), "{content}");
         assert!(!content.contains("As Developer"));
-        assert!(!content.contains("I completed"));
+        // Only proven degrees compete: the undated MSc does not suppress
+        // the explicitly completed BSc, and neither the MSc nor the
+        // in-progress PhD is stated.
+        assert!(
+            content.contains("I completed a BSc in Computing at Pine College."),
+            "{content}"
+        );
+        assert!(!content.contains("Fir University"), "{content}");
+        assert!(!content.contains("Oak University"), "{content}");
     }
 
     #[test]
@@ -2673,17 +2730,17 @@ Frontend developer with experience building React and TypeScript applications.
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     "Built reusable React and TypeScript components for a customer portal.",
                     Some("Experience building React applications with TypeScript")
                 ),
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     "Integrated REST APIs into backend microservices.",
                     Some(API_AND_TESTING)
                 ),
                 (
-                    "requirement",
+                    MatchedKind::Requirement,
                     "Wrote Playwright end-to-end tests.",
                     Some(API_AND_TESTING)
                 ),
@@ -2722,7 +2779,7 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(letter
             .lines
             .iter()
-            .all(|line| line.matched == "requirement"));
+            .all(|line| line.matched == MatchedKind::Requirement));
         // One shared token is not enough.
         let (_, letter) = letter_for(
             CV,
@@ -2924,7 +2981,7 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn fallback_evidence_quotes_role_matched_job_when_no_requirement_matches() {
+    fn role_matched_lines_quotes_role_matched_job_when_no_requirement_matches() {
         let cv = "# Nora Linden\n\n## Summary\n\nSystems developer.\n\n## Experience\n\n\
             ### Data Engineer - Elm Labs\n2023 - 2024\n\n\
             - Modelled warehouse pipelines for finance reports.\n\
@@ -2938,25 +2995,13 @@ Frontend developer with experience building React and TypeScript applications.
             - Reviewed pull requests with designers.\n";
         let report =
             json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
-        let kinds = vec!["cover_letter".to_owned()];
-        let output = compose_english(
-            &Request {
-                posting: "Requirements:\nKubernetes",
-                report: Some(&report),
-                kinds: &kinds,
-                short_form: false,
-                letter_date: LETTER_TEST_DATE,
-                requested_language: None,
-                company: None,
-                role: Some("Frontend Developer"),
-                focus: None,
-                source: None,
-                source_url: None,
-            },
-            "cv.md",
+        let output = letter_output_for(
             cv,
-        )
-        .unwrap();
+            &report,
+            "Requirements:\nKubernetes",
+            Some("Frontend Developer"),
+            DocumentLanguage::English,
+        );
         let content = &output.documents[0].content;
         assert!(
             content.contains(
@@ -2982,13 +3027,13 @@ Frontend developer with experience building React and TypeScript applications.
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "fallback",
+                    MatchedKind::Fallback,
                     "Built accessible dashboards for customer teams.",
                     None,
                     Some("Frontend Developer - Cedar Works")
                 ),
                 (
-                    "fallback",
+                    MatchedKind::Fallback,
                     "Shipped reusable interface components.",
                     None,
                     Some("Frontend Developer - Cedar Works")
@@ -3006,12 +3051,12 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(letter
             .lines
             .iter()
-            .all(|line| line.matched == "requirement"));
+            .all(|line| line.matched == MatchedKind::Requirement));
         assert!(!content.contains("among other things"), "{content}");
     }
 
     #[test]
-    fn german_fallback_evidence_quotes_role_matched_job_when_no_requirement_matches() {
+    fn german_role_matched_lines_quotes_role_matched_job_when_no_requirement_matches() {
         let cv = "# Nora Linden\n\n## Berufserfahrung\n\n\
             ### Backend-Entwicklerin – Elm Labs\n2022 - 2024\n\n\
             - Wartete Abrechnungsdienste für interne Teams.\n\
@@ -3022,27 +3067,13 @@ Frontend developer with experience building React and TypeScript applications.
             - Prüfte Pull Requests mit Designern.\n";
         let report =
             json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
-        let kinds = vec!["cover_letter".to_owned()];
-        let request = Request {
-            posting: "Anforderungen:\nKubernetes",
-            report: Some(&report),
-            kinds: &kinds,
-            short_form: false,
-            letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
-            requested_language: None,
-            company: None,
-            role: Some("Frontend-Entwicklerin"),
-            focus: None,
-            source: None,
-            source_url: None,
-        };
-        let output = compose(
-            &request,
+        let output = letter_output_for(
+            cv,
+            &report,
+            "Anforderungen:\nKubernetes",
+            Some("Frontend-Entwicklerin"),
             DocumentLanguage::German,
-            &resolved_cv("cv-de.md", cv),
-            PreparedInput::NotConfigured,
-        )
-        .unwrap();
+        );
         let content = &output.documents[0].content;
         assert!(
             content.contains(
@@ -3070,12 +3101,12 @@ Frontend developer with experience building React and TypeScript applications.
                 .collect::<Vec<_>>(),
             vec![
                 (
-                    "fallback",
+                    MatchedKind::Fallback,
                     "Erstellte barrierefreie Dashboards für Kundenteams.",
                     None
                 ),
                 (
-                    "fallback",
+                    MatchedKind::Fallback,
                     "Lieferte wiederverwendbare Oberflächenkomponenten.",
                     None
                 ),
@@ -3085,7 +3116,7 @@ Frontend developer with experience building React and TypeScript applications.
     }
 
     #[test]
-    fn fallback_evidence_uses_current_entry_when_no_title_matches() {
+    fn role_matched_lines_uses_current_entry_when_no_title_matches() {
         // With no title overlap for the posting role, the most recent
         // entry — here the current one, listed first — supplies it.
         let cv = "# Nora Linden\n\n## Experience\n\n\
@@ -3105,11 +3136,14 @@ Frontend developer with experience building React and TypeScript applications.
         );
         assert!(!content.contains("billing services"), "{content}");
         assert_eq!(letter.lines.len(), 2);
-        assert!(letter.lines.iter().all(|line| line.matched == "fallback"));
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
     }
 
     #[test]
-    fn fallback_evidence_uses_latest_period_entry_when_no_title_matches() {
+    fn role_matched_lines_uses_latest_period_entry_when_no_title_matches() {
         // Most recent is by period, not CV order: the current entry is
         // listed second here, and the later-ended entry second in the
         // variant without a current job.
@@ -3129,7 +3163,10 @@ Frontend developer with experience building React and TypeScript applications.
         );
         assert!(!content.contains("billing services"), "{content}");
         assert_eq!(letter.lines.len(), 2);
-        assert!(letter.lines.iter().all(|line| line.matched == "fallback"));
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
 
         let cv = "# Nora Linden\n\n## Experience\n\n\
             ### Backend Developer - Elm Labs\n2020 - 2022\n\n\
@@ -3144,11 +3181,14 @@ Frontend developer with experience building React and TypeScript applications.
             "{content}"
         );
         assert!(!content.contains("billing services"), "{content}");
-        assert!(letter.lines.iter().all(|line| line.matched == "fallback"));
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
     }
 
     #[test]
-    fn fallback_evidence_uses_neutral_lead_when_title_or_company_unavailable() {
+    fn role_matched_lines_uses_neutral_lead_when_title_or_company_unavailable() {
         let cv = "# Nora Linden\n\n## Experience\n\n\
             ### Frontend Developer\n2024 - present\n\n\
             - Built accessible dashboards for customer teams.\n\
@@ -3161,32 +3201,22 @@ Frontend developer with experience building React and TypeScript applications.
             "{content}"
         );
         assert_eq!(letter.lines.len(), 2);
-        assert!(letter.lines.iter().all(|line| line.matched == "fallback"));
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
 
         let cv = "# Nora Linden\n\n## Berufserfahrung\n\n\
             ### Frontend-Entwicklerin\n2024 - heute\n\n\
             - Erstellte barrierefreie Dashboards für Kundenteams.\n\
             - Lieferte wiederverwendbare Oberflächenkomponenten.\n";
-        let kinds = vec!["cover_letter".to_owned()];
-        let output = compose(
-            &Request {
-                posting: "Anforderungen:\nKubernetes",
-                report: Some(&report),
-                kinds: &kinds,
-                short_form: false,
-                letter_date: NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(),
-                requested_language: None,
-                company: None,
-                role: Some("Frontend-Entwicklerin"),
-                focus: None,
-                source: None,
-                source_url: None,
-            },
+        let output = letter_output_for(
+            cv,
+            &report,
+            "Anforderungen:\nKubernetes",
+            Some("Frontend-Entwicklerin"),
             DocumentLanguage::German,
-            &resolved_cv("cv-de.md", cv),
-            PreparedInput::NotConfigured,
-        )
-        .unwrap();
+        );
         let content = &output.documents[0].content;
         assert!(
             content.contains("Unter anderem: Erstellte barrierefreie Dashboards für Kundenteams; Lieferte wiederverwendbare Oberflächenkomponenten."),
@@ -3194,11 +3224,61 @@ Frontend developer with experience building React and TypeScript applications.
         );
         let letter = output.letter.unwrap();
         assert_eq!(letter.lines.len(), 2);
-        assert!(letter.lines.iter().all(|line| line.matched == "fallback"));
+        assert!(letter
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
     }
 
     #[test]
-    fn long_fallback_letter_drops_whole_lines() {
+    fn role_matched_lines_quotes_first_two_bullets_even_when_first_duplicates_profile_line() {
+        let cv = "# Nora Linden\n\n## Summary\n\n\
+            Built accessible dashboards for customer teams.\n\n\
+            ## Experience\n\n\
+            ### Frontend Developer - Cedar Works\n2021 - 2022\n\n\
+            - Built accessible dashboards for customer teams.\n\
+            - Shipped reusable interface components.\n\
+            - Reviewed pull requests with designers.\n";
+        let report =
+            json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
+        let (content, letter) = letter_for(cv, &report, None, Some("Frontend Developer"), None);
+        assert_eq!(
+            letter
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Built accessible dashboards for customer teams.",
+                "Shipped reusable interface components.",
+            ],
+            "{content}"
+        );
+        assert!(!content.contains("Reviewed pull requests"), "{content}");
+    }
+
+    #[test]
+    fn matched_kind_serializes_exactly_as_requirement_or_fallback() {
+        assert_eq!(
+            serde_json::to_string(&MatchedKind::Requirement).unwrap(),
+            "\"requirement\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MatchedKind::Fallback).unwrap(),
+            "\"fallback\""
+        );
+        let line = LetterLine {
+            text: "Built accessible dashboards for customer teams.".to_owned(),
+            job: Some("Frontend Developer - Cedar Works".to_owned()),
+            matched: MatchedKind::Fallback,
+            requirement: None,
+        };
+        let value = serde_json::to_value(&line).unwrap();
+        assert_eq!(value["matched"], "fallback");
+    }
+
+    #[test]
+    fn long_role_matched_letter_drops_whole_lines() {
         let padding = "with careful reviews and clear notes ".repeat(31);
         let bullets = (1..=3)
             .map(|index| format!("- Built dashboards for team {index} {padding}"))
@@ -3210,7 +3290,7 @@ Frontend developer with experience building React and TypeScript applications.
         let (content, letter) = letter_for(&cv, &report, None, None, None);
         assert!(content.split_whitespace().count() <= 400, "{content}");
         assert_eq!((letter.lines.len(), letter.dropped), (1, 1));
-        assert_eq!(letter.lines[0].matched, "fallback");
+        assert_eq!(letter.lines[0].matched, MatchedKind::Fallback);
         assert!(content.contains(&letter.lines[0].text.replacen("Built", "built", 1)));
     }
 
