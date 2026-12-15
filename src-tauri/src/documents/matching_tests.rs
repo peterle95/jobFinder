@@ -81,6 +81,41 @@ fn compose_for_requirements(cv: &str, titles: &[&str]) -> Output {
 }
 
 #[test]
+fn web_requirements_find_exact_evidence_without_reversing_tailwind_css() {
+    let tailwind = "Styled customer dashboards with Tailwind CSS.";
+    let css = "Maintained the help pages using CSS3.";
+    let html = "Built accessible forms with HTML5.";
+    let js = "Added keyboard shortcuts in JavaScript.";
+    let cv = format!(
+        "# Nora Linden\n\n## Experience\n\n### Developer\n\n- {tailwind}\n- {css}\n- {html}\n- {js}\n"
+    );
+    let output = compose_for_requirements(
+        &cv,
+        &[
+            "Strong knowledge of HTML, CSS and JavaScript",
+            "Sehr gute Kenntnisse in HTML, CSS und JavaScript",
+            "CSS",
+            "Tailwind CSS",
+        ],
+    );
+    let requirements = &output.coverage.requirements;
+    for requirement in &requirements[..2] {
+        for expected in [tailwind, css, html, js] {
+            assert!(requirement
+                .evidence
+                .iter()
+                .any(|line| line.text == expected));
+        }
+    }
+    assert!(requirements[2]
+        .evidence
+        .iter()
+        .any(|line| line.text == tailwind));
+    assert_eq!(requirements[3].evidence.len(), 1);
+    assert_eq!(requirements[3].evidence[0].text, tailwind);
+}
+
+#[test]
 fn clar_ai_requirements_find_genuine_evidence_not_the_company_name() {
     let web = "Built and shipped a full-stack customer portal in React, TypeScript and Node.js so dispatchers could see open requests.";
     let api = "Designed REST APIs backed by PostgreSQL for the portal, enforcing access controls.";
