@@ -8,13 +8,14 @@ fn german_component_forms_select_verbatim_cv_evidence() {
             "Komponenten",
             "Web-Komponenten",
             "Webkomponenten",
+            "UIKomponenten",
             "komponentenbasiert",
             "komponentenbasierten",
             "komponentenbasierte",
             "Webdesign",
         ],
     );
-    for requirement in &output.coverage.requirements[..6] {
+    for requirement in &output.coverage.requirements[..7] {
         assert_eq!(
             requirement.evidence.first().map(|line| line.text.as_str()),
             Some("Built reusable components for a booking form."),
@@ -22,7 +23,7 @@ fn german_component_forms_select_verbatim_cv_evidence() {
             requirement.title
         );
     }
-    assert!(output.coverage.requirements[6].evidence.is_empty());
+    assert!(output.coverage.requirements[7].evidence.is_empty());
 }
 
 #[test]
@@ -202,6 +203,27 @@ fn german_requirement_filler_does_not_dilute_evidence() {
 }
 
 #[test]
+fn german_filler_raises_react_and_agile_coverage() {
+    let report = json!({"criteria": [{
+        "title": "Erste relevante Berufserfahrung mit React o.ä. im agilen Umfeld",
+        "status": "meets"
+    }]});
+    let requirements = requirements_from_report(&report, None).unwrap();
+    let item = evidence_tokens("Built React interfaces in agile teams.");
+    // With unit weights the old tokenizer counted seven keys: React, agile,
+    // erste, relevante, o, ae, and Umfeld. React already bypassed rejection;
+    // the regression is the coverage score, not whether Evidence is accepted.
+    let mut before = requirements[0].clone();
+    before
+        .tokens
+        .keys
+        .extend(["erste", "relevante", "o", "ae", "umfeld"].map(|word| Key::Word(word.into())));
+    let matcher = Matcher::default();
+    assert_eq!(matcher.coverage(&before, &item), Some(2.0 / 7.0));
+    assert_eq!(matcher.coverage(&requirements[0], &item), Some(1.0));
+}
+
+#[test]
 fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
     // Two CV blocks, so each present key has weight 1 + ln(3/2).
     let cv = parse_cv(
@@ -214,7 +236,7 @@ fn accepted_coverage_counts_distinct_keys_and_weights_missing_keys_at_one() {
         {"title": "Full-Stack, TypeScript and Python", "status": "meets"},
         {"title": "Full-Stack and TypeScript", "status": "misses"}
     ]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     let item = meaningful_tokens("full-stack");
     let weight = 1.0 + (3.0_f32 / 2.0).ln();
     for (index, expected) in [(0, 0.5), (1, weight / (2.0 * weight + 1.0))] {
@@ -311,7 +333,7 @@ fn a_rule_compound_shares_its_rules_with_the_plain_word() {
         "title": "Zugriffskontrollen und Aufbewahrungsregeln für Kundendaten dokumentieren",
         "status": "meets"
     }]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     assert!(Matcher::new(&cv)
         .coverage(&requirements[0], &meaningful_tokens(BULLET))
         .is_some());
@@ -366,7 +388,7 @@ fn a_phrase_keeps_the_plain_concepts_of_its_words() {
         "Interview customers to map workflows and validate changes",
     ] {
         let report = json!({"criteria": [{"title": title, "status": "meets"}]});
-        let requirements = requirements_from_report(&report).unwrap();
+        let requirements = requirements_from_report(&report, None).unwrap();
         assert!(
             Matcher::new(&cv)
                 .coverage(&requirements[0], &meaningful_tokens(BULLET))
@@ -395,7 +417,7 @@ fn a_ci_service_is_evidence_for_ci_cd() {
         "title": "Drive Real-World Impact: Own the go-live process from CI/CD pipelines to runtime monitoring.",
         "status": "meets"
     }]});
-    let requirements = requirements_from_report(&report).unwrap();
+    let requirements = requirements_from_report(&report, None).unwrap();
     assert!(Matcher::new(&cv)
         .coverage(&requirements[0], &meaningful_tokens(BULLET))
         .is_some());

@@ -151,13 +151,14 @@ pub(crate) fn compose(
     let text = primary_cv.text.as_str();
     let has_letter = request.kinds.iter().any(|kind| kind == "cover_letter");
     let cv = parse_cv(text, language);
+    let posting_language = posting_language(request.posting);
     let direct_letter = (has_letter && request.report.is_none())
-        .then(|| direct_letter_requirements(request.posting));
+        .then(|| direct_letter_requirements(request.posting, posting_language));
     let requirements = match request.report {
-        Some(report) => requirements_from_report(report)?,
+        Some(report) => requirements_from_report(report, posting_language)?,
         // Preserve CV ranking with its existing requirements, but don't
         // block a letter on a duties-only posting the CV path doesn't use.
-        None => requirements_from_posting(request.posting).or_else(|error| {
+        None => requirements_from_posting(request.posting, posting_language).or_else(|error| {
             direct_letter
                 .as_ref()
                 .filter(|requirements| !requirements.is_empty())
@@ -752,7 +753,10 @@ struct Requirement {
     tokens: Tokens,
 }
 
-fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageError> {
+fn requirements_from_report(
+    report: &Value,
+    language: Option<DocumentLanguage>,
+) -> Result<Vec<Requirement>, StorageError> {
     let criteria = report
         .get("criteria")
         .and_then(Value::as_array)
@@ -794,7 +798,7 @@ fn requirements_from_report(report: &Value) -> Result<Vec<Requirement>, StorageE
             status,
             eligible,
             multiplier,
-            tokens: requirement_tokens(title),
+            tokens: requirement_tokens(title, language),
         });
     }
     if requirements.is_empty() {
@@ -816,13 +820,16 @@ fn selected_text(posting: &str) -> String {
         .join("\n")
 }
 
-fn direct_letter_requirements(posting: &str) -> Vec<Requirement> {
+fn direct_letter_requirements(
+    posting: &str,
+    language: Option<DocumentLanguage>,
+) -> Vec<Requirement> {
     use crate::evaluation::filter;
     filter::direct_requirements(posting)
         .into_iter()
         .map(|candidate| Requirement {
             weight: filter::direct_weight(&candidate),
-            tokens: requirement_tokens(&candidate.text),
+            tokens: requirement_tokens(&candidate.text, language),
             title: candidate.text,
             status: "direct".into(),
             eligible: true,
@@ -831,7 +838,10 @@ fn direct_letter_requirements(posting: &str) -> Vec<Requirement> {
         .collect()
 }
 
-fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageError> {
+fn requirements_from_posting(
+    posting: &str,
+    language: Option<DocumentLanguage>,
+) -> Result<Vec<Requirement>, StorageError> {
     // Without a Run report nothing classifies the posting afterwards, so the CV
     // selects lines as strictly as the direct letter.
     let selected = crate::evaluation::filter::direct_requirements(posting);
@@ -845,7 +855,7 @@ fn requirements_from_posting(posting: &str) -> Result<Vec<Requirement>, StorageE
         .into_iter()
         .map(|requirement| {
             let weight = direct_weight(&requirement.heading);
-            let tokens = requirement_tokens(&requirement.text);
+            let tokens = requirement_tokens(&requirement.text, language);
             Requirement {
                 title: requirement.text,
                 weight,

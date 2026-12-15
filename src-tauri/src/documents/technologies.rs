@@ -20,6 +20,10 @@ const fn technology(name: &'static str, aliases: &'static [&'static str]) -> Tec
     Technology { name, aliases }
 }
 
+pub(super) const CSS: &str = "CSS";
+pub(super) const TAILWIND_CSS: &str = "Tailwind CSS";
+const SASS: &str = "Sass";
+
 /// The curated list. Never add generic words (API, REST, database, AI, cloud,
 /// frontend, Excel ...): an entry must name one specific technology.
 pub(crate) const TECHNOLOGIES: &[Technology] = &[
@@ -46,8 +50,9 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
     technology("Haskell", &["haskell"]),
     // Web and frameworks
     technology("HTML", &["html", "html5"]),
-    technology("CSS", &["css", "css3"]),
-    technology("SCSS", &["scss", "Sass"]),
+    technology(CSS, &["css", "css3"]),
+    technology("SCSS", &["scss"]),
+    technology(SASS, &["sass"]),
     technology("React", &["react", "reactjs", "react.js"]),
     technology("Angular", &["angular"]),
     technology("Vue", &["vue", "vue.js", "vuejs"]),
@@ -63,7 +68,7 @@ pub(crate) const TECHNOLOGIES: &[Technology] = &[
     technology("Rails", &["Rails", "ruby on rails"]),
     technology("Laravel", &["laravel"]),
     technology("Tauri", &["tauri"]),
-    technology("Tailwind CSS", &["tailwind css", "tailwindcss", "tailwind"]),
+    technology(TAILWIND_CSS, &["tailwind css", "tailwindcss", "tailwind"]),
     technology("GraphQL", &["graphql"]),
     technology("NPM", &["npm"]),
     technology("Webpack", &["webpack"]),
@@ -146,7 +151,7 @@ pub(super) fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, &'stat
     std::iter::from_fn(move || {
         while let Some(character) = text[index..].chars().next() {
             if boundary(text[..index].chars().next_back()) {
-                if let Some(&(alias, name)) = aliases.iter().find(|(alias, _)| {
+                if let Some(&(alias, name)) = aliases.iter().find(|&&(alias, name)| {
                     let haystack = if alias.chars().any(|c| c.is_ascii_uppercase()) {
                         text
                     } else {
@@ -154,6 +159,8 @@ pub(super) fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, &'stat
                     };
                     haystack[index..].starts_with(alias)
                         && boundary(text[index + alias.len()..].chars().next())
+                        && (name != SASS
+                            || sass_context(&lower[..index], &lower[index + alias.len()..]))
                 }) {
                     let start = index;
                     index += alias.len();
@@ -164,6 +171,35 @@ pub(super) fn mentions(text: &str) -> impl Iterator<Item = (Range<usize>, &'stat
         }
         None
     })
+}
+
+// Unlike SCSS, Sass is also an ordinary word, even when capitalized at
+// sentence start. Require stylesheet terminology or an adjacent CSS alias
+// in a list; don't infer a mention from capitalization alone.
+fn sass_context(before: &str, after: &str) -> bool {
+    let word = |ch: char| !ch.is_alphanumeric();
+    let css_alias = |word| matches!(word, "css" | "css3" | "scss");
+    let spaces = [' ', '\t'];
+    let after = after.trim_start_matches(spaces);
+    let after_word = after.split(word).next().unwrap_or_default();
+    let before = before.trim_end_matches(spaces);
+    matches!(after_word, "stylesheet" | "stylesheets" | "preprocessor")
+        || [",", "/", " and", " und"].into_iter().any(|separator| {
+            before.strip_suffix(separator).is_some_and(|text| {
+                text.trim_end_matches(spaces)
+                    .rsplit(word)
+                    .next()
+                    .is_some_and(css_alias)
+            })
+        })
+        || [",", "/", "and ", "und "].into_iter().any(|separator| {
+            after.strip_prefix(separator).is_some_and(|text| {
+                text.trim_start_matches(spaces)
+                    .split(word)
+                    .next()
+                    .is_some_and(css_alias)
+            })
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -290,12 +326,24 @@ mod tests {
         assert_eq!(
             matched_names(
                 "HTML, CSS, SCSS, NPM, Webpack and Vite",
-                "HTML5, CSS3, Sass, npm, webpack and vite",
+                "HTML5, CSS3, scss, npm, webpack and vite",
                 6,
             ),
             ["HTML", "CSS", "SCSS", "NPM", "Webpack", "Vite"]
         );
         assert!(mentioned("Don't sass people or mistake pnpm and invite for tools.").is_empty());
+    }
+
+    #[test]
+    fn sass_claims_need_technology_context_and_do_not_claim_scss() {
+        assert_eq!(
+            matched_names("CSS, Sass and SCSS", "Maintained Sass stylesheets.", 3),
+            ["Sass"]
+        );
+        assert!(matched_names("SCSS", "Maintained Sass stylesheets.", 3).is_empty());
+        assert!(matched_names("CSS, Sass", "Sass your manager at your peril.", 3).is_empty());
+        assert_eq!(mentioned("Kenntnisse in CSS und Sass"), ["CSS", "Sass"]);
+        assert_eq!(mentioned("CSS.\nSass your manager at your peril."), ["CSS"]);
     }
 
     #[test]

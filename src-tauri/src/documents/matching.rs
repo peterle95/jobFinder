@@ -1,7 +1,7 @@
 //! Offline English/German Evidence keys. These keys select source lines; they
 //! never translate or rewrite them.
 
-use super::technologies;
+use super::{technologies, DocumentLanguage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -72,38 +72,47 @@ pub(super) fn evidence_tokens(text: &str) -> Tokens {
     // Tailwind CSS supports a CSS requirement. Expand only CV Evidence:
     // CSS alone must not satisfy a Tailwind requirement, and Matched
     // Technologies still require literal mentions in both sources.
-    if tokens.keys.contains(&Key::Technology("Tailwind CSS")) {
-        tokens.keys.insert(Key::Technology("CSS"));
-    }
-    tokens
-}
-
-pub(super) fn requirement_tokens(text: &str) -> Tokens {
-    let mut tokens = meaningful_tokens(text);
     if tokens
         .keys
-        .iter()
-        .any(|key| matches!(key, Key::Word(word) if is_german_requirement_noise(word)))
-        && (super::has_german_wording(text)
-            || text.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
-                let word = word.to_lowercase();
-                matches!(
-                    word.as_str(),
-                    "jahr" | "jahre" | "jahren" | "berufserfahrung"
-                ) || GERMAN_FILLER
-                    .split_whitespace()
-                    .any(|filler| filler == word)
-            }))
+        .contains(&Key::Technology(technologies::TAILWIND_CSS))
     {
-        tokens
-            .keys
-            .retain(|key| !matches!(key, Key::Word(word) if is_german_requirement_noise(word)));
+        tokens.keys.insert(Key::Technology(technologies::CSS));
     }
     tokens
 }
 
-fn is_german_requirement_noise(word: &str) -> bool {
-    word == "relevant" || word.chars().all(|ch| ch.is_ascii_digit())
+pub(super) fn requirement_tokens(text: &str, language: Option<DocumentLanguage>) -> Tokens {
+    let mut tokens = meaningful_tokens(text);
+    if tokens.keys.iter().any(is_german_requirement_noise)
+        && language.map_or_else(
+            || {
+                super::has_german_wording(text)
+                    || text.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+                        let word = word.to_lowercase();
+                        matches!(
+                            word.as_str(),
+                            "jahr"
+                                | "jahre"
+                                | "jahren"
+                                | "berufserfahrung"
+                                | "projekt"
+                                | "projekte"
+                                | "projekten"
+                        ) || GERMAN_FILLER
+                            .split_whitespace()
+                            .any(|filler| filler == word)
+                    })
+            },
+            |language| language == DocumentLanguage::German,
+        )
+    {
+        tokens.keys.retain(|key| !is_german_requirement_noise(key));
+    }
+    tokens
+}
+
+fn is_german_requirement_noise(key: &Key) -> bool {
+    matches!(key, Key::Word(word) if word == "relevant" || word.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 // The alias remains case-insensitive for skills and technology lists.
@@ -288,6 +297,12 @@ impl Vocabulary {
             tokens.keys.extend(keys.iter().map(|key| Key::Concept(key)));
             return;
         }
+        // Treat closed component compounds like the curated Webkomponenten:
+        // the qualifier is not a second requirement (e.g. UIKomponenten).
+        if word.ends_with("komponenten") {
+            tokens.keys.insert(Key::Concept("component"));
+            return;
+        }
         for &(head, concept) in &self.heads {
             let Some(front) = word.strip_suffix(head).filter(|front| !front.is_empty()) else {
                 continue;
@@ -469,10 +484,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_numeric_requirements_use_posting_language_when_known() {
+        for (text, language, number_remains) in [
+            ("2 Projekte", None, false),
+            ("2 React", Some(DocumentLanguage::German), false),
+            ("2 React", Some(DocumentLanguage::English), true),
+            ("2 projects", None, true),
+        ] {
+            assert_eq!(
+                requirement_tokens(text, language)
+                    .keys
+                    .contains(&Key::Word("2".into())),
+                number_remains,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn german_requirement_cleanup_keeps_topics_and_mixed_identifiers() {
         let tokens = requirement_tokens(
             "Erste relevanten passende vergleichbare Umfelder; 2 Jahre; \
              o.ä., o. ä. oder Ähnliches; React, Agile und 2FA",
+            None,
         );
         assert_eq!(
             tokens.keys,
@@ -482,9 +516,9 @@ mod tests {
                 Key::Word("2fa".into()),
             ])
         );
-        assert!(requirement_tokens("2 Jahre").is_empty());
+        assert!(requirement_tokens("2 Jahre", None).is_empty());
         assert_eq!(
-            requirement_tokens("2 relevant years with AE").keys,
+            requirement_tokens("2 relevant years with AE", None).keys,
             ["2", "relevant", "ae"]
                 .map(|word| Key::Word(word.into()))
                 .into()
