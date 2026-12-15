@@ -91,7 +91,7 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
       <h5>Lines from your CV</h5>
       {letter.lines.length ? <ul>{letter.lines.map((line, index) => <li key={index}>
         <span>{line.text}</span>
-        <span className="helper"> From: {line.job ?? 'your Primary CV'}. {line.matched === 'company' ? 'Matches the company description.' : line.requirement ? `Matches: ${line.requirement}.` : ''}</span>
+        <span className="helper"> From: {line.job ?? 'your Primary CV'}. {line.matched === 'company' ? 'Matches the company description.' : line.matched === 'fallback' ? 'Not matched to a posting requirement.' : line.requirement ? `Matches: ${line.requirement}.` : ''}</span>
       </li>)}</ul> : <p className="helper">No CV lines were quoted.</p>}
       {letter.dropped > 0 && <p className="helper">{letter.dropped} further {letter.dropped === 1 ? 'line was' : 'lines were'} left out to keep the letter on one page.</p>}
     </>;

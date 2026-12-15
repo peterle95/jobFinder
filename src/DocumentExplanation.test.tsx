@@ -7,6 +7,7 @@ afterEach(cleanup);
 const company = { name: 'Acme', role: 'Rust Engineer', focus: 'builds payment terminals', source: 'posting', sourceUrl: null };
 const requirementLine = { text: 'Built Rust services for 2M users.', job: 'Senior Engineer, Beta GmbH', matched: 'requirement', requirement: 'Rust systems experience' };
 const companyLine = { text: 'Shipped firmware for payment terminals.', job: 'Engineer, Gamma AG', matched: 'company', requirement: null };
+const fallbackLine = { text: 'Built accessible dashboards for customer teams.', job: 'Frontend Developer - Cedar Works', matched: 'fallback', requirement: null };
 const explanation = (overrides: Record<string, unknown>) => ({ version: 1, generator: 'algorithm', company: null, coverLetter: null, cv: null, truncated: false, ...overrides });
 const letter = (form: string, lines: unknown[], dropped = 0) => ({ form, lines, dropped });
 const panel = () => screen.getByText('What went into this document').closest('details')!;
@@ -36,6 +37,13 @@ test('a company-matched letter lists the company facts and where each CV line ca
   cleanup();
   const { container } = render(<DocumentExplanation kind="cv" explanation={explanation({ company, coverLetter: letter('company_match', [companyLine]) })} />);
   expect(container.textContent).toBe('');
+});
+
+test('fallback lines are marked as not matched to a posting requirement', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({ company, coverLetter: letter('company', [fallbackLine, requirementLine]) })} />);
+  const text = panel().textContent;
+  expect(text).toContain('Built accessible dashboards for customer teams. From: Frontend Developer - Cedar Works. Not matched to a posting requirement.');
+  expect(text).toContain('Built Rust services for 2M users. From: Senior Engineer, Beta GmbH. Matches: Rust systems experience.');
 });
 
 test.each([
