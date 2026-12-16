@@ -7,7 +7,7 @@
     "dev": "tauri dev",
     "dev:web": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
+    "lint": "oxlint src vite.config.ts",
     "build": "npm run tauri -- build --no-bundle && node scripts/print-app-path.mjs",
     "build:web": "npm run typecheck && vite build",
     "test": "vitest run && npm run prototype:check && npm run comments:check",
@@ -28,20 +28,16 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
     "@tauri-apps/cli": "^2.0.0",
     "@testing-library/react": "^16.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.0.0",
-    "eslint": "^10.15.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.14.0",
     "jsdom": "^26.0.0",
+    "oxlint": "^1.98.0",
     "pixelmatch": "^7.2.0",
     "playwright": "^1.63.0",
     "pngjs": "^7.0.0",
     "typescript": "~5.9.0",
-    "typescript-eslint": "^8.72.2",
     "vite": "^7.0.0",
     "vitest": "^3.2.0"
   }
