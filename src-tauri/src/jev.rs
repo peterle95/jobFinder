@@ -3333,7 +3333,6 @@ pub(crate) mod tests {
             "clef streams mislabeled: {streams:?}"
         );
         // A malformed provider body is preserved as raw bytes under the same slot.
-        // Guard held across the awaits below: see the allow on this fn.
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
         let (url, server) = server(vec![200], "{bad".into(), None).await;
