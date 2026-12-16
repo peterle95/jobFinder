@@ -6,7 +6,7 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default defineConfig(
-  { ignores: ['dist/', 'node_modules/', 'src-tauri/', 'test-results/', 'prototypes/', 'scripts/'] },
+  { ignores: ['dist/', 'node_modules/', 'src-tauri/', 'test-results/', 'prototypes/', 'scripts/', '.claude/'] },
   {
     files: ['src/**/*.{ts,tsx}', 'vite.config.ts'],
     extends: [js.configs.recommended, tseslint.configs.recommended],
