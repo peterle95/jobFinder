@@ -1,7 +1,8 @@
 {
   // Correctness rules only. Formatting and style are deliberately not linted.
   // Rule set mirrors the former ESLint recommended presets (js + typescript-eslint)
-  // plus react-hooks; see issue #134 for the parity diff and the one dropped rule.
+  // plus react-hooks; see issue #134 for the parity diff. Dropped vs ESLint:
+  // no-octal (no Oxlint equivalent; octal literals are syntax errors in modules).
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["eslint", "typescript", "react"],
   "env": {
