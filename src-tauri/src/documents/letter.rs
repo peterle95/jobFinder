@@ -78,6 +78,8 @@ pub(super) enum TemplateId {
     Topic(usize),
     EvidenceSubject,
     JobLead,
+    RoleMatchedJobLead,
+    RoleMatchedNeutralLead,
     CompanyMotivation,
     Interview,
     Thanks,
@@ -112,6 +114,8 @@ impl TemplateId {
             Self::Topic(_) => "Finally, my experience fits {}.",
             Self::EvidenceSubject => "I",
             Self::JobLead => "As {} at {} ({}), I",
+            Self::RoleMatchedJobLead => "As {} at {}, among other things I:",
+            Self::RoleMatchedNeutralLead => "Among other things I:",
             Self::CompanyMotivation => "I would like to bring this experience to {}.",
             Self::Interview => {
                 "I would welcome the opportunity to discuss my application in an interview."
@@ -144,6 +148,8 @@ impl TemplateId {
             Self::Topic(_) => "Schließlich passt meine Erfahrung im Bereich {}.",
             Self::EvidenceSubject => "",
             Self::JobLead => "Aus meiner Tätigkeit ({} · {} · {}):",
+            Self::RoleMatchedJobLead => "Als {} bei {} habe ich unter anderem:",
+            Self::RoleMatchedNeutralLead => "Unter anderem:",
             Self::CompanyMotivation => "Diese Erfahrung möchte ich gern bei {} einbringen.",
             Self::Interview => {
                 "Über die Gelegenheit zu einem persönlichen Gespräch freue ich mich."
@@ -232,6 +238,28 @@ impl EvidenceParagraph {
     }
 }
 
+/// The profile block with the company-motivation sentence appended as its
+/// own paragraph. The sentence is shown only when the profile or the
+/// evidence is non-empty, and is separated from a non-empty profile by a
+/// blank line. `render_motivation` runs only when the sentence is shown,
+/// so callers that verify the template (the Scorecard) verify exactly
+/// what is rendered.
+pub(crate) fn motivation_block(
+    profile: &[String],
+    evidence_is_empty: bool,
+    motivation: Option<&Template>,
+    render_motivation: impl FnOnce(&Template) -> String,
+) -> String {
+    let mut block = profile.join("\n");
+    if let Some(template) = motivation.filter(|_| !profile.is_empty() || !evidence_is_empty) {
+        if !block.is_empty() {
+            block.push_str("\n\n");
+        }
+        block.push_str(&render_motivation(template));
+    }
+    block
+}
+
 pub(crate) struct Letter {
     pub(super) header: Vec<Template>,
     pub(super) salutation: Template,
@@ -267,17 +295,12 @@ impl Letter {
                 .collect::<Vec<_>>()
                 .join(" ")
         }
-        let mut motivation = self.profile.join("\n");
-        if let Some(template) = self
-            .motivation
-            .as_ref()
-            .filter(|_| !self.profile.is_empty() || !self.evidence.is_empty())
-        {
-            if !motivation.is_empty() {
-                motivation.push('\n');
-            }
-            motivation.push_str(&template.render());
-        }
+        let mut motivation = motivation_block(
+            &self.profile,
+            self.evidence.is_empty(),
+            self.motivation.as_ref(),
+            Template::render,
+        );
         if let Some(paragraph) = &self.prepared.motivation {
             motivation.clone_from(&paragraph.text);
         }
@@ -312,14 +335,19 @@ impl Letter {
                 Slot::Description(focus) => {
                     // Retain the old display's meaning, without selecting a
                     // quote just because it resembles the Company Description.
+                    // Role-matched lines are not requirement evidence, so they
+                    // cannot make the letter a company match either.
                     let phrase = meaningful_tokens(focus);
-                    form = if lines.iter().any(|line| {
-                        meaningful_tokens(&line.text)
-                            .keys
-                            .intersection(&phrase.keys)
-                            .count()
-                            >= COMPANY_MATCH_TOKENS
-                    }) {
+                    form = if lines
+                        .iter()
+                        .filter(|line| line.matched == MatchedKind::Requirement)
+                        .any(|line| {
+                            meaningful_tokens(&line.text)
+                                .keys
+                                .intersection(&phrase.keys)
+                                .count()
+                                >= COMPANY_MATCH_TOKENS
+                        }) {
                         "company_match"
                     } else {
                         "company"
@@ -416,7 +444,7 @@ pub(super) fn compose(
             ..template(MostRecentJob, role.slots().into())
         });
     }
-    if let Some(degree) = facts::highest_completed_degree(cv, german) {
+    if let Some(degree) = facts::highest_completed_degree(cv, german, request.letter_date) {
         opening.push(Template {
             support: Some(degree.status_line.into()),
             ..template(
@@ -437,7 +465,7 @@ pub(super) fn compose(
     signature.extend(name.map(cv_name));
     signature.push(template(Enclosure, vec![]));
     let profile = profile(cv);
-    let evidence = select_evidence(cv, requirements, matcher, &profile, language);
+    let evidence = select_evidence(cv, requirements, matcher, &profile, language, role);
     let mut closing = vec![template(Interview, vec![])];
     if !german {
         closing.push(template(Thanks, vec![]));
@@ -574,7 +602,7 @@ fn profile(cv: &Cv) -> Vec<String> {
             Some(
                 lines[start..=end]
                     .iter()
-                    .map(|line| line.markdown().to_owned())
+                    .map(|line| line.markdown().trim_end().to_owned())
                     .collect(),
             )
         })
@@ -587,6 +615,7 @@ fn select_evidence(
     matcher: &Matcher,
     profile: &[String],
     language: DocumentLanguage,
+    role: Option<&str>,
 ) -> Vec<EvidenceParagraph> {
     struct Candidate<'a> {
         job: Option<String>,
@@ -634,7 +663,7 @@ fn select_evidence(
             break;
         }
     }
-    selected
+    let paragraphs: Vec<_> = selected
         .into_iter()
         .enumerate()
         .map(|(index, (requirement, mut lines, candidates))| {
@@ -691,11 +720,126 @@ fn select_evidence(
                     .map(|line| LetterLine {
                         job: line.job.clone(),
                         text: line.text.into(),
-                        matched: "requirement",
+                        matched: MatchedKind::Requirement,
                         requirement: Some(requirement.title.clone()),
                     })
                     .collect(),
             }
         })
-        .collect()
+        .collect();
+    if paragraphs.is_empty() {
+        return role_matched_lines(cv, language, role, matcher)
+            .into_iter()
+            .collect();
+    }
+    paragraphs
+}
+
+/// When no requirement has evidence, quote the first two bullets from
+/// `letter_bullets(cv)` of the Experience entry whose title best matches
+/// the posting role, scored by IDF-weighted overlap of meaningful title
+/// tokens (ties keep CV order). Without a title match the most recent
+/// entry supplies them, ranked by `facts::entry_recency` (a current or
+/// open-ended period first, then the latest period end; ties and entries
+/// without a period keep CV order). Selection is strict: entries are
+/// grouped over all Experience bullets with no profile pre-filter, so a
+/// first bullet that duplicates a profile line is still quoted, and only
+/// an entry with fewer than two bullets quotes fewer. `facts::most_recent_job`
+/// is not reused here: it is deliberately strict about closed periods and
+/// returns nothing for the common current-job CV, while this choice only
+/// selects bullets and claims nothing. These lines are verbatim but are
+/// not requirement evidence: `MatchedKind::Fallback` (serialized
+/// `"fallback"`) with no requirement, so they never count towards
+/// coverage.
+fn role_matched_lines(
+    cv: &Cv,
+    language: DocumentLanguage,
+    role: Option<&str>,
+    matcher: &Matcher,
+) -> Option<EvidenceParagraph> {
+    struct RoleMatchedCandidate<'a> {
+        entry: &'a Entry,
+        job: Option<String>,
+        lines: Vec<LetterLine>,
+    }
+    let mut candidates: Vec<RoleMatchedCandidate<'_>> = Vec::new();
+    for (job, text, entry) in letter_bullets(cv) {
+        let Some(entry) = entry else { continue };
+        let index = match candidates.iter().position(|c| std::ptr::eq(c.entry, entry)) {
+            Some(index) => index,
+            None => {
+                candidates.push(RoleMatchedCandidate {
+                    entry,
+                    job,
+                    lines: Vec::new(),
+                });
+                candidates.len() - 1
+            }
+        };
+        let job = candidates[index].job.clone();
+        candidates[index].lines.push(LetterLine {
+            job,
+            text: text.into(),
+            matched: MatchedKind::Fallback,
+            requirement: None,
+        });
+    }
+    let role_tokens = role
+        .map(meaningful_tokens)
+        .filter(|tokens| !tokens.is_empty());
+    let mut best: Option<(usize, f32)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(role_tokens) = &role_tokens else {
+            break;
+        };
+        let title = facts::role(candidate.entry)
+            .map(|role| role.title)
+            .unwrap_or_else(|| {
+                candidate
+                    .entry
+                    .heading
+                    .as_ref()
+                    .and_then(Line::text)
+                    .unwrap_or_default()
+            });
+        let mut score = 0.0f32;
+        for key in meaningful_tokens(title)
+            .keys
+            .intersection(&role_tokens.keys)
+        {
+            score += matcher.weight(key);
+        }
+        if score > 0.0 && best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((index, score));
+        }
+    }
+    let winner = match best {
+        Some((index, _)) => index,
+        None => {
+            let german = language == DocumentLanguage::German;
+            let mut winner = 0;
+            let mut winner_rank: Option<(bool, u16, u8)> = None;
+            for (index, candidate) in candidates.iter().enumerate() {
+                let Some(rank) = facts::entry_recency(candidate.entry, german) else {
+                    continue;
+                };
+                if winner_rank.is_none_or(|rank_best| rank > rank_best) {
+                    winner = index;
+                    winner_rank = Some(rank);
+                }
+            }
+            winner
+        }
+    };
+    let mut candidate = candidates.into_iter().nth(winner)?;
+    candidate.lines.truncate(2);
+    let lead = facts::parsed_role(candidate.entry, language == DocumentLanguage::German)
+        .map(|role| role.slots())
+        .map(|slots| template(language, TemplateId::RoleMatchedJobLead, slots))
+        .unwrap_or_else(|| template(language, TemplateId::RoleMatchedNeutralLead, []));
+    Some(EvidenceParagraph {
+        topic: None,
+        lead,
+        lines: candidate.lines,
+    })
 }

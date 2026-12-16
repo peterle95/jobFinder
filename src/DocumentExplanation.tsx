@@ -1,8 +1,14 @@
 // "What went into this document" (plan section 2.5): the document_explanation
 // a generation Run recorded. Anything missing or malformed shows nothing.
 type Company = { name: string | null; role: string | null; focus: string | null; source: string | null; sourceUrl: string | null };
-type LetterLine = { text: string; job: string | null; matched: string; requirement: string | null };
-type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; warnings: string[] };
+// How a quoted CV line was selected, as recorded by current Runs. Legacy
+// stored explanations may carry other values (such as 'company'); those
+// are handled leniently in parseCoverLetter and never count as
+// requirement-matched (only exact 'requirement' does).
+type MatchedKind = 'requirement' | 'fallback';
+type LetterLine = { text: string; job: string | null; matched: MatchedKind; companyMatched: boolean; requirement: string | null };
+type PreparedParagraph = { title: string; slot: string };
+type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; preparedParagraphs: PreparedParagraph[]; warnings: string[] };
 type Requirement = { title: string; status: string; evidence: { job: string | null; text: string }[] };
 type Explanation = { generator: 'algorithm' | 'opencode'; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
 
@@ -23,11 +29,18 @@ function parseCoverLetter(value: unknown): CoverLetter | null {
   const fields = record(value);
   if (!fields || typeof fields.form !== 'string' || typeof fields.dropped !== 'number') return null;
   const lines = list(fields.lines, line => typeof line.text === 'string' && typeof line.matched === 'string'
-    ? { text: line.text, job: optionalText(line.job), matched: line.matched, requirement: optionalText(line.requirement) } : null);
+    ? { text: line.text, job: optionalText(line.job), matched: line.matched === 'requirement' ? 'requirement' as const : 'fallback' as const, companyMatched: line.matched === 'company', requirement: optionalText(line.requirement) } : null);
   // Recorded since documents.algorithm.v3; older Runs and malformed values show none.
   const technologies = Array.isArray(fields.technologies) && fields.technologies.every(name => typeof name === 'string' && name) ? fields.technologies as string[] : [];
+  // Recorded since documents.algorithm.v4 and omitted when empty; older Runs
+  // have no field and malformed entries count as none used.
+  const preparedParagraphs = Array.isArray(fields.preparedParagraphs) ? fields.preparedParagraphs.flatMap(entry => {
+    const paragraph = record(entry);
+    return paragraph && typeof paragraph.title === 'string' && typeof paragraph.slot === 'string'
+      ? [{ title: paragraph.title, slot: paragraph.slot }] : [];
+  }) : [];
   const warnings = Array.isArray(fields.warnings) ? fields.warnings.filter((warning): warning is string => typeof warning === 'string') : [];
-  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies, warnings };
+  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies, preparedParagraphs, warnings };
 }
 
 function parseCv(value: unknown): Explanation['cv'] {
@@ -91,7 +104,7 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
       <h5>Lines from your CV</h5>
       {letter.lines.length ? <ul>{letter.lines.map((line, index) => <li key={index}>
         <span>{line.text}</span>
-        <span className="helper"> From: {line.job ?? 'your Primary CV'}. {line.matched === 'company' ? 'Matches the company description.' : line.requirement ? `Matches: ${line.requirement}.` : ''}</span>
+        <span className="helper"> From: {line.job ?? 'your Primary CV'}. {line.companyMatched ? 'Matches the company description.' : line.matched === 'fallback' ? 'Not matched to a posting requirement.' : line.requirement ? `Matches: ${line.requirement}.` : ''}</span>
       </li>)}</ul> : <p className="helper">No CV lines were quoted.</p>}
       {letter.dropped > 0 && <p className="helper">{letter.dropped} further {letter.dropped === 1 ? 'line was' : 'lines were'} left out to keep the letter on one page.</p>}
     </>;
@@ -106,9 +119,15 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
       {parsed.truncated && <p className="helper">Some CV lines were left out of this explanation to keep it small.</p>}
     </>;
   } else return null;
+  // Fallback lines are CV lines but not requirement evidence, so they do not
+  // suppress the hint; the wording only claims that nothing matched.
+  const showPreparedHint = parsed.generator === 'algorithm' && kind === 'cover_letter' && parsed.coverLetter !== null
+    && parsed.coverLetter.lines.filter(line => line.matched === 'requirement').length === 0
+    && parsed.coverLetter.preparedParagraphs.length === 0;
   return <>
     {parsed.generator === 'algorithm' && kind === 'cover_letter' && parsed.coverLetter?.warnings.map((warning, index) =>
       <p className="helper" role="status" key={index}>{warning}</p>)}
+    {showPreparedHint && <p className="helper">No CV lines matched the posting requirements, so this letter is short. You can lengthen a built-in cover letter with Prepared Paragraphs: set them up in Settings under Prepared Paragraphs (optional).</p>}
     <details className="document-explanation"><summary>What went into this document</summary>{body}</details>
   </>;
 }

@@ -1,8 +1,8 @@
 //! Example Set checks at the compose seam. Labels never come from the generator.
 use super::{
     compose,
-    letter::{Slot, Template},
-    resolve, technologies, text_language, CvSource, DocumentLanguage, Output, Request,
+    letter::{motivation_block, Slot, Template},
+    resolve, technologies, text_language, CvSource, DocumentLanguage, MatchedKind, Output, Request,
     LETTER_TEST_DATE,
 };
 use crate::setup;
@@ -237,6 +237,13 @@ fn run(pair: Pair) {
                     Some((cv_text, letter)) => {
                         score_cv(pair.cv, cv_text, pair.lang, &cv, &labels, &mut fail);
                         if let Some(letter) = letter {
+                            for line in letter.lines() {
+                                if line != line.trim_end() {
+                                    harness_errors.push(format!(
+                                        "{run}: rendered letter line ends with whitespace: {line:?}"
+                                    ));
+                                }
+                            }
                             score_letter(
                                 letter, &pair, &posting, &cv, &labels, prepared, full, &output,
                                 &mut fail,
@@ -964,7 +971,10 @@ fn score_sources(
                     format!("CV line quoted more than once: {:?}", line.text),
                 ));
             }
-            requirement_quotes.insert(plain(&line.text));
+            // Role-matched lines quote the CV but are not requirement evidence.
+            if line.matched == MatchedKind::Requirement {
+                requirement_quotes.insert(plain(&line.text));
+            }
             lines.push(line.text.strip_suffix('.').unwrap_or(&line.text));
         }
         if pair.lang == "de" && !lines.is_empty() {
@@ -1002,14 +1012,16 @@ fn score_sources(
         }
         blocks.push(words.join(" "));
     }
-    let mut profile = parts.profile.clone();
-    if let Some(motivation) = &parts.motivation {
-        profile.push(verify_template(motivation));
-    }
+    let profile = motivation_block(
+        &parts.profile,
+        parts.evidence.is_empty(),
+        parts.motivation.as_ref(),
+        |template| verify_template(template),
+    );
     if let Some(paragraph) = &parts.prepared.motivation {
         blocks.push(paragraph.text.clone());
     } else if !profile.is_empty() {
-        blocks.push(profile.join("\n"));
+        blocks.push(profile);
     }
     if let Some(paragraph) = &parts.prepared.closing {
         blocks.push(paragraph.text.clone());
@@ -1027,7 +1039,10 @@ fn score_sources(
         fail(check, detail);
     }
     for line in &parts.profile {
-        if !source_lines.contains(line.as_str()) {
+        if !source_lines
+            .iter()
+            .any(|source| source.trim_end() == line.as_str())
+        {
             fail(
                 LETTER_SOURCES,
                 format!("Profile line not in the CV: {line:?}"),

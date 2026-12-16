@@ -3975,13 +3975,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
         ("endpoint", "local"),
         ("model", "jobfinder.algorithm"),
         ("effort", "deterministic"),
-        ("promptVersion", "documents.algorithm.v5"),
+        ("promptVersion", "documents.algorithm.v6"),
         ("contractVersion", "jobfinder.run.v1"),
     ] {
         assert_eq!(run[field], expected, "{field}");
     }
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
-    assert_eq!(prompt["version"], "documents.algorithm.v5");
+    assert_eq!(prompt["version"], "documents.algorithm.v6");
     assert_eq!(prompt["origin"], "evaluation");
     assert_eq!(prompt["shortForm"], false);
     for document in documents.as_array().unwrap() {
@@ -4045,12 +4045,12 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
     assert_eq!(failed["provider"], "local");
-    assert_eq!(failed["promptVersion"], "documents.algorithm.v5");
+    assert_eq!(failed["promptVersion"], "documents.algorithm.v6");
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v5", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
+        json!({"version": "documents.algorithm.v6", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
             "documentLanguage": "english", "requestedLanguage": null, "postingLanguage": null,
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
@@ -4317,5 +4317,5 @@ fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
     let run = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(documents[0]["generationRunId"], run["id"]);
     assert_eq!(run["provider"], "local");
-    assert_eq!(run["promptVersion"], "documents.algorithm.v5");
+    assert_eq!(run["promptVersion"], "documents.algorithm.v6");
 }

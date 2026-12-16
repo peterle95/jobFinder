@@ -1,11 +1,17 @@
-//! Only parse explicit associations; leave unfamiliar entries alone.
+//! Facts come only from explicit associations in the CV, plus two bounded
+//! best-effort inferences that use the CV's own lines: `entry_recency`
+//! ranks Experience entries only to choose which bullets to quote (it
+//! claims nothing in the letter), and a closed past Education period can
+//! prove a completed degree. Unfamiliar entries are otherwise left alone.
+use chrono::Datelike;
+
 use super::{cv_slot, Cv, Entry, Line, SectionKind, Slot};
 use crate::documents::Content;
 
 const RANGE: &[&str] = &[" - ", " – ", " — ", "–", "—", " to "];
 
 pub(super) struct Role<'a> {
-    title: &'a str,
+    pub(super) title: &'a str,
     employer: &'a str,
     heading: &'a str,
 }
@@ -19,7 +25,7 @@ impl Role<'_> {
     }
 }
 
-fn role(entry: &Entry) -> Option<Role<'_>> {
+pub(super) fn role(entry: &Entry) -> Option<Role<'_>> {
     let heading = entry.heading.as_ref()?;
     let (title, employer) = association(heading.text()?, &[" - ", " – ", " — ", " at "])?;
     Some(Role {
@@ -83,7 +89,7 @@ fn experience_entries(cv: &Cv) -> impl Iterator<Item = &Entry> {
         .flatten()
 }
 
-fn parsed_role<'a>(entry: &'a Entry, german: bool) -> Option<Role<'a>> {
+pub(super) fn parsed_role<'a>(entry: &'a Entry, german: bool) -> Option<Role<'a>> {
     if german && entry.unparsed_german {
         None
     } else {
@@ -177,6 +183,29 @@ pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)>
     })?;
     let (_, role, period_line) = candidates.into_iter().nth(winner)?;
     Some((role?, period_line))
+}
+
+/// Best-effort recency rank used only to choose role-matched bullets: a
+/// current or open-ended period outranks any ended one, otherwise the
+/// period end orders entries (a year-only end counts as that year's
+/// start). Entries without a recognisable period have no rank; the
+/// caller then keeps CV order. This makes no claim in the letter: it
+/// only picks which Experience entry supplies the quoted bullets.
+pub(super) fn entry_recency(entry: &Entry, german: bool) -> Option<(bool, u16, u8)> {
+    for line in metadata(entry) {
+        let Some(text) = line.text() else { continue };
+        let text = emphasized(text);
+        if is_current(text, german) {
+            return Some((true, u16::MAX, u8::MAX));
+        }
+        if let Some((_, end)) = period_bounds(text, german) {
+            return Some(match end {
+                None => (true, u16::MAX, u8::MAX),
+                Some(date) => (false, date.year, date.month.unwrap_or(0)),
+            });
+        }
+    }
+    None
 }
 
 fn emphasized(text: &str) -> &str {
@@ -308,9 +337,83 @@ impl Degree<'_> {
     }
 }
 
-// Accept a comma-delimited statement or a Markdown entry with a dedicated
-// status line. A date alone isn't a completion marker.
-pub(super) fn highest_completed_degree(cv: &Cv, german: bool) -> Option<Degree<'_>> {
+fn normalized_status(text: &str) -> String {
+    let lower = text.trim().to_lowercase();
+    lower.split('.').next().unwrap_or("").trim().to_owned()
+}
+
+fn is_in_progress_status(status: &str, german: bool) -> bool {
+    matches!(status, "in progress" | "ongoing" | "not completed")
+        || status.starts_with("expected ")
+        || (german && matches!(status, "laufend" | "nicht abgeschlossen"))
+        || (german && status.starts_with("voraussichtlich "))
+}
+
+/// Whole-word scan used only for heading entries: a marker anywhere in the
+/// entry's metadata blocks inference, even when it is not the whole status.
+fn has_in_progress_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|character: char| !character.is_alphabetic())
+        .filter(|token| !token.is_empty())
+        .collect();
+    const SINGLE: &[&str] = &[
+        "laufend",
+        "derzeit",
+        "voraussichtlich",
+        "expected",
+        "ongoing",
+        "present",
+        "heute",
+    ];
+    tokens.iter().any(|token| SINGLE.contains(token))
+        || tokens.windows(2).any(|pair| {
+            (pair[0] == "in" && pair[1] == "progress")
+                || (pair[0] == "not" && pair[1] == "completed")
+                || (pair[0] == "nicht" && pair[1] == "abgeschlossen")
+        })
+}
+
+fn has_completion_marker(status: &str, german: bool) -> bool {
+    let markers: &[&str] = if german {
+        &["abschluss", "abgeschlossen"]
+    } else {
+        &["completed", "awarded", "graduated"]
+    };
+    markers.iter().any(|marker| {
+        status == *marker
+            || status
+                .strip_prefix(marker)
+                .and_then(|rest| rest.strip_prefix(if german { " " } else { " in " }))
+                .and_then(date)
+                .is_some()
+    })
+}
+
+// Accept a comma-delimited statement or a Markdown entry. Comma and plain
+// lines keep the explicit-marker rule unchanged: a bare year there (for
+// example a status segment of just "2023") is not a completion marker and
+// never triggers inference. A heading entry instead scans its following
+// metadata lines (the Text lines before the next heading or bullet, as
+// `metadata` does for Experience entries), in this order: an explicit
+// completion marker wins even when an in-progress marker token appears in
+// another metadata line; otherwise in-progress markers block inference;
+// otherwise a single closed period whose end is unambiguously before the
+// letter date qualifies by inference. "Unambiguously before" uses
+// `Date::ordering`, so a year-only end in the letter's own year (ordering
+// unknown) does not count. Only proven degrees (explicit marker or
+// inference-eligible period, with an institution to name) enter the
+// ranking, from heading entries just as from comma lines, so an unproven
+// entry never suppresses a proven lower degree.
+pub(super) fn highest_completed_degree(
+    cv: &Cv,
+    german: bool,
+    letter_date: chrono::NaiveDate,
+) -> Option<Degree<'_>> {
+    let letter_date = Date {
+        year: u16::try_from(letter_date.year()).unwrap_or_default(),
+        month: Some(letter_date.month() as u8),
+    };
     let mut candidates = Vec::new();
     for section in cv
         .sections
@@ -323,6 +426,10 @@ pub(super) fn highest_completed_degree(cv: &Cv, german: bool) -> Option<Degree<'
         for (index, line) in lines.iter().enumerate() {
             let Some(text) = line.text() else { continue };
             let text = emphasized(text);
+            let mut heading_complete = false;
+            let mut heading_explicit = false;
+            let mut heading_in_progress = false;
+            let mut heading_support = None;
             let (degree, institution, status, status_line) =
                 if let Some((degree, rest)) = text.split_once(',') {
                     let (institution, status) = rest.split_once(',').unwrap_or(("", ""));
@@ -330,7 +437,47 @@ pub(super) fn highest_completed_degree(cv: &Cv, german: bool) -> Option<Degree<'
                 } else if let Line::Heading(..) = line {
                     let (degree, institution) =
                         association(text, &[" - ", " – ", " — ", " at "]).unwrap_or((text, ""));
-                    let detail = lines[index + 1..].iter().find(|line| line.text().is_some());
+                    let metadata: Vec<&Line> = lines[index + 1..]
+                        .iter()
+                        .take_while(|next| !matches!(next, Line::Heading(..) | Line::Bullet(..)))
+                        .filter(|next| matches!(next, Line::Text(_)))
+                        .collect();
+                    // Explicit completion is checked first: it wins even
+                    // when a stray in-progress marker token appears in
+                    // another metadata line. Markers block only inference.
+                    if let Some(detail) = metadata.iter().find(|next| {
+                        has_completion_marker(
+                            &normalized_status(emphasized(next.text().unwrap_or(""))),
+                            german,
+                        )
+                    }) {
+                        heading_complete = true;
+                        heading_explicit = true;
+                        heading_support = Some(detail.markdown());
+                    }
+                    heading_in_progress = has_in_progress_marker(text)
+                        || metadata.iter().any(|next| {
+                            let next_text = emphasized(next.text().unwrap_or(""));
+                            has_in_progress_marker(next_text)
+                                || is_in_progress_status(&normalized_status(next_text), german)
+                        });
+                    if !heading_explicit && !heading_in_progress {
+                        let mut periods = metadata.iter().filter_map(|next| {
+                            let (start, end) =
+                                period_bounds(emphasized(next.text().unwrap_or("")), german)?;
+                            Some((start, end, next.markdown()))
+                        });
+                        if let Some((start, Some(end), period_line)) = periods.next() {
+                            if periods.next().is_none()
+                                && end.ordering(letter_date) == Some(std::cmp::Ordering::Less)
+                                && start.ordering(end) != Some(std::cmp::Ordering::Greater)
+                            {
+                                heading_complete = true;
+                                heading_support = Some(period_line);
+                            }
+                        }
+                    }
+                    let detail = metadata.first().copied();
                     match detail {
                         Some(detail @ Line::Text(status)) => (
                             degree,
@@ -352,49 +499,41 @@ pub(super) fn highest_completed_degree(cv: &Cv, german: bool) -> Option<Degree<'
                 "BSc" | "B.Sc." | "BA" | "B.A." | "BEng" | "Bachelor" | "Bachelor's" => (1, false),
                 _ => continue,
             };
-            let status = status.trim().to_ascii_lowercase();
-            let status = status.split('.').next().map_or("", str::trim);
-            if matches!(status, "in progress" | "ongoing" | "not completed")
-                || status.starts_with("expected ")
-                || (german && matches!(status, "laufend" | "nicht abgeschlossen"))
-                || (german && status.starts_with("voraussichtlich "))
-            {
+            let is_heading = matches!(line, Line::Heading(..)) && !text.contains(',');
+            let status = normalized_status(status);
+            let explicit =
+                heading_explicit || (!is_heading && has_completion_marker(&status, german));
+            if !explicit && (heading_in_progress || is_in_progress_status(&status, german)) {
                 continue;
             }
-            let markers: &[&str] = if german {
-                &["abschluss", "abgeschlossen"]
+            let complete = if is_heading {
+                heading_complete
             } else {
-                &["completed", "awarded", "graduated"]
+                explicit
             };
-            let complete = markers.iter().any(|marker| {
-                status == *marker
-                    || status
-                        .strip_prefix(marker)
-                        .and_then(|rest| rest.strip_prefix(if german { " " } else { " in " }))
-                        .and_then(date)
-                        .is_some()
-            });
-            candidates.push((
-                rank,
-                (complete && institution.chars().any(char::is_alphabetic)).then_some(Degree {
-                    name: degree,
-                    institution,
-                    line: line.markdown(),
-                    status_line,
-                    uses_an,
-                }),
-            ));
+            // Only proven degrees enter the ranking, so an unproven entry
+            // (future or open period, no marker) never suppresses a proven
+            // lower degree.
+            if complete && institution.chars().any(char::is_alphabetic) {
+                candidates.push((
+                    rank,
+                    Degree {
+                        name: degree,
+                        institution,
+                        line: line.markdown(),
+                        status_line: heading_support.unwrap_or(status_line),
+                        uses_an,
+                    },
+                ));
+            }
         }
     }
     let highest = candidates.iter().map(|(rank, _)| *rank).max()?;
     let mut highest = candidates.into_iter().filter(|(rank, _)| *rank == highest);
     let (_, first) = highest.next()?;
-    let first = first?;
     highest
         .all(|(_, candidate)| {
-            candidate.is_some_and(|candidate| {
-                (candidate.name, candidate.institution) == (first.name, first.institution)
-            })
+            (candidate.name, candidate.institution) == (first.name, first.institution)
         })
         .then_some(first)
 }
@@ -424,6 +563,205 @@ mod tests {
 
     fn en_cv(body: &str) -> String {
         format!("# Alex Example\n\n## Experience\n\n{body}")
+    }
+
+    fn completed_degree(
+        text: &str,
+        german: bool,
+        letter_date: chrono::NaiveDate,
+    ) -> Option<(String, String, String)> {
+        let cv = parse_cv(
+            text,
+            if german {
+                DocumentLanguage::German
+            } else {
+                DocumentLanguage::English
+            },
+        );
+        let degree = highest_completed_degree(&cv, german, letter_date)?;
+        let [name, institution] = degree.slots();
+        let value = |slot: Slot| match slot {
+            Slot::Cv { value, .. } => value,
+            _ => panic!("expected a CV slot"),
+        };
+        Some((
+            value(name),
+            value(institution),
+            degree.status_line.to_owned(),
+        ))
+    }
+
+    fn letter_day(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn english_degree_entry_with_past_period_is_completed() {
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### Bachelor of Science in Economics - Pine University\n\
+            Sept. 2014 - Apr. 2020\n";
+        assert_eq!(
+            completed_degree(cv, false, letter_day(2026, 11, 21)),
+            Some((
+                "Bachelor of Science in Economics".to_owned(),
+                "Pine University".to_owned(),
+                "Sept. 2014 - Apr. 2020".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn unproven_higher_degree_does_not_suppress_proven_lower_degree() {
+        let letter = letter_day(2026, 11, 21);
+        let expected = Some((
+            "Bachelor of Science in Economics".to_owned(),
+            "Pine University".to_owned(),
+            "Sept. 2014 - Apr. 2020".to_owned(),
+        ));
+        for master_period in ["Sept. 2024 - Apr. 2028", "Sept. 2024 - present"] {
+            let cv = format!(
+                "# Nora Linden\n\n## Education\n\n\
+                 ### Master of Science in Economics - Oak University\n\
+                 {master_period}\n\n\
+                 ### Bachelor of Science in Economics - Pine University\n\
+                 Sept. 2014 - Apr. 2020\n"
+            );
+            assert_eq!(
+                completed_degree(&cv, false, letter),
+                expected,
+                "{master_period}"
+            );
+        }
+        // When both are proven, the higher degree still wins.
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### Master of Science in Economics - Oak University\n\
+            Sept. 2020 - Apr. 2024\n\n\
+            ### Bachelor of Science in Economics - Pine University\n\
+            Sept. 2014 - Apr. 2020\n";
+        assert_eq!(
+            completed_degree(cv, false, letter),
+            Some((
+                "Master of Science in Economics".to_owned(),
+                "Oak University".to_owned(),
+                "Sept. 2020 - Apr. 2024".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn explicit_completion_beats_stray_in_progress_marker() {
+        let letter = letter_day(2026, 11, 21);
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### BSc Computing - Pine College\n\
+            **Completed in 2020**\n\
+            Present responsibilities include mentoring.\n";
+        assert_eq!(
+            completed_degree(cv, false, letter),
+            Some((
+                "BSc Computing".to_owned(),
+                "Pine College".to_owned(),
+                "**Completed in 2020**".to_owned(),
+            ))
+        );
+        // Inference (no explicit completion) is still blocked by a marker.
+        let inferred = "# Nora Linden\n\n## Education\n\n\
+            ### BSc Computing - Pine College\n\
+            Sept. 2014 - Apr. 2020\n\
+            Expected 2020\n";
+        assert_eq!(completed_degree(inferred, false, letter), None);
+        // German: an explicit completion wins over a stray "derzeit" token.
+        let german = "# Nora Linden\n\n## Ausbildung\n\n\
+            ### BSc Informatik – Pine College\n\
+            **Abgeschlossen 2020**\n\
+            Derzeit betreut sie Kunden.\n";
+        assert_eq!(
+            completed_degree(german, true, letter),
+            Some((
+                "BSc Informatik".to_owned(),
+                "Pine College".to_owned(),
+                "**Abgeschlossen 2020**".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn german_degree_entry_with_past_period_is_completed() {
+        let cv = "# Nora Linden\n\n## Ausbildung\n\n\
+            ### Bachelor in Informatik – Pine College\n\
+            Sept. 2014 – Apr. 2020\n";
+        assert_eq!(
+            completed_degree(cv, true, letter_day(2026, 11, 21)),
+            Some((
+                "Bachelor in Informatik".to_owned(),
+                "Pine College".to_owned(),
+                "Sept. 2014 – Apr. 2020".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn english_degree_entry_with_explicit_status_is_completed() {
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### BSc Computing - Pine College\n\
+            **Completed in 2020**\n";
+        assert_eq!(
+            completed_degree(cv, false, letter_day(2026, 11, 21)),
+            Some((
+                "BSc Computing".to_owned(),
+                "Pine College".to_owned(),
+                "**Completed in 2020**".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn english_degree_entry_with_past_year_only_period_is_completed() {
+        let cv = "# Nora Linden\n\n## Education\n\n\
+            ### Bachelor of Science in Economics - Pine University\n\
+            2014 - 2020\n";
+        assert_eq!(
+            completed_degree(cv, false, letter_day(2026, 11, 21)),
+            Some((
+                "Bachelor of Science in Economics".to_owned(),
+                "Pine University".to_owned(),
+                "2014 - 2020".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn degree_entry_needs_unambiguous_past_closed_period_without_markers() {
+        let letter = letter_day(2026, 11, 21);
+        for period in [
+            "Sept. 2024 - Apr. 2028",
+            "Sept. 2022 - present",
+            "2018 - 2026",
+        ] {
+            let cv = format!(
+                "# Nora Linden\n\n## Education\n\n\
+                 ### Bachelor of Science in Economics - Pine University\n\
+                 {period}\n"
+            );
+            assert_eq!(completed_degree(&cv, false, letter), None, "{period}");
+        }
+        let marked = "# Nora Linden\n\n## Education\n\n\
+            ### Bachelor of Science in Economics - Pine University\n\
+            Sept. 2014 - Apr. 2020\n\
+            Expected 2020\n";
+        assert_eq!(completed_degree(marked, false, letter), None);
+        let german_marked = "# Nora Linden\n\n## Ausbildung\n\n\
+            ### Master in Informatik – Oak University\n\
+            2020 – 2024\n\
+            laufend\n";
+        assert_eq!(completed_degree(german_marked, true, letter), None);
+        // Comma lines keep the explicit-marker rule: a bare year is not one.
+        let bare_year = "# Nora Linden\n\n## Education\n\n\
+            BSc in Computing, Pine College, 2023.\n";
+        assert_eq!(completed_degree(bare_year, false, letter), None);
+        let non_degree = "# Nora Linden\n\n## Education\n\n\
+            ### Coding Bootcamp - Pine College\n\
+            2020 - 2024\n";
+        assert_eq!(completed_degree(non_degree, false, letter), None);
     }
 
     #[test]
