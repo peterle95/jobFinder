@@ -125,6 +125,8 @@ struct Produced {
 
 /// Run the chosen generator on captured inputs, settle cancellation and cleanup,
 /// then return exactly the requested documents.
+// Eight distinct execution inputs; bundling them would churn every caller for no behavior gain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     config: &Config,
     generator: Generator,

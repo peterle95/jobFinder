@@ -1404,6 +1404,8 @@ impl Cv {
 // Provenance
 // ---------------------------------------------------------------------------
 
+// Eight distinct prompt inputs; bundling them would churn every caller for no behavior gain.
+#[allow(clippy::too_many_arguments)]
 fn build_prompt(
     request: &Request<'_>,
     path: &str,

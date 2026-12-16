@@ -963,6 +963,8 @@ mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-wide engine env; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn start_evaluation_accepts_a_validated_report_and_freezes_snapshots() {
         let _environment = engine_env();
         let Ok(admin_url) = std::env::var("JOBFINDER_TEST_DATABASE_URL") else {

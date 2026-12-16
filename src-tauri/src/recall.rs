@@ -547,7 +547,7 @@ async fn live() {
         };
         println!("CASE r{i} expected={expected} actual={actual} origin={origin}");
         if actual != expected
-            || ((i < 9 || i >= 13) && origin != "remembered")
+            || (!(9..13).contains(&i) && origin != "remembered")
             || (i == 12 && origin != "career")
         {
             failed.push(i);

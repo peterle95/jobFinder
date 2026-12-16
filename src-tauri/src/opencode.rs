@@ -691,7 +691,7 @@ impl ContractState {
 }
 
 fn valid_documents(documents: &[GeneratedDocumentOutput]) -> bool {
-    documents.len() >= 1
+    !documents.is_empty()
         && documents.len() <= 2
         && documents.iter().all(|document| {
             matches!(document.kind.as_str(), "cv" | "cover_letter")
@@ -2227,7 +2227,7 @@ mod tests {
         let mut complete = start.clone();
         complete.extend(text_event(documents_payload().to_string()));
         for output in [
-            fixture_output(&[start.clone()], &[], Some(0), false),
+            fixture_output(std::slice::from_ref(&start), &[], Some(0), false),
             fixture_output(&[complete.clone()], &[], Some(1), false),
             fixture_output(&[complete.clone()], &[], Some(0), true),
         ] {
@@ -2297,7 +2297,7 @@ mod tests {
         );
 
         let valid = run_events(&[transport_payload(CONTRACT_VERSION).to_string()]);
-        let failed = fixture_output(&[valid.clone()], &[], Some(9), false);
+        let failed = fixture_output(std::slice::from_ref(&valid), &[], Some(9), false);
         assert_eq!(
             (failed.outcome, failed.exit_code),
             ("process_failed", Some(9))

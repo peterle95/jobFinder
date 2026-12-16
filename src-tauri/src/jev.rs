@@ -958,6 +958,8 @@ where
     .await
 }
 
+// Eight distinct transport/evaluation inputs; bundling would churn every caller for no behavior gain.
+#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_with_transport<F>(
     transport: &Transport,
     posting: &str,
@@ -995,10 +997,10 @@ where
         let mut model = "not_called".to_string();
         if !requirements.is_empty() {
             let response = match decide_batched(
-                &client,
+                client,
                 &transport.provider,
-                &endpoint,
-                &key,
+                endpoint,
+                key,
                 &evaluation::classification(&requirements),
                 mode.as_deref(),
             )
@@ -1040,10 +1042,10 @@ where
             }
             if !batch.questions.is_empty() {
                 let response = match decide_batched(
-                    &client,
+                    client,
                     &transport.provider,
-                    &endpoint,
-                    &key,
+                    endpoint,
+                    key,
                     &batch,
                     mode.as_deref(),
                 )
@@ -1110,10 +1112,10 @@ where
                     continue;
                 }
                 let response = decide_batched(
-                    &client,
+                    client,
                     &transport.provider,
-                    &endpoint,
-                    &key,
+                    endpoint,
+                    key,
                     &batch,
                     mode.as_deref(),
                 )
@@ -1300,6 +1302,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn cloudflare_templates_require_account_setup_before_readiness_or_execution() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "").unwrap();
@@ -1330,6 +1334,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn credential_echoes_never_enter_returned_models_or_raw_diagnostics() {
         let _guard = clef_key_lock().lock().unwrap();
         let key = "private-fixture-key";
@@ -1428,6 +1434,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn gemini_readiness_uses_decisions_wire_and_reports_hosted_privacy() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::GEMINI, "test-gemini-key").unwrap();
@@ -1828,6 +1836,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn clef_flash_readiness_uses_connection_check_only_and_reports_hosted_privacy() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "").unwrap();
@@ -1870,6 +1880,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn clef_flash_failed_readiness_is_actionable_and_sends_no_career_text() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
@@ -1988,6 +2000,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn clef_flash_quota_exhausted_reports_daily_reset_without_retries() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
@@ -2280,6 +2294,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn jev_billing_failure_suggests_a_manual_switch_without_transient_retries() {
         let _guard = clef_key_lock().lock().unwrap();
         let ready = json!({"model": "jev-1.13.0", "answers": {"check": {
@@ -2446,6 +2462,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold both guards across awaits: serializes process-global env/credentials; dropping them would race tests.
+    #[allow(clippy::await_holding_lock)]
     async fn provider_probability_boundaries_keep_uncertain_evidence_unknown() {
         let _environment = crate::tests::engine_env();
         let _guard = clef_key_lock().lock().unwrap();
@@ -2555,8 +2573,7 @@ pub(crate) mod tests {
                     &result
                         .diagnostics
                         .iter()
-                        .filter(|d| d.stream == provider_id(provider))
-                        .last()
+                        .rfind(|d| d.stream == provider_id(provider))
                         .unwrap()
                         .content,
                 )
@@ -2682,6 +2699,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn de_it_native_http_and_fake_providers_preserve_evidence_and_scope() {
         let _guard = clef_key_lock().lock().unwrap();
         crate::secrets::set(crate::secrets::CLEF, "test-clef-key").unwrap();
@@ -3251,6 +3270,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    // Hold across awaits: serializes the process-global clef key; dropping it would race parallel tests.
+    #[allow(clippy::await_holding_lock)]
     async fn raw_diagnostics_file_under_the_active_provider() {
         let snapshots = [Snapshot {
             position: 0,
