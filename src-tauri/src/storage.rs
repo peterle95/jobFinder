@@ -1187,7 +1187,7 @@ pub(crate) async fn persist_generated_documents(
     let documents = generation.result.as_ref().map_err(Clone::clone)?;
     let request = generation_request(evaluation_id, report_run_id, generation);
     let (evaluation_id, prior_run_id) = validate_run(&request)?;
-    let kinds = validate_document_inputs(&documents)?;
+    let kinds = validate_document_inputs(documents)?;
     let mut transaction = pool.begin().await.map_err(operation_error)?;
     let accepted = sqlx::query(
         "SELECT id FROM evaluations WHERE id = $1 AND lifecycle = 'accepted' AND accepted_report IS NOT NULL FOR UPDATE",

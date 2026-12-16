@@ -512,10 +512,8 @@ pub fn chunks(snapshots: &[Snapshot]) -> (Vec<CareerChunk>, bool) {
                     }
                 }
             }
-            if !buf.is_empty() {
-                if !push(&buf, &mut result, &mut bytes) {
-                    return (result, unsupported);
-                }
+            if !buf.is_empty() && !push(&buf, &mut result, &mut bytes) {
+                return (result, unsupported);
             }
         }
     }
@@ -736,14 +734,13 @@ pub fn qualification_verification(
     batch
 }
 
+type VerifiedQualifications<'a> = Vec<(usize, &'a String, &'a QualificationVerdict)>;
+
 fn verified_qualifications<'a>(
     r: &CandidateRequirement,
     remembered: &'a BTreeMap<String, QualificationVerdict>,
     matches: &BTreeMap<String, Answer>,
-) -> (
-    Vec<(usize, &'a String, &'a QualificationVerdict)>,
-    Vec<(usize, &'a String, &'a QualificationVerdict)>,
-) {
+) -> (VerifiedQualifications<'a>, VerifiedQualifications<'a>) {
     let mut full = Vec::new();
     let mut partial = Vec::new();
     for (page, entries) in remembered_candidates(&r.text, remembered)

@@ -156,7 +156,7 @@ pub(super) fn most_recent_job(cv: &Cv, german: bool) -> Option<(Role<'_>, &str)>
                 return None;
             }
             if let Some((start, end)) = period_bounds(text, german) {
-                let Some(end) = end else { return None };
+                let end = end?;
                 if period.is_some() {
                     return None;
                 }

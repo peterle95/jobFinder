@@ -401,15 +401,20 @@ fn add_words(text: &str, tokens: &mut Tokens) {
         let mut best = table.forms.get(word).map(|concept| (i + 1, concept));
         if i + 1 < words.len() {
             let mut phrase = word.to_owned();
-            for j in i + 1..words.len().min(i + table.longest_form) {
+            for (j, &(_, next_word)) in words
+                .iter()
+                .enumerate()
+                .take(words.len().min(i + table.longest_form))
+                .skip(i + 1)
+            {
                 let separator = gap(j - 1).trim();
                 if !(matches!(separator, "" | "-" | "‐" | "‑")
-                    || (separator == "/" && word == "ci" && words[j].1 == "cd" && j == i + 1))
+                    || (separator == "/" && word == "ci" && next_word == "cd" && j == i + 1))
                 {
                     break;
                 }
                 phrase.push(' ');
-                phrase.push_str(words[j].1);
+                phrase.push_str(next_word);
                 if let Some(concept) = table.forms.get(phrase.as_str()) {
                     best = Some((j + 1, concept));
                 }

@@ -83,7 +83,7 @@ pub fn from_posting(posting: &str) -> Suggestion {
     let first_role_index = items
         .iter()
         .position(|item| role_or_requirements(&item.heading));
-    let before_role = |index: usize| first_role_index.map_or(true, |role_index| index < role_index);
+    let before_role = |index: usize| first_role_index.is_none_or(|role_index| index < role_index);
     // A section under the "About the job" wrapper counts only when the wrapper
     // is the first content heading, precedes any role/requirements heading,
     // and its first sentence opens as a company description.

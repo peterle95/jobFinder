@@ -373,6 +373,8 @@ impl Letter {
     }
 }
 
+// Eight distinct generation inputs; bundling them would churn every caller for no behavior gain.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compose(
     cv: &Cv,
     requirements: &[Requirement],

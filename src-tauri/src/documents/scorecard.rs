@@ -691,6 +691,8 @@ fn score_skills(
     }
 }
 
+// Nine distinct scoring inputs; bundling them would churn every caller for no behavior gain.
+#[allow(clippy::too_many_arguments)]
 fn score_letter(
     letter: &str,
     pair: &Pair,
@@ -840,7 +842,6 @@ fn score_sources(
         .join("\n");
     let names_in = |text: &str| {
         technologies::mentions(text)
-            .into_iter()
             .map(|(_, name)| name)
             .collect::<BTreeSet<_>>()
     };
