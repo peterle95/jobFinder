@@ -11,6 +11,7 @@ Uses the default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready
 ### Domain docs
 
 This is a single-context repo using root `CONTEXT.md` and `docs/adr/`. See `docs/agents/domain.md`.
+Coding standards for review agents: see `CODING_STANDARDS.md`.
 
 ### Worktrees
 
