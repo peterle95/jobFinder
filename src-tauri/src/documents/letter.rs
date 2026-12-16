@@ -735,22 +735,14 @@ fn select_evidence(
     paragraphs
 }
 
-/// When no requirement has evidence, quote the first two bullets from
-/// `letter_bullets(cv)` of the Experience entry whose title best matches
-/// the posting role, scored by IDF-weighted overlap of meaningful title
-/// tokens (ties keep CV order). Without a title match the most recent
-/// entry supplies them, ranked by `facts::entry_recency` (a current or
-/// open-ended period first, then the latest period end; ties and entries
-/// without a period keep CV order). Selection is strict: entries are
-/// grouped over all Experience bullets with no profile pre-filter, so a
-/// first bullet that duplicates a profile line is still quoted, and only
-/// an entry with fewer than two bullets quotes fewer. `facts::most_recent_job`
-/// is not reused here: it is deliberately strict about closed periods and
-/// returns nothing for the common current-job CV, while this choice only
-/// selects bullets and claims nothing. These lines are verbatim but are
-/// not requirement evidence: `MatchedKind::Fallback` (serialized
-/// `"fallback"`) with no requirement, so they never count towards
-/// coverage.
+/// When no requirement has evidence, quote the first two bullets of the
+/// Experience entry whose title best matches the posting role (IDF-weighted
+/// overlap, ties keep CV order; no match falls back to `entry_recency`).
+/// Selection is strict over all bullets — no profile pre-filter, so a
+/// duplicate first bullet is still quoted. `most_recent_job` is not reused:
+/// it is strict and returns nothing for a current-job CV, while this only
+/// selects bullets and claims nothing. Verbatim, but not evidence:
+/// `MatchedKind::Fallback`, so these never count towards coverage.
 fn role_matched_lines(
     cv: &Cv,
     language: DocumentLanguage,

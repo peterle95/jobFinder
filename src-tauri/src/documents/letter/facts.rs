@@ -390,21 +390,14 @@ fn has_completion_marker(status: &str, german: bool) -> bool {
     })
 }
 
-// Accept a comma-delimited statement or a Markdown entry. Comma and plain
-// lines keep the explicit-marker rule unchanged: a bare year there (for
-// example a status segment of just "2023") is not a completion marker and
-// never triggers inference. A heading entry instead scans its following
-// metadata lines (the Text lines before the next heading or bullet, as
-// `metadata` does for Experience entries), in this order: an explicit
-// completion marker wins even when an in-progress marker token appears in
-// another metadata line; otherwise in-progress markers block inference;
-// otherwise a single closed period whose end is unambiguously before the
-// letter date qualifies by inference. "Unambiguously before" uses
-// `Date::ordering`, so a year-only end in the letter's own year (ordering
-// unknown) does not count. Only proven degrees (explicit marker or
-// inference-eligible period, with an institution to name) enter the
-// ranking, from heading entries just as from comma lines, so an unproven
-// entry never suppresses a proven lower degree.
+// Accept a comma-delimited statement or a Markdown entry. Comma/plain
+// lines keep the explicit-marker rule: a bare year never triggers inference.
+// Heading entries scan their following metadata lines: an explicit
+// completion marker wins over an in-progress token in another line;
+// otherwise in-progress markers block inference; otherwise a single
+// closed period ending unambiguously before the letter date qualifies
+// (`Date::ordering`; a year-only end in the letter's own year does not).
+// Only proven degrees rank, so an unproven entry never suppresses one.
 pub(super) fn highest_completed_degree(
     cv: &Cv,
     german: bool,

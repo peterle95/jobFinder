@@ -1,12 +1,9 @@
 //! A short company description from a public company website (plan step 13).
-//!
-//! The user names the site (a link from the posting or a typed address) and
-//! starts the request with a button. Nothing here runs on its own, nothing is
-//! cached, and the request carries nothing from Career Materials or the
-//! posting. Four layers keep the policy testable without a network:
-//! candidates from the posting, the URL policy, the address policy and the
-//! pinned transport. What comes back is untrusted: it only becomes a
-//! suggestion the user edits, and the same validators as typed input apply.
+//! The user names the site and starts the request; nothing runs on its own,
+//! nothing is cached, and the request carries nothing from Career Materials
+//! or the posting. Candidates, URL/address policy and the pinned transport
+//! stay network-free and testable. The reply is untrusted: it only becomes
+//! a suggestion the user edits, under the same validators as typed input.
 
 use crate::{company, storage::StorageError};
 use html5gum::{DefaultEmitter, StartTag, Token, Tokenizer};
