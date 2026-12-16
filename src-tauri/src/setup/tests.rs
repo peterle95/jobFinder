@@ -788,7 +788,7 @@ fn document_generator_defaults_round_trips_and_rejects_unknown_values() {
         assert_eq!(store.save(&config).status, "invalid", "saved {unknown:?}");
         assert_eq!(fs::read(&path).unwrap(), saved);
     }
-    let mut edited = serde_json::to_value(&fixture(temp.path())).unwrap();
+    let mut edited = serde_json::to_value(fixture(temp.path())).unwrap();
     edited["documentGenerator"] = "gpt".into();
     fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
     assert!(

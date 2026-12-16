@@ -23,10 +23,11 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - run: npm ci
       # The icons directory is gitignored; tauri-build needs icons/icon.ico on Windows.
       - run: npm run desktop:icons
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
