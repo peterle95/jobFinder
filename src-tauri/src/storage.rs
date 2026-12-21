@@ -979,7 +979,7 @@ pub(crate) fn prepare_recalculation(
         .collect::<Vec<_>>();
     let normalization_started = std::time::Instant::now();
     let report = crate::evaluation::recalculate_report(original, confirmations, &paths)
-        .ok_or_else(|| error("invalid", "Choose valid Uncertainty, Actions, or suggested qualifications before recalculating."))?;
+        .ok_or_else(|| error("invalid", "Choose valid qualifications or corrections before recalculating."))?;
     let normalization_ms = normalization_started.elapsed().as_millis() as i64;
     let prompt_started = std::time::Instant::now();
     let request = PersistRunRequest {

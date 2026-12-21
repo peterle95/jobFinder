@@ -4,10 +4,20 @@ use super::*;
 use technologies::MatchedTechnology;
 
 mod facts;
+mod grammar;
 
 const EVIDENCE_PARAGRAPHS: usize = 4;
 const LINES_PER_PARAGRAPH: usize = 3;
 const BODY_WORD_LIMIT: usize = 400;
+
+pub(super) const OMIT_COMPANY_DESCRIPTION: &str = "omit_company_description";
+pub(super) const OMIT_EDUCATION: &str = "omit_education";
+pub(super) const COMBINE_EDUCATION: &str = "combine_education";
+pub(super) const OMIT_TECHNOLOGY_MATCH: &str = "omit_technology_match";
+pub(super) const OMIT_ENCLOSURE: &str = "omit_enclosure";
+pub(super) const OMIT_PROFILE: &str = "omit_profile";
+pub(super) const FIRST_PERSON_PROFILE: &str = "first_person_profile";
+pub(super) const EXPAND_MOTIVATION: &str = "expand_motivation";
 
 #[derive(Debug)]
 pub(super) enum Slot {
@@ -74,13 +84,20 @@ pub(super) enum TemplateId {
     CurrentJob,
     MostRecentJob,
     CompletedDegree { uses_an: bool },
+    FirstDegree { uses_an: bool },
+    SecondDegree { uses_an: bool },
     Technologies,
     Topic(usize),
     EvidenceSubject,
     JobLead,
     RoleMatchedJobLead,
     RoleMatchedNeutralLead,
+    JobExamples,
+    RoleExamples,
+    Examples,
     CompanyMotivation,
+    ExpandedCompanyMotivation,
+    ExpandedMotivation,
     Interview,
     Thanks,
     SignOff,
@@ -107,6 +124,10 @@ impl TemplateId {
             Self::MostRecentJob => "Most recently, I worked as {} at {}.",
             Self::CompletedDegree { uses_an: true } => "I completed an {} at {}.",
             Self::CompletedDegree { .. } => "I completed a {} at {}.",
+            Self::FirstDegree { uses_an: true } => "I completed an {} at {}",
+            Self::FirstDegree { .. } => "I completed a {} at {}",
+            Self::SecondDegree { uses_an: true } => "and an {} at {}.",
+            Self::SecondDegree { .. } => "and a {} at {}.",
             Self::Technologies => "Your focus on {} matches my experience.",
             Self::Topic(0) => "My strongest match is in {}.",
             Self::Topic(1) => "My experience also fits {}.",
@@ -114,9 +135,18 @@ impl TemplateId {
             Self::Topic(_) => "Finally, my experience fits {}.",
             Self::EvidenceSubject => "I",
             Self::JobLead => "As {} at {} ({}), I",
-            Self::RoleMatchedJobLead => "As {} at {}, among other things I:",
-            Self::RoleMatchedNeutralLead => "Among other things I:",
+            Self::RoleMatchedJobLead => "As {} at {}, I",
+            Self::RoleMatchedNeutralLead => "Among other things, I",
+            Self::JobExamples => "Examples from my work as {} at {} ({}):",
+            Self::RoleExamples => "Examples from my work as {} at {}:",
+            Self::Examples => "Examples from my work:",
             Self::CompanyMotivation => "I would like to bring this experience to {}.",
+            Self::ExpandedCompanyMotivation => {
+                "I would like to bring this experience to {}. What appeals to me about the role is the chance to put that experience to work on your team's priorities and learn from your approach."
+            }
+            Self::ExpandedMotivation => {
+                "I would like to draw on this experience in the advertised role. I am particularly interested in how your team approaches this work and where I could contribute."
+            }
             Self::Interview => {
                 "I would welcome the opportunity to discuss my application in an interview."
             }
@@ -141,6 +171,8 @@ impl TemplateId {
             Self::CurrentJob => "Meine aktuelle Tätigkeit: {} ({}).",
             Self::MostRecentJob => "Zuletzt war ich als {} bei {} tätig.",
             Self::CompletedDegree { .. } => "Mein höchster Studienabschluss: {} ({}).",
+            Self::FirstDegree { .. } => "Meine Studienabschlüsse sind {} ({})",
+            Self::SecondDegree { .. } => "und {} ({}).",
             Self::Technologies => "In meinem Lebenslauf finden Sie {}.",
             Self::Topic(0) => "Am deutlichsten passt meine Erfahrung im Bereich {}.",
             Self::Topic(1) => "Meine Erfahrung passt ebenso im Bereich {}.",
@@ -150,7 +182,16 @@ impl TemplateId {
             Self::JobLead => "Aus meiner Tätigkeit ({} · {} · {}):",
             Self::RoleMatchedJobLead => "Als {} bei {} habe ich unter anderem:",
             Self::RoleMatchedNeutralLead => "Unter anderem:",
+            Self::JobExamples | Self::RoleExamples | Self::Examples => {
+                unreachable!("only English evidence uses a first-person subject")
+            }
             Self::CompanyMotivation => "Diese Erfahrung möchte ich gern bei {} einbringen.",
+            Self::ExpandedCompanyMotivation => {
+                "Diese Erfahrung möchte ich gern bei {} einbringen. Mich reizt an der Stelle besonders, dass ich dabei die Arbeitsweise Ihres Teams kennenlernen und gemeinsam mit Ihnen Lösungen erarbeiten kann."
+            }
+            Self::ExpandedMotivation => {
+                "Diese Erfahrung möchte ich in die ausgeschriebene Stelle einbringen. Besonders interessiert mich, wie Ihr Team diese Aufgaben angeht und wo ich es unterstützen kann."
+            }
             Self::Interview => {
                 "Über die Gelegenheit zu einem persönlichen Gespräch freue ich mich."
             }
@@ -175,8 +216,22 @@ impl Template {
     pub(super) fn render(&self) -> String {
         let mut pieces = self.id.pattern(self.language).split("{}");
         let mut text = pieces.next().unwrap_or_default().to_owned();
-        for slot in &self.slots {
+        for (index, slot) in self.slots.iter().enumerate() {
             let value = slot.render(self.language);
+            if index == 0
+                && self.language == DocumentLanguage::English
+                && matches!(
+                    self.id,
+                    TemplateId::CurrentJob
+                        | TemplateId::MostRecentJob
+                        | TemplateId::JobLead
+                        | TemplateId::RoleMatchedJobLead
+                        | TemplateId::JobExamples
+                        | TemplateId::RoleExamples
+                )
+            {
+                text.push_str(grammar::article(&value));
+            }
             if matches!(self.id, TemplateId::Recipient) {
                 text.push_str(&paragraph_start(&value));
             } else {
@@ -203,25 +258,70 @@ pub(super) struct EvidenceParagraph {
     pub(super) topic: Option<Template>,
     pub(super) lead: Template,
     pub(super) lines: Vec<LetterLine>,
+    predicates: Option<Vec<String>>,
 }
 
 impl EvidenceParagraph {
+    fn new<'a>(
+        topic: Option<Template>,
+        mut lead: Template,
+        sources: impl Iterator<Item = (LetterLine, Option<&'a Entry>)>,
+    ) -> Self {
+        use TemplateId::*;
+        let mut lines = Vec::new();
+        let mut predicates = (lead.language == DocumentLanguage::English).then(Vec::new);
+        for (line, entry) in sources {
+            if let Some(words) = &mut predicates {
+                let past = entry
+                    .and_then(|entry| facts::entry_recency(entry, false))
+                    .is_some_and(|(current, ..)| !current);
+                if let Some(predicate) = grammar::predicate(&line.text, past) {
+                    words.push(predicate);
+                } else {
+                    predicates = None;
+                }
+            }
+            lines.push(line);
+        }
+        // A noun phrase or a sentence with its own subject cannot follow "I".
+        if lead.language == DocumentLanguage::English && predicates.is_none() {
+            lead.id = match lead.id {
+                JobLead => JobExamples,
+                RoleMatchedJobLead => RoleExamples,
+                _ => Examples,
+            };
+        }
+        Self {
+            topic,
+            lead,
+            lines,
+            predicates,
+        }
+    }
+
     pub(super) fn render(&self) -> String {
-        let text = if self.lead.language == DocumentLanguage::German {
+        let text = if let Some(predicates) = &self.predicates {
+            // Budgeting only ever removes lines from the end of a paragraph.
+            let predicates = &predicates[..self.lines.len()];
+            // Don't coordinate newly inflected verbs across jobs: the source
+            // periods may require different tenses in the same paragraph.
+            if self.lines.windows(2).any(|pair| pair[0].job != pair[1].job)
+                && self
+                    .lines
+                    .iter()
+                    .zip(predicates)
+                    .any(|(line, words)| inline(&line.text) != *words)
+            {
+                predicates.join(". I ")
+            } else {
+                join_inline(predicates, "and")
+            }
+        } else {
             self.lines
                 .iter()
                 .map(|line| line.text.strip_suffix('.').unwrap_or(&line.text))
                 .collect::<Vec<_>>()
                 .join("; ")
-        } else {
-            join_inline(
-                &self
-                    .lines
-                    .iter()
-                    .map(|line| inline(&line.text))
-                    .collect::<Vec<_>>(),
-                "and",
-            )
         };
         let topic = self
             .topic
@@ -265,13 +365,14 @@ pub(crate) struct Letter {
     pub(super) salutation: Template,
     pub(super) opening: Vec<Template>,
     pub(super) evidence: Vec<EvidenceParagraph>,
-    /// Profile fallback: original Markdown lines, including paragraph breaks.
+    /// Profile fallback, including the original paragraph breaks.
     pub(super) profile: Vec<String>,
     pub(super) motivation: Option<Template>,
     pub(super) closing: Vec<Template>,
     pub(super) prepared: super::prepared::Selection,
     warnings: Vec<String>,
     pub(super) signature: Vec<Template>,
+    applied_rules: Vec<&'static str>,
     dropped: usize,
 }
 
@@ -361,6 +462,7 @@ impl Letter {
             lines,
             dropped: self.dropped,
             technologies,
+            applied_rules: self.applied_rules.clone(),
             prepared_paragraphs: self
                 .prepared
                 .motivation
@@ -373,7 +475,7 @@ impl Letter {
     }
 }
 
-// Eight distinct generation inputs; bundling them would churn every caller for no behavior gain.
+// The inputs are already resolved by the caller, including the language-specific rules.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compose(
     cv: &Cv,
@@ -384,9 +486,19 @@ pub(super) fn compose(
     language: DocumentLanguage,
     prepared: super::prepared::Selection,
     warnings: Vec<String>,
+    rules: &[String],
 ) -> Letter {
     use TemplateId::*;
     let german = language == DocumentLanguage::German;
+    let enabled = |rule: &str| rules.iter().any(|item| item == rule);
+    let mut applied_rules = Vec::new();
+    let mut apply = |rule: &'static str| {
+        if !enabled(rule) {
+            return false;
+        }
+        applied_rules.push(rule);
+        true
+    };
     let template = |id, slots: Vec<Slot>| template(language, id, slots);
     let name = cv.name();
     let company = present(request.company);
@@ -435,6 +547,13 @@ pub(super) fn compose(
             ));
         }
     }
+    if opening
+        .last()
+        .is_some_and(|sentence| matches!(sentence.id, CompanyDescription | CompanyExcerpt))
+        && apply(OMIT_COMPANY_DESCRIPTION)
+    {
+        opening.pop();
+    }
     if let Some((role, marker)) = facts::current_job(cv, german) {
         opening.push(Template {
             support: Some(marker.into()),
@@ -446,18 +565,27 @@ pub(super) fn compose(
             ..template(MostRecentJob, role.slots().into())
         });
     }
-    if let Some(degree) = facts::highest_completed_degree(cv, german, request.letter_date) {
-        opening.push(Template {
-            support: Some(degree.status_line.into()),
-            ..template(
-                CompletedDegree {
-                    uses_an: degree.uses_an,
-                },
-                degree.slots().into(),
-            )
-        });
+    if let Some((degree, second)) = facts::completed_degrees(cv, german, request.letter_date) {
+        if !apply(OMIT_EDUCATION) {
+            let degree_template = |id, degree: facts::Degree<'_>| Template {
+                support: Some(degree.status_line.into()),
+                ..template(id, degree.slots().into())
+            };
+            let uses_an = degree.uses_an;
+            if let Some(second) = second.filter(|_| apply(COMBINE_EDUCATION)) {
+                opening.push(degree_template(FirstDegree { uses_an }, degree));
+                opening.push(degree_template(
+                    SecondDegree {
+                        uses_an: second.uses_an,
+                    },
+                    second,
+                ));
+            } else {
+                opening.push(degree_template(CompletedDegree { uses_an }, degree));
+            }
+        }
     }
-    if !technologies.is_empty() {
+    if !technologies.is_empty() && !apply(OMIT_TECHNOLOGY_MATCH) {
         opening.push(template(
             Technologies,
             vec![Slot::Technologies(technologies.to_vec())],
@@ -465,9 +593,27 @@ pub(super) fn compose(
     }
     let mut signature = vec![template(SignOff, vec![])];
     signature.extend(name.map(cv_name));
-    signature.push(template(Enclosure, vec![]));
-    let profile = profile(cv);
+    if !apply(OMIT_ENCLOSURE) {
+        signature.push(template(Enclosure, vec![]));
+    }
+    let mut profile = profile(cv);
     let evidence = select_evidence(cv, requirements, matcher, &profile, language, role);
+    let profile_rule = if !profile.is_empty() && enabled(OMIT_PROFILE) {
+        profile.clear();
+        Some(OMIT_PROFILE)
+    } else if enabled(FIRST_PERSON_PROFILE) && grammar::first_person_profile(&mut profile, german) {
+        Some(FIRST_PERSON_PROFILE)
+    } else {
+        None
+    };
+    let motivation = if enabled(EXPAND_MOTIVATION) {
+        Some(match company {
+            Some(company) => template(ExpandedCompanyMotivation, vec![company_slot(company)]),
+            None => template(ExpandedMotivation, vec![]),
+        })
+    } else {
+        company.map(|company| template(CompanyMotivation, vec![company_slot(company)]))
+    };
     let mut closing = vec![template(Interview, vec![])];
     if !german {
         closing.push(template(Thanks, vec![]));
@@ -478,11 +624,12 @@ pub(super) fn compose(
         opening,
         evidence,
         profile,
-        motivation: company.map(|company| template(CompanyMotivation, vec![company_slot(company)])),
+        motivation,
         closing,
         prepared,
         warnings,
         signature,
+        applied_rules,
         dropped: 0,
     };
     fn word_count(text: &str) -> usize {
@@ -540,6 +687,13 @@ pub(super) fn compose(
             break;
         }
         letter.dropped += 1;
+    }
+    if letter.prepared.motivation.is_none() {
+        letter.applied_rules.extend(profile_rule);
+        if enabled(EXPAND_MOTIVATION) && !(letter.profile.is_empty() && letter.evidence.is_empty())
+        {
+            letter.applied_rules.push(EXPAND_MOTIVATION);
+        }
     }
     letter
 }
@@ -714,19 +868,21 @@ fn select_evidence(
                     facts::job_slots(entry, language == DocumentLanguage::German)?,
                 ))
             });
-            EvidenceParagraph {
+            EvidenceParagraph::new(
                 topic,
-                lead: lead.unwrap_or_else(|| template(language, TemplateId::EvidenceSubject, [])),
-                lines: lines
-                    .into_iter()
-                    .map(|line| LetterLine {
-                        job: line.job.clone(),
-                        text: line.text.into(),
-                        matched: MatchedKind::Requirement,
-                        requirement: Some(requirement.title.clone()),
-                    })
-                    .collect(),
-            }
+                lead.unwrap_or_else(|| template(language, TemplateId::EvidenceSubject, [])),
+                lines.into_iter().map(|line| {
+                    (
+                        LetterLine {
+                            job: line.job.clone(),
+                            text: line.text.into(),
+                            matched: MatchedKind::Requirement,
+                            requirement: Some(requirement.title.clone()),
+                        },
+                        line.entry,
+                    )
+                }),
+            )
         })
         .collect();
     if paragraphs.is_empty() {
@@ -831,9 +987,12 @@ fn role_matched_lines(
         .map(|role| role.slots())
         .map(|slots| template(language, TemplateId::RoleMatchedJobLead, slots))
         .unwrap_or_else(|| template(language, TemplateId::RoleMatchedNeutralLead, []));
-    Some(EvidenceParagraph {
-        topic: None,
+    Some(EvidenceParagraph::new(
+        None,
         lead,
-        lines: candidate.lines,
-    })
+        candidate
+            .lines
+            .into_iter()
+            .map(|line| (line, Some(candidate.entry))),
+    ))
 }

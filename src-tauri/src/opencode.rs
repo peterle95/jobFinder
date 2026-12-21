@@ -1,3 +1,4 @@
+pub(crate) mod catalog;
 use crate::{setup::Config, setup::Diagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -303,9 +304,16 @@ fn query_last_used_model(db: &Path, working_directory: &Path) -> Option<String> 
         {
             continue;
         }
+        // Feedback uses a fresh temporary directory each time, including in worktrees.
+        // Exclude the agent before LIMIT so retries can't pin their own model.
+        let exclude_feedback = if columns.iter().any(|column| column == "agent") {
+            format!(" AND agent IS NOT '{FEEDBACK_AGENT}'")
+        } else {
+            String::new()
+        };
         let rows: Vec<(Option<String>, Option<String>)> = connection
             .prepare(&format!(
-                "SELECT model, directory FROM {table} WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 100"
+                "SELECT model, directory FROM {table} WHERE model IS NOT NULL{exclude_feedback} ORDER BY time_updated DESC LIMIT 100"
             ))
             .and_then(|mut statement| {
                 statement
@@ -409,6 +417,157 @@ fn run_invocation(executable: &Path, working_directory: &Path, model: Option<&st
         current_directory: working_directory.to_owned(),
         arguments,
     }
+}
+
+const MAX_FEEDBACK_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const FEEDBACK_AGENT: &str = "jobfinder-feedback";
+
+fn feedback_command(invocation: Invocation) -> Command {
+    let deny =
+        |action: &str| serde_json::json!({"action": action, "resource": "*", "effect": "deny"});
+    let config = serde_json::json!({
+        "snapshots": false,
+        "permissions": [deny("*")],
+        "policies": [deny("tool.use"), deny("plugin.use"), deny("mcp.use"),
+                     deny("skill.use"), deny("websearch.use")],
+        "plugins": ["-opencode.tool.*", "-opencode.tools.*", "-opencode.skill",
+                    "-opencode.config.instruction", "-opencode.config.reference", "-opencode.config.mcp"],
+        "agents": {
+            (FEEDBACK_AGENT): {
+                "mode": "primary",
+                "system": "Use only the supplied prompt. Return the requested JSON without tools or Markdown fences.",
+                "permissions": [deny("*")],
+                // One step injects a max-steps summary request into the very first prompt.
+                "steps": 2
+            }
+        }
+    });
+    // The shared service would use its own environment, not this child's restrictions.
+    let mut command = Command::new(invocation.executable);
+    command
+        .args(invocation.arguments)
+        .args([
+            "--standalone",
+            "--agent",
+            FEEDBACK_AGENT,
+            "--title",
+            "jobFinder feedback",
+        ])
+        .current_dir(invocation.current_directory)
+        .env("OPENCODE_CONFIG_CONTENT", config.to_string())
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command
+}
+
+// A tool-free answer has one step. As for documents, some versions omit step_finish.
+// The caller validates the final text against the review or proposal schema.
+fn feedback_reply(stdout: &[u8]) -> Option<String> {
+    let mut lines = stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
+    let start: RawEvent = serde_json::from_slice(lines.next()?).ok()?;
+    if start.kind != "step_start"
+        || start.session_id.trim().is_empty()
+        || !valid_part(&start, "step-start")
+    {
+        return None;
+    }
+    let mut text = None;
+    let mut finished = false;
+    for line in lines {
+        let event: RawEvent = serde_json::from_slice(line).ok()?;
+        if finished
+            || event.session_id != start.session_id
+            || event.part.as_ref()?["messageID"] != start.part.as_ref()?["messageID"]
+        {
+            return None;
+        }
+        match event.kind.as_str() {
+            "reasoning" if valid_text_part(&event, "reasoning") => {}
+            "text" if valid_text_part(&event, "text") => {
+                text = Some(event.part.as_ref()?["text"].as_str()?.to_owned());
+            }
+            "step_finish" if valid_part(&event, "step-finish") => finished = true,
+            _ => return None,
+        }
+    }
+    text.filter(|value| !value.trim().is_empty())
+}
+
+pub(crate) async fn feedback_text(
+    cwd: &Path,
+    prompt: &str,
+    selected: Option<&str>,
+) -> Result<String, String> {
+    if prompt.len() > MAX_PROMPT_BYTES || prompt.trim().is_empty() {
+        return Err("The feedback prompt is empty or exceeds 1 MiB.".into());
+    }
+    let executable = executable().await.ok_or("OpenCode was not found.")?;
+    let model = match selected {
+        Some(model) => Some(model.to_owned()),
+        None => resolve_model(&executable, cwd).await,
+    };
+    let invocation = run_invocation(&executable, cwd, model.as_deref());
+    let mut child = feedback_command(invocation)
+        .spawn()
+        .map_err(|_| "Could not start OpenCode for feedback.")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_FEEDBACK_STREAM_BYTES as u64 + 1);
+    let mut bytes = Vec::new();
+    // Keep ownership here so cancellation, overflow and timeout all drop the child.
+    let run = async {
+        tokio::try_join!(
+            async move { stdin.write_all(prompt.as_bytes()).await },
+            async {
+                if stdout.read_to_end(&mut bytes).await? > MAX_FEEDBACK_STREAM_BYTES {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                Ok(())
+            },
+            child.wait()
+        )
+    };
+    let (_, _, status) = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .map_err(|_| "OpenCode feedback timed out.")?
+        .map_err(|_| "Could not exchange feedback with OpenCode.")?;
+    feedback_output(&bytes, status.success())
+}
+
+fn feedback_output(bytes: &[u8], success: bool) -> Result<String, String> {
+    if success {
+        if let Some(text) = feedback_reply(bytes) {
+            return Ok(text);
+        }
+    }
+    // Error messages and response bodies may echo the letter or provider credentials.
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if event["type"] == "error" {
+            return Err(match event["error"]["status"].as_u64() {
+                Some(429) => "The OpenCode provider reached a usage limit. Choose another model or try again later.",
+                Some(401 | 403) => "OpenCode could not access this model. Check your provider sign-in or choose another model.",
+                _ => "The OpenCode provider failed. Refresh models or choose another model and retry.",
+            }.into());
+        }
+    }
+    if !success {
+        return Err("OpenCode could not complete feedback.".into());
+    }
+    Err("OpenCode returned invalid feedback output.".into())
 }
 
 fn version_invocation(executable: &Path) -> Invocation {
@@ -1348,7 +1507,7 @@ where
             "The OpenCode Run request is invalid. Provide a nonempty prompt up to 1 MiB, at most 64 source identities, and a positive optional timeout.",
         ));
     }
-    let source_paths = crate::sources::authorize(
+    crate::sources::authorize(
         config,
         &request
             .source_paths
@@ -1361,15 +1520,12 @@ where
             "denied",
             "A Run source identity is outside the saved source boundary or no longer valid. Review the selected sources and retry.",
         )
-    })?
-    .iter()
-    .map(|path| crate::setup::display_path(path))
-    .collect();
+    })?;
     run_inner(
         config,
         &request.prompt,
         request.timeout_ms.map(Duration::from_millis),
-        source_paths,
+        None,
         None,
         publish,
     )
@@ -1384,6 +1540,7 @@ pub async fn run_trusted<F>(
     prompt: &str,
     timeout_ms: Option<u64>,
     trusted_sources: Vec<String>,
+    selected: Option<&str>,
     cancellation: Option<watch::Receiver<bool>>,
     publish: F,
 ) -> Result<RunOutput, AdapterError>
@@ -1407,7 +1564,7 @@ where
         config,
         prompt,
         timeout_ms.map(Duration::from_millis),
-        trusted_sources,
+        selected,
         cancellation,
         publish,
     )
@@ -1418,7 +1575,7 @@ async fn run_inner<F>(
     config: &Config,
     prompt: &str,
     timeout: Option<Duration>,
-    _source_paths: Vec<String>,
+    selected: Option<&str>,
     mut cancellation: Option<watch::Receiver<bool>>,
     mut publish: F,
 ) -> Result<RunOutput, AdapterError>
@@ -1488,7 +1645,10 @@ where
         return Ok(output);
     }
     let mut state = ContractState::default();
-    let model = resolve_model(&executable, Path::new(&config.working_directory)).await;
+    let model = match selected {
+        Some(model) => Some(model.to_owned()),
+        None => resolve_model(&executable, Path::new(&config.working_directory)).await,
+    };
     let process = execute(
         run_invocation(
             &executable,
@@ -1682,6 +1842,105 @@ mod tests {
         let mut bytes = serde_json::to_vec(&value).unwrap();
         bytes.push(b'\n');
         bytes
+    }
+
+    #[test]
+    fn feedback_uses_a_private_server_and_denies_all_tool_permissions() {
+        let cwd = Path::new("workspace");
+        let command = feedback_command(run_invocation(
+            Path::new("opencode"),
+            cwd,
+            Some("provider/model"),
+        ));
+        let command = command.as_std();
+        assert_eq!(command.get_current_dir(), Some(cwd));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.starts_with(&["run", "--format", "json", "--model", "provider/model"]));
+        assert_eq!(&args[5..8], ["--standalone", "--agent", FEEDBACK_AGENT]);
+        assert!(!args.contains(&"--auto"));
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+        assert_eq!(env["OPENCODE_DISABLE_CLAUDE_CODE"], "1");
+        let config: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        let deny = |action: &str| json!({"action": action, "resource": "*", "effect": "deny"});
+        assert_eq!(config["permissions"], json!([deny("*")]));
+        let agent = &config["agents"][FEEDBACK_AGENT];
+        assert_eq!(agent["permissions"], config["permissions"]);
+        let policies = config["policies"].as_array().unwrap();
+        for action in ["tool.use", "plugin.use", "mcp.use", "skill.use"] {
+            assert!(policies.contains(&deny(action)));
+        }
+    }
+
+    #[test]
+    fn feedback_returns_only_the_final_completed_text_verbatim() {
+        let reply = " { \"summary\": \"Überarbeitet\" }\n";
+        let mut stream = run_events(&["Preface".into(), reply.into()]);
+        assert_eq!(feedback_reply(&stream).as_deref(), Some(reply));
+        stream = step_event("step_start", "step-start");
+        stream.extend(text_event(reply.into()));
+        stream.pop();
+        assert_eq!(feedback_reply(&stream).as_deref(), Some(reply));
+    }
+
+    #[test]
+    fn feedback_explains_provider_limits_without_echoing_private_details() {
+        let mut bytes = step_event("step_start", "step-start");
+        bytes.extend(event_bytes(json!({
+            "type": "error", "timestamp": 10, "sessionID": "session-1",
+            "error": {"type":"quota_exceeded", "status":429, "message":"PRIVATE",
+                      "response":"PRIVATE", "retryAfterMs":null}
+        })));
+        for success in [false, true] {
+            let error = feedback_output(&bytes, success).unwrap_err();
+            assert!(
+                error.contains("limit") && error.contains("model"),
+                "{error}"
+            );
+            assert!(!error.contains("PRIVATE"));
+        }
+        assert!(feedback_output(&run_events(&["{}".into()]), false).is_err());
+    }
+
+    #[test]
+    fn feedback_rejects_tools_errors_mixed_sessions_and_incomplete_output() {
+        let mut start = step_event("step_start", "step-start");
+        assert!(feedback_reply(&start).is_none());
+        start.extend(text_event("{}".into()));
+        let mut other: Value = serde_json::from_slice(&text_event("{}".into())).unwrap();
+        other["sessionID"] = json!("other");
+        other["part"]["sessionID"] = json!("other");
+        let mut unfinished: Value = serde_json::from_slice(&text_event("{}".into())).unwrap();
+        unfinished["part"]["time"]["end"] = Value::Null;
+        for suffix in [
+            step_event("tool_use", "tool"),
+            event_bytes(json!({
+                "type": "error", "timestamp": 10, "sessionID": "session-1",
+                "error": {"message": "PRIVATE"}
+            })),
+            event_bytes(other),
+            event_bytes(unfinished),
+            text_event(" ".into()),
+            b"{broken".to_vec(),
+        ] {
+            assert!(feedback_reply(&[start.clone(), suffix].concat()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn feedback_rejects_empty_and_oversized_prompts_before_launch() {
+        for prompt in [" \n".into(), "x".repeat(MAX_PROMPT_BYTES + 1)] {
+            let error = feedback_text(Path::new("."), &prompt, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "The feedback prompt is empty or exceeds 1 MiB.");
+        }
     }
 
     fn fixture_output(
@@ -2009,6 +2268,25 @@ mod tests {
     }
 
     #[test]
+    fn last_used_model_ignores_feedback_from_other_temporary_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("opencode.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(r#"
+                CREATE TABLE session_v2 (model TEXT, directory TEXT, time_updated INTEGER, agent TEXT);
+                INSERT INTO session_v2 VALUES
+                    ('{"providerID":"example","id":"limited"}', 'C:/temp/old', 2, 'jobfinder-feedback'),
+                    ('{"providerID":"example","id":"selected"}', 'C:/workspace', 1, 'build');
+            "#)
+            .unwrap();
+        assert_eq!(
+            query_last_used_model(&db, Path::new("C:/temp/new")).as_deref(),
+            Some("example/selected")
+        );
+    }
+
+    #[test]
     fn last_used_model_skips_own_missing_and_broken_rows() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("opencode.db");
@@ -2123,6 +2401,7 @@ mod tests {
             Some(90_000),
             vec!["profile.md".into()],
             None,
+            None,
             |_| {},
         )
         .await
@@ -2161,6 +2440,7 @@ mod tests {
             &prompt,
             Some(90_000),
             vec!["profile.md".into()],
+            None,
             None,
             |_| {},
         )

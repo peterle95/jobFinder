@@ -1,0 +1,37 @@
+.document-workspace.letter-workspace { grid-template-columns: repeat(auto-fit, minmax(min(100%, max(36%, 20rem)), 1fr)); }
+.letter-workspace > .helper, .letter-workspace .document-preview { grid-column: 1 / -1; }
+.letter-workspace > .helper { margin-bottom: 0; }
+.letter-workspace .document-preview .document-paper { max-width: 210mm; margin-inline: auto; }
+.review-editor > label, .review-sidebar h4 { margin: 0 0 6px; font-size: 14px; }
+.review-text { position: relative; margin-bottom: 14px; background: white; border-radius: 12px; }
+/* Match the native editor's wrapping and scroll area. Only the textarea paints text. */
+.review-text .review-highlights, .generated-document.document-workspace .review-text textarea {
+  margin: 0; padding: 10px 12px; border-width: 1px; border-radius: inherit; scrollbar-gutter: stable;
+  white-space: pre-wrap; overflow-wrap: break-word; font: 400 13px/1.6 ui-monospace, Consolas, monospace;
+}
+.review-text .review-highlights {
+  position: absolute; inset: 0; overflow: hidden; pointer-events: none; user-select: none;
+  border: 1px solid transparent; color: transparent;
+}
+.review-highlights::after { content: '\200b'; }
+.review-highlights mark { background: #ffe4a0; border-bottom: 2px solid #916100; color: transparent; }
+.generated-document.document-workspace .review-text textarea { position: relative; background: transparent; }
+@media (forced-colors: active) { .review-highlights { forced-color-adjust: none; } }
+.review-sidebar { font-size: 14px; overflow-wrap: anywhere; }
+.review-sidebar h5 { margin: 12px 0 6px; font-size: inherit; }
+.review-sidebar p, .review-sidebar label, .review-sidebar details { margin: 0 0 10px; }
+.review-comment { border-left: 3px solid #916100; padding-left: 12px; margin-bottom: 16px; }
+.review-comment blockquote { margin: 0 0 6px; max-height: 6em; overflow: auto; white-space: pre-wrap; }
+.generated-document.document-workspace .review-comment textarea { min-height: 72px; height: 72px; font-family: inherit; }
+.review-comment button { padding: 6px 10px; font-size: 13px; }
+.letter-workspace .field-error { color: #9b1c1c; font-size: 13px; margin-top: 8px; }
+.review-report { border-top: 1px solid #c7d5e7; margin-top: 14px; }
+.review-report summary { cursor: pointer; color: #244f9c; padding-block: 6px; }
+.review-report pre { white-space: pre-wrap; background: #edf3fc; padding: 12px; }
+.build-notice {
+  position: fixed; right: 1rem; bottom: 1rem; z-index: 20; width: min(28rem, calc(100vw - 2rem));
+  padding: 1rem; border: 1px solid #c7d5e7; border-radius: 12px; color: #172f53; background: white;
+  white-space: normal; overflow-wrap: anywhere; box-shadow: 0 4px 20px #172f5326;
+}
+.build-notice p { margin: 0 0 10px; }
+@media print { .build-notice { display: none; } }

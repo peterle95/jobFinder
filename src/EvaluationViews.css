@@ -113,6 +113,11 @@ body:has(.design-shell) {
   & .strengths { background: oklch(100% 0 0 / .34); border: 1px solid oklch(100% 0 0 / .85); border-radius: 16px; padding: 18px 20px; margin-bottom: 28px; }
   & .strengths h3 { font-size: 13px; margin: 0 0 12px; }
   & .strength { display: flex; gap: 12px; font-size: 13px; margin-top: 8px; }
+  & .finding { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  & .finding .finding-text { flex: 1 1 55%; margin: 0; overflow-wrap: anywhere; }
+  & .finding:has([role="status"]) .finding-text { text-decoration: line-through; }
+  & .correct-finding { min-width: 28px; min-height: 28px; border: 1px solid currentColor; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+  & .correct-finding:hover { background: #8882; }
   & .check { color: oklch(35% .075 155); font-weight: 750; }
   & .section-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
   & .section-head h3 { font-size: 15px; margin: 0; }

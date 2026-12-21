@@ -7,7 +7,8 @@ import type { GeneratedDocument } from './DocumentAuthoring';
 
 const invoke = vi.hoisted(() => vi.fn<typeof import('@tauri-apps/api/core').invoke>());
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'document_language_options'
+  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'opencode_models'
+    ? Promise.resolve({ models: [{ id: 'test/demo', name: 'Demo', efforts: [] }], current: null }) : args[0] === 'document_language_options'
     ? Promise.resolve({ detected: 'english', selected: 'english', english: null, german: null })
     : invoke(...args),
   isTauri: vi.fn(),
@@ -375,7 +376,7 @@ test('Settings chooses the default document generator and saves it with the conf
   expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
   expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
   expect(generator.value).toBe('algorithm');
-  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. No career text leaves the machine.');
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. Generation is local. Apply feedback sends the letter and supporting evidence to OpenCode.');
   fireEvent.change(generator, { target: { value: 'opencode' } });
   expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
@@ -566,6 +567,35 @@ test('Settings waits for qualification removal, preserves failed entries, and al
   fail = false;
   fireEvent.click(remove);
   await screen.findByText('No Remembered Qualifications saved yet.');
+});
+
+test('strength and gap corrections can be undone and submit opposite verdicts together', async () => {
+  const report = { score: 60, recommendation: 'Good match', strengths: ['SQL'], gaps: ['Rust'],
+    criteria: [{ title: 'SQL', status: 'meets', weight: 60 }, { title: 'Rust', status: 'misses', weight: 40 }],
+    uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '1', posting: 'SQL and Rust', lifecycle: 'accepted', acceptedReport: report,
+    reportRunId: '1', createdAt: 'now', snapshots: [], runs: [{ id: '1', lifecycle: 'completed' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation' || command === 'recalculate_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  const remove = await screen.findByRole('button', { name: 'Remove strength: SQL' });
+  const save = screen.getByRole('button', { name: 'Recalculate' });
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole('button', { name: 'Undo correction: SQL' }));
+  expect(save.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove gap: Rust' }));
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+  fireEvent.click(save);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', {
+    evaluation_id: '1', prior_run_id: '1', confirmations: [
+      { criterionIndex: 0, verdict: 'have_not' }, { criterionIndex: 1, verdict: 'have' },
+    ],
+  }));
 });
 
 test.each([
@@ -2355,7 +2385,7 @@ test.each([
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: label }));
   await screen.findByRole('heading', { name: 'Make yourself at home' });
-  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
+  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is needed for freely written documents and Apply feedback. Session work is discarded on restart.', { exact: false })).toBeTruthy();
   await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: label })).toBeTruthy();

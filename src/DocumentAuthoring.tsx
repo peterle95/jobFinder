@@ -3,6 +3,8 @@ import { flushSync } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import DocumentPreview from './DocumentPreview';
 import DocumentExplanation, { decodeExplanation } from './DocumentExplanation';
+import DocumentReview, { applyFeedback, editorText, useGeneratorBuild, type Review } from './DocumentReview';
+import { useOpenCodeModels } from './OpenCodeModels';
 
 type DocumentKind = 'cv' | 'cover_letter';
 type DocumentLanguage = 'english' | 'german';
@@ -11,7 +13,7 @@ type LanguageOptions = { detected: DocumentLanguage | null; selected: DocumentLa
 export type DocumentGenerator = 'algorithm' | 'opencode';
 export const generatorLabels: Record<DocumentGenerator, string> = { algorithm: 'Built-in (on this device)', opencode: 'OpenCode' };
 export const generatorPrivacy: Record<DocumentGenerator, string> = {
-  algorithm: 'Documents are composed on this device from your Primary CV. No career text leaves the machine.',
+  algorithm: 'Documents are composed on this device from your Primary CV. Generation is local. Apply feedback sends the letter and supporting evidence to OpenCode.',
   opencode: 'OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.',
 };
 export type GeneratedDocument = { id: string; kind: DocumentKind; generatedContent: string; content: string; updatedAt: string; generationRunId?: string | null };
@@ -21,7 +23,7 @@ type DirectResult = DirectDocument & { explanation?: unknown };
 type AuthoringRun = { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] };
 type AuthoringEvaluation = { id: string; posting: string; documents: GeneratedDocument[]; runs?: AuthoringRun[] };
 type Origin = 'saved' | 'direct';
-type Pending = { contextKey: string; version: number; action: 'generate' | 'save' | 'website' };
+type Pending = { contextKey: string; version: number; action: 'generate' | 'save' | 'website' | 'feedback' };
 type Options = {
   evaluation: AuthoringEvaluation | null;
   posting: string;
@@ -117,6 +119,13 @@ const generatedBy = (runId: string, provider?: string) => provider === 'local' ?
 // both authoring origins alive even when their workspace is not mounted.
 export function useDocumentAuthoring({ evaluation, posting, paths, availability, defaultGenerator, blocked, onDocumentsChange, refreshActivity, refreshReadiness }: Options) {
   const [drafts, setDrafts] = useState<Record<Origin, Record<string, string>>>({ saved: {}, direct: {} });
+  const [reviews, setReviews] = useState<Record<string, Review>>({});
+  const { trackBuild, buildNotice } = useGeneratorBuild((key, id, status) => setReviews(previous => {
+    const current = previous[key];
+    if (current?.result?.id !== id) return previous;
+    return { ...previous, [key]: { ...current, result: { ...current.result, status } } };
+  }));
+  const reviewEditedDuringRequest = useRef(false);
   const [notices, setNotices] = useState<Record<string, string>>({});
   const noticeVersions = useRef<Record<string, number>>({});
   const [pending, setPending] = useState<Pending | null>(null);
@@ -143,6 +152,8 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   const busy = pending !== null;
   const workBusy = blocked || busy;
   const generator = generatorChoices[contextKey] ?? defaultGenerator;
+  const documents: (DirectResult | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
+  const models = useOpenCodeModels(availability.desktop && availability.opencodeReady, workBusy);
   const shortForm = shortForms.includes(contextKey);
   const setShortForm = (checked: boolean) => setShortForms(previous =>
     checked ? [...previous, contextKey] : previous.filter(key => key !== contextKey));
@@ -150,6 +161,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   // direct tailoring, then OpenCode readiness, then the remaining gates.
   const gate = origin === 'direct' && !availability.desktop ? availability.direct
     : generator === 'opencode' && !availability.opencodeReady ? (origin === 'saved' ? 'Connect OpenCode to generate documents' : 'Connect OpenCode to tailor documents')
+    : generator === 'opencode' && models.gate ? models.gate
     : generator === 'opencode' && origin === 'direct' && !paths?.length ? 'Open Settings to configure your career materials first'
     : availability[origin];
   const languageKey = `${contextKey}@${version}`;
@@ -185,7 +197,6 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     window.addEventListener('focus', check);
     return () => { current = false; window.clearTimeout(timer); window.removeEventListener('focus', check); };
   }, [checkLanguage, evaluationId, languageKey, languageRetry, posting]);
-  const documents: (DirectResult | GeneratedDocument)[] = origin === 'saved' ? evaluation!.documents : directResults[contextKey] ?? [];
   const notice = notices[contextKey] ?? '';
   const keyFor = (document: DirectDocument | GeneratedDocument) => `${contextKey}:${origin === 'saved' && 'id' in document ? document.id : document.kind}`;
   const draftFor = (document: DirectDocument | GeneratedDocument) => drafts[origin][keyFor(document)] ?? document.content;
@@ -288,6 +299,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
   function begin(action: Pending['action']) {
     if (activeRequest.current || blocked) return null;
     const request = { contextKey, version, action };
+    reviewEditedDuringRequest.current = false;
     activeRequest.current = request;
     setPending(request);
     return request;
@@ -303,6 +315,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     resetVersions.current.saved++;
     if (scope === 'all') resetVersions.current.direct++;
     setDrafts(previous => ({ saved: {}, direct: scope === 'all' ? {} : previous.direct }));
+    setReviews(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setNotices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
     setReplacements({});
     setGeneratorChoices(previous => scope === 'all' ? {} : Object.fromEntries(Object.entries(previous).filter(([key]) => key.startsWith('direct:'))));
@@ -316,12 +329,23 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     setNotices(previous => Object.fromEntries(Object.entries(previous).filter(([, notice]) => notice !== opencodeUnavailableNotice)));
   }
 
-  function clearUnchangedDrafts(documents: (DirectDocument | GeneratedDocument)[], startingDrafts: Record<string, string>) {
+  function clearUnchangedDrafts(generated: (DirectDocument | GeneratedDocument)[], startingDrafts: Record<string, string>) {
+    const letter = generated.find(document => document.kind === 'cover_letter');
+    // A comment written during replacement still belongs to the text it was made on.
+    const keep = reviewEditedDuringRequest.current && documents.find(document => document.kind === 'cover_letter');
+    if (letter && !keep) {
+      const key = keyFor(letter);
+      setReviews(previous => {
+        const { [key]: _, ...remaining } = previous;
+        return remaining;
+      });
+    }
     setDrafts(previous => {
       const remaining = { ...previous[origin] };
-      documents.forEach(document => {
+      generated.forEach(document => {
         const key = keyFor(document);
-        if (remaining[key] === startingDrafts[key]) delete remaining[key];
+        if (document === letter && keep) remaining[key] = remaining[keyFor(keep)] ?? keep.content;
+        else if (remaining[key] === startingDrafts[key]) delete remaining[key];
       });
       return { ...previous, [origin]: remaining };
     });
@@ -333,6 +357,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
     const request = begin('generate');
     if (!request) return;
     const requested = generator;
+    const model = requested === 'opencode' && models.model ? { model: models.model } : {};
     const cvOptions = requested === 'algorithm' && kinds.includes('cv') && shortForm ? { shortForm: true } : {};
     const languageRequest = requested === 'algorithm' && override ? { documentLanguage: override } : {};
     let keepLanguage = false;
@@ -346,7 +371,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       : replaceExisting ? 'Replacing generated content from frozen snapshots...' : 'Generating from frozen snapshots...');
     try {
       if (origin === 'saved') {
-        const documents = await invoke<GeneratedDocument[]>('generate_documents', { request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
+        const documents = await invoke<GeneratedDocument[]>('generate_documents', { ...model, request: { evaluationId: evaluation!.id, kinds, replaceExisting, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         onDocumentsChange(evaluation!.id, previous => [...previous.filter(document => !documents.some(saved => saved.kind === document.kind)), ...documents]);
         clearUnchangedDrafts(documents, startingDrafts);
@@ -356,7 +381,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
         try { await refreshActivity?.(evaluation!.id); }
         catch { setNotice('Generated Documents saved. Activity could not be refreshed; reload local history to inspect the generation Run.'); }
       } else {
-        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { request: { posting, paths, kinds, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
+        const result = await invoke<{ documents: DirectDocument[]; explanation: unknown }>('generate_documents_direct', { ...model, request: { posting, paths, kinds, generator: requested, ...cvOptions, ...languageRequest, ...companyRequest } });
         if (!isResetVersionCurrent()) return;
         const documents = result.documents.map(document => ({ ...document, explanation: result.explanation }));
         setDirectResults(previous => ({ ...previous, [contextKey]: [...(previous[contextKey] ?? []).filter(document => !documents.some(fresh => fresh.kind === document.kind)), ...documents] }));
@@ -367,7 +392,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       if (!isResetVersionCurrent()) return;
       const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
       let failureNotice: string;
-      if (code === 'opencode_unavailable' || code === 'provider_error') {
+      if (code === 'model_unavailable') {
+        failureNotice = 'Refresh OpenCode models and choose an available model and effort.';
+      } else if (code === 'opencode_unavailable' || code === 'provider_error') {
         failureNotice = code === 'opencode_unavailable' ? opencodeUnavailableNotice
           : `The OpenCode provider failed (for example quota exceeded or model unavailable). Check the resolved model and billing, then retry${origin === 'saved' ? '; existing documents and edits are preserved.' : '.'}`;
         void refreshReadiness().catch(() => {});
@@ -415,7 +442,7 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
 
   async function cancel() {
     const request = activeRequest.current;
-    if (!request || request.action === 'save' || request.contextKey !== contextKey || request.version !== version) return;
+    if (!request || request.action === 'save' || request.action === 'feedback' || request.contextKey !== contextKey || request.version !== version) return;
     const lookup = request.action === 'website';
     const failed = 'Cancellation could not be requested. Wait for the current terminal outcome, then retry.';
     if (!lookup) setNotice(origin === 'saved' ? 'Cancelling document generation...' : 'Cancelling document tailoring...');
@@ -445,6 +472,39 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       setNotice(`${documentName(document.kind)} submitted edits saved. Any newer edits remain unsaved.`);
     } catch { setNotice(`${documentName(document.kind)} edits could not be saved. The local draft remains available.`); }
     finally { finish(request); }
+  }
+
+  const feedbackGate = !availability.desktop ? 'Open the desktop app to apply feedback.'
+    : !availability.opencodeReady ? 'Connect OpenCode in Settings to apply feedback.' : models.gate;
+  const localRequest = pending?.contextKey === contextKey && pending.version === version;
+  const setDraft = (key: string, value: string) => setDrafts(previous => ({ ...previous, [origin]: { ...previous[origin], [key]: value } }));
+
+  async function submitReview(document: DirectDocument | GeneratedDocument, review: Review) {
+    if (feedbackGate) return;
+    const request = begin('feedback');
+    if (!request) return;
+    const key = keyFor(document);
+    const before = { original: review.original, draft: editorText(draftFor(document)), comments: review.comments };
+    const source = origin === 'saved' && 'id' in document ? { evaluationId, documentId: document.id } : { paths };
+    setReviews(previous => ({ ...previous, [key]: { ...review, error: undefined } }));
+    try {
+      const feedback = await applyFeedback({ ...before, posting, ...source }, models.model);
+      if (feedback.status === 'pending') trackBuild({ key, id: feedback.id });
+      if (!isResetVersionCurrent()) return;
+      const current = !reviewEditedDuringRequest.current;
+      const result = { ...feedback, before, canUndo: current };
+      if (current) setDraft(key, feedback.corrected);
+      setReviews(previous => ({ ...previous, [key]: current
+        ? { original: feedback.corrected, comments: [], result }
+        : { ...previous[key], result, error: 'The letter or comments changed during review. Your newer edits were kept. Compare the returned correction below.' } }));
+    } catch (error) {
+      if (!isResetVersionCurrent()) return;
+      // The native review command returns fixed, user-facing strings, not provider output.
+      const message = typeof error === 'string' ? error
+        : 'Feedback could not be applied. Your draft and comments are preserved. Check OpenCode in Settings, then retry.';
+      setReviews(previous => ({ ...previous, [key]: { ...previous[key], error: message } }));
+      if (error === 'OpenCode was not found.') void refreshReadiness().catch(() => {});
+    } finally { finish(request); }
   }
 
   async function copy(document: DirectDocument | GeneratedDocument) {
@@ -551,6 +611,9 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       }}>
       {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
     </select></label>
+    {models.picker}
+    {generator === 'opencode' && models.trigger}
+    {generator === 'algorithm' && !documents.some(document => document.kind === 'cover_letter') && models.feedbackTrigger}
     {generator === 'algorithm' && <div>
       <label>Document Language<select value={language ?? ''} disabled={workBusy || !checkLanguage || !options}
         aria-describedby={describedBy(`${gateId}-language`, !!cvGate && `${gateId}-cv`)}
@@ -590,20 +653,35 @@ export function useDocumentAuthoring({ evaluation, posting, paths, availability,
       const run = 'id' in document && document.generationRunId ? evaluation?.runs?.find(item => item.id === document.generationRunId) : undefined;
       // Saved documents read the explanation their generation Run recorded; documents from before it have none.
       const explanation = 'id' in document ? decodeExplanation(run?.diagnostics?.find(diagnostic => diagnostic.kind === 'document_explanation')?.content) : document.explanation;
-      return <section className="generated-document document-workspace" key={key}><div>
-        {origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, run?.provider) : 'Generation Run unavailable for this older document.'}</p>}
-        <label>{label}<textarea aria-label={`${origin === 'direct' ? 'Tailored ' : ''}${label}`} value={draft}
-          onChange={event => setDrafts(previous => ({ ...previous, [origin]: { ...previous[origin], [key]: event.target.value } }))} /></label>
-        <div className="actions">
-          {origin === 'saved' && 'id' in document && <button type="button" onClick={() => void save(document)} disabled={!availability.desktop || workBusy || !(key in drafts.saved)}>Save {label}</button>}
-          <button type="button" onClick={() => void copy(document)}>Copy {label}</button>
-          <button type="button" className="primary" onClick={() => print(document)} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>
-        </div></div>
+      const editorLabel = `${origin === 'direct' ? 'Tailored ' : ''}${label}`;
+      const provenance = origin === 'saved' && 'id' in document && <p className="helper">{document.generationRunId ? generatedBy(document.generationRunId, run?.provider) : 'Generation Run unavailable for this older document.'}</p>;
+      const actions = <>
+        {origin === 'saved' && 'id' in document && <button type="button" onClick={() => void save(document)} disabled={!availability.desktop || workBusy || !(key in drafts.saved)}>Save {label}</button>}
+        <button type="button" onClick={() => void copy(document)}>Copy {label}</button>
+        <button type="button" className="primary" onClick={() => print(document)} disabled={workBusy || !draft.trim()}>Print / Save as PDF</button>
+      </>;
+      const letter = document.kind === 'cover_letter';
+      const review = reviews[key] ?? { original: editorText(origin === 'saved' && 'generatedContent' in document ? document.generatedContent : document.content), comments: [] };
+      return <section className={`generated-document document-workspace${letter ? ' letter-workspace' : ''}`} key={key}>
+        {letter ? <>
+          {provenance}
+          <DocumentReview key={version} label={editorLabel} draft={editorText(draft)} review={review} busy={workBusy} applying={localRequest && pending.action === 'feedback'} gate={feedbackGate} modelPicker={models.feedbackTrigger}
+            onEdit={(updated, value) => {
+              if (localRequest) reviewEditedDuringRequest.current = true;
+              setReviews(previous => ({ ...previous, [key]: updated }));
+              if (value !== undefined) setDraft(key, value);
+            }}
+            onApply={() => void submitReview(document, review)}>{actions}</DocumentReview>
+        </> : <div>
+          {provenance}
+          <label>{label}<textarea aria-label={editorLabel} value={draft} onChange={event => setDraft(key, event.target.value)} /></label>
+          <div className="actions">{actions}</div>
+        </div>}
         <DocumentPreview markdown={draft} label={label} printable={document === activePrintDocument} />
         <DocumentExplanation kind={document.kind} explanation={explanation} />
       </section>;
     })}
   </section>;
   const savedCv = evaluation?.documents.find(document => document.kind === 'cv');
-  return { busy, workspace, reset, readinessRestored, suggestCompany: () => void suggestCompany(), cvMarkdown: savedCv ? drafts.saved[`saved:${evaluation!.id}:${savedCv.id}`] ?? savedCv.content : undefined };
+  return { busy, workspace, buildNotice, reset, readinessRestored, suggestCompany: () => void suggestCompany(), cvMarkdown: savedCv ? drafts.saved[`saved:${evaluation!.id}:${savedCv.id}`] ?? savedCv.content : undefined };
 }

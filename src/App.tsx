@@ -7,6 +7,7 @@ import { DesignShell, StartView, ReportView, criterionExplanation, type DesignSc
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
 const DesignPreview = import.meta.env.DEV ? lazy(() => import('./DesignPreview')) : null;
+const LearningHistory = lazy(() => import('./LearningHistory'));
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
@@ -95,7 +96,7 @@ const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCO
 const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
   gemini: 'Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.',
-  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only if you choose it as the document generator.',
+  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe. OpenCode is separate and handles optional document generation and feedback.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
   'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
   laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
@@ -115,7 +116,7 @@ const isCommunityEndpoint = (endpoint?: string) => {
   catch { return false; }
 };
 
-const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.';
+const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is needed for freely written documents and Apply feedback. Session work is discarded on restart.';
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
 
@@ -340,6 +341,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [notice, setNotice] = useState('Loading local setup...');
   const [layaWarning, setLayaWarning] = useState<string | null>(null);
   const [localEngine, setLocalEngine] = useState('Julia-1');
+  const [learningExpanded, setLearningExpanded] = useState(false);
   const desktop = isTauri();
 
   function pickProvider(value: string) {
@@ -481,6 +483,15 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         <p className="helper">{sessionNote} Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
         {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
         {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} initialSearch={qualificationSearch} />}
+        {desktop && <section className="glass qualifications-card" aria-labelledby="learning-title">
+          <h2><button type="button" className="qualification-toggle" aria-expanded={learningExpanded} aria-controls="learning-history" onClick={() => setLearningExpanded(!learningExpanded)}>
+            <span><span id="learning-title">Learning History</span><span className="helper">Writing Preferences, Document Reviews and the Development Harness</span></span>
+            <span className="disclosure-arrow" aria-hidden="true">{learningExpanded ? '−' : '+'}</span>
+          </button></h2>
+          <div id="learning-history" hidden={!learningExpanded}>{learningExpanded && <Suspense fallback={<p>Loading Learning History…</p>}>
+            <LearningHistory disabled={busy || workBusy} />
+          </Suspense>}</div>
+        </section>}
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="setup-heading">
             <div className="setup-kicker"><p className="eyebrow">01 / Foundation</p><span className="badge setup-device">
@@ -933,6 +944,26 @@ function EvaluationApp() {
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || workBusy;
+    function undo() {
+      setConfirmations(previous => {
+        const { [index]: _, ...remaining } = previous;
+        return remaining;
+      });
+    }
+    if (heading === 'strength' || heading === 'gap') {
+      const strength = heading === 'strength';
+      if (evaluation?.acceptedReport?.criteria[index]?.status !== (strength ? 'meets' : 'misses')) return null;
+      const verdict = strength ? 'have_not' : 'have';
+      const label = pending ? `Undo correction: ${item}` : `Remove ${heading}: ${item}`;
+      return <>
+        {pending && <span className="helper" role="status">Pending: {confirmationLabels[pending]}</span>}
+        <button type="button" className="correct-finding" aria-label={label} disabled={disabled}
+          title={pending ? 'Undo' : confirmationLabels[verdict]}
+          onClick={pending ? undo : () => setConfirmations(previous => ({ ...previous, [index]: verdict }))}>
+          {pending ? 'Undo' : '×'}
+        </button>
+      </>;
+    }
     return <div className="choices" role="group" aria-label={`${heading}: ${item}`}>
       {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {confirmationLabels[suggestion.verdict]}</button> : <>
         <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
@@ -940,7 +971,7 @@ function EvaluationApp() {
         <button type="button" aria-label="I don't have this" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don’t have this</button>
       </>}
       {pending && <><span className="helper">Pending: {confirmationLabels[pending]}</span>
-        <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
+        <button type="button" disabled={disabled} onClick={undo}>Undo</button></>}
       {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
     </div>;
   }
@@ -953,7 +984,7 @@ function EvaluationApp() {
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
 
-  const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
+  const status = <><AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />{authoring.buildNotice}</>;
   if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
   const selectedVersion = selectionVersion.current;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics} historyRevision={historyRevision}

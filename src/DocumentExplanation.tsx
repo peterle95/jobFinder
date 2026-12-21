@@ -1,3 +1,5 @@
+import { ruleLabels } from './writingPreferences';
+
 // "What went into this document" (plan section 2.5): the document_explanation
 // a generation Run recorded. Anything missing or malformed shows nothing.
 type Company = { name: string | null; role: string | null; focus: string | null; source: string | null; sourceUrl: string | null };
@@ -8,7 +10,7 @@ type Company = { name: string | null; role: string | null; focus: string | null;
 type MatchedKind = 'requirement' | 'fallback';
 type LetterLine = { text: string; job: string | null; matched: MatchedKind; companyMatched: boolean; requirement: string | null };
 type PreparedParagraph = { title: string; slot: string };
-type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; preparedParagraphs: PreparedParagraph[]; warnings: string[] };
+type CoverLetter = { form: string; lines: LetterLine[]; dropped: number; technologies: string[]; preparedParagraphs: PreparedParagraph[]; warnings: string[]; appliedRules: string[] };
 type Requirement = { title: string; status: string; evidence: { job: string | null; text: string }[] };
 type Explanation = { generator: 'algorithm' | 'opencode'; company: Company | null; coverLetter: CoverLetter | null; cv: { requirements: Requirement[] } | null; truncated: boolean };
 
@@ -40,7 +42,8 @@ function parseCoverLetter(value: unknown): CoverLetter | null {
       ? [{ title: paragraph.title, slot: paragraph.slot }] : [];
   }) : [];
   const warnings = Array.isArray(fields.warnings) ? fields.warnings.filter((warning): warning is string => typeof warning === 'string') : [];
-  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies, preparedParagraphs, warnings };
+  const appliedRules = Array.isArray(fields.appliedRules) ? fields.appliedRules.filter((id): id is string => typeof id === 'string' && Object.hasOwn(ruleLabels, id)) : [];
+  return lines && { form: fields.form, lines, dropped: fields.dropped, technologies, preparedParagraphs, warnings, appliedRules };
 }
 
 function parseCv(value: unknown): Explanation['cv'] {
@@ -98,6 +101,8 @@ export default function DocumentExplanation({ kind, explanation }: { kind: 'cv' 
     const letter = parsed.coverLetter;
     body = <>
       {parsed.company && <CompanyFacts company={parsed.company} />}
+      {letter.appliedRules.length > 0 && <><h5>Writing Preferences applied</h5>
+        <ul>{letter.appliedRules.map(rule => <li key={rule}>{ruleLabels[rule]}</li>)}</ul></>}
       {letter.form === 'neutral' && <p className="helper">No company description was used.</p>}
       {letter.form === 'company' && <p className="helper">No CV line matched the company description.</p>}
       {letter.technologies.length > 0 && <p>Technologies in the opening (named in the posting and in your CV): {letter.technologies.join(', ')}</p>}

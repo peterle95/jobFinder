@@ -74,12 +74,12 @@ export function ReportView({ screen, report, run, lifecycle, selectedCriterion, 
         <h2>{report.recommendation}</h2><p>A starting point for reviewing the evidence, not a final decision.</p><a className="link" href="#requirements" onClick={event => { event.preventDefault(); onNavigate('breakdown'); }}>Requirements &amp; why they match ↗</a>
         <small>{sample ? <>Supplied example result.<br />Your review selections are saved locally; the example score remains unchanged.</> : <>Review the evidence, then confirm your experience. Recalculate to save your choices in a new Run.</>}</small>
       </aside><section className="panel glass"><div className="panel-head"><p className="eyebrow">Review your fit</p><h2>What’s clear. What needs context.</h2><p>Confirm your experience where the available evidence is incomplete.</p></div>
-        {report.strengths.length > 0 && <section className="strengths"><h3>Established strengths</h3>{report.strengths.map(text => <div className="strength" key={text}><span className="check" aria-hidden="true">✓</span><span>{text}</span></div>)}</section>}
+        {report.strengths.length > 0 && <section className="strengths"><h3>Established strengths</h3>{report.strengths.map(text => <div className="strength finding" key={text}><span className="check" aria-hidden="true">✓</span><span className="finding-text">{text}</span>{!sample && renderControls(text, 'strength')}</div>)}</section>}
         <section><div className="section-head"><h3>Needs your confirmation</h3><span aria-live="polite">{reviewed} of {report.uncertainty.length} reviewed</span></div>
           {report.uncertainty.map(text => <div className="requirement" key={text}><p>{text}</p>{renderControls(text, 'Uncertainty')}</div>)}
           {!report.uncertainty.length && <p>No requirements need confirmation.</p>}
         </section>
-        {(['gaps', 'conflicts'] as const).map(key => report[key].length > 0 && <section className="report-notes" key={key}><h3>{key[0].toUpperCase() + key.slice(1)}</h3>{report[key].map(text => <div className="requirement" key={text}><p>{text}</p></div>)}</section>)}
+        {(['gaps', 'conflicts'] as const).map(key => report[key].length > 0 && <section className="report-notes" key={key}><h3>{key[0].toUpperCase() + key.slice(1)}</h3>{report[key].map(text => <div className="requirement finding" key={text}><p className="finding-text">{text}</p>{!sample && key === 'gaps' && renderControls(text, 'gap')}</div>)}</section>)}
         {sample && <p className="notice">12 of the 13 requirement texts are visible across the supplied screenshots. The unseen requirement is not reproduced here.</p>}
       </section></div>
     </>}

@@ -7,6 +7,7 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(Store::new(root.join("app"), root.join("webview")))
         .manage(Session::default())
         .manage(ActiveOperations::default())
+        .manage(opencode::catalog::Catalog::default())
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,

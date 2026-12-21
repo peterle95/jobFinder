@@ -1,0 +1,28 @@
+.model-trigger {
+  display: grid; gap: 3px; text-align: left; width: fit-content; max-width: 100%; margin: 0 0 14px;
+  font-size: 13px; overflow-wrap: anywhere; white-space: normal;
+}
+.model-trigger span, .model-list small, .model-toolbar { color: #506583; font-size: 12px; font-weight: 400; }
+.model-picker {
+  width: min(32rem, calc(100vw - 32px)); max-height: 90dvh; padding: 22px;
+  border: 1px solid #c7d5e7; border-radius: 18px; color: #14243a; background: #f7faff;
+  box-shadow: 0 20px 70px #1124443b; overscroll-behavior: contain; overflow-wrap: anywhere;
+}
+.model-picker::backdrop { background: #11244457; overflow: hidden; overscroll-behavior: contain; }
+.model-picker h1 { margin: 0; font-size: 20px; }
+.model-picker .helper { margin: 6px 0 14px; }
+.model-picker label { display: grid; gap: 6px; margin: 0; font-size: 14px; }
+.model-picker select, .model-picker input[type=search] {
+  min-width: 0; width: 100%; padding: 10px 12px; border: 1px solid #8294ac;
+  border-radius: 10px; background: white; font: inherit; font-weight: 400;
+}
+.model-toolbar { display: flex; align-items: center; justify-content: space-between; margin-block: 8px; }
+.model-picker .model-toolbar button { font-size: 12px; padding: 4px 10px; }
+.model-list { max-height: min(33dvh, 18rem); overflow: auto; margin: 0 0 14px; }
+.model-list label { grid-template-columns: auto 1fr; align-items: center; gap: 10px; padding: 9px; border-radius: 10px; cursor: pointer; }
+.model-list label:hover { background: #e9f1fb; }
+.model-list label:has(:checked) { background: #dceaff; }
+.model-list input[type=radio] { width: 17px; height: 17px; min-height: 0; margin: 0; accent-color: #235db9; }
+.model-list small { display: block; }
+.model-picker .actions { justify-content: flex-end; }
+@media print { .model-trigger, .model-picker { display: none; } }
