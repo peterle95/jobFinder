@@ -54,7 +54,7 @@ Select **Print / Save as PDF** beside the document's Save/Copy actions, choose *
 
 PDF regression check (requires Chrome and Python with `pypdf`): `python scripts/check-cv-pdf.py --browser "C:\Program Files\Google\Chrome\Application\chrome.exe"`. With browser headers enabled and the production stylesheet, it prints a multi-page CV and a UK-style cover letter with a 400-word body. It checks that this letter fits on one page and that only the selected document's text appears on A4 pages.
 
-To tailor without an Evaluation, paste a posting and use **Generate tailored CV**, **Generate tailored cover letter**, or **Generate tailored both**. The chosen generator uses the posting and current authorized Career Materials. These drafts remain unsaved; copy or print them before starting a new Evaluation or leaving the app. Changing the posting hides drafts from another posting; returning restores that posting's tailored result and its edits.
+To tailor without an Evaluation, paste a posting, open **Documents**, and choose a CV, a cover letter, or both. The chosen generator uses the posting and current authorized Career Materials. These drafts remain unsaved; copy or print them before starting a new Evaluation or leaving the app. Changing the posting hides drafts from another posting; returning restores that posting's tailored result and its edits.
 
 ### Choose the OpenCode model
 

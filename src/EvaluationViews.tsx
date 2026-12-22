@@ -1,6 +1,7 @@
-import { useEffect, useId, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Criterion, Report, Run } from './App';
 import './EvaluationViews.css';
+import './SplitWorkspace.css';
 
 export type DesignScreen = 'index' | 'start' | 'review' | 'breakdown' | 'evidence';
 const resultLabels: Record<string, string> = { meets: 'Meets', partially_meets: 'Partially meets', unknown: 'Unknown', misses: 'Misses', conflicts: 'Conflicts' };
@@ -42,6 +43,102 @@ export function StartView({ posting, onPosting, onPostingBlur, onSubmit, canStar
       <div className="step"><span className="num">03</span><div><strong>Look beyond the score</strong><p>See what matches and where more evidence is needed.</p></div></div><div className="safe">Windows-first · Read-only sources</div>
     </aside></div>
   </main>;
+}
+
+const splitTasks = ['Evaluate', 'Documents'] as const;
+export type SplitTask = typeof splitTasks[number];
+
+export function SplitWorkspace({
+  posting, onPosting, onPostingBlur, onSubmit, canStart, running, onCancel, canCancel,
+  task, onTask, sources, settings, readiness, onSettings, onHistory, onNew,
+  documents, documentsBusy, status, notice, runInfo, children,
+}: {
+  posting: string; onPosting: (posting: string) => void; onPostingBlur: () => void;
+  onSubmit: () => void; canStart: boolean; running: boolean; onCancel: () => void; canCancel: boolean;
+  task: SplitTask; onTask: (task: SplitTask) => void;
+  sources: { path: string; primary?: 'English' | 'German' }[];
+  settings: ReactNode; readiness: ReactNode; onSettings: () => void; onHistory: () => void; onNew: () => void;
+  documents: ReactNode; documentsBusy: boolean; status: ReactNode; notice: string; runInfo: ReactNode; children?: ReactNode;
+}) {
+  const id = useId();
+  const startButton = useRef<HTMLButtonElement>(null);
+  const announcement = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    const active = document.activeElement;
+    if (notice && (active === document.body || (active === startButton.current && startButton.current?.disabled))) {
+      announcement.current?.focus();
+    }
+  }, [notice]);
+
+  return <div className="split-workspace">
+    <header className="split-header">
+      <a className="split-brand" href="#main" onClick={event => { event.preventDefault(); onNew(); }}><span aria-hidden="true">jf</span>jobFinder</a>
+      <nav aria-label="Workspace">
+        <button className="split-button" type="button" aria-label="Local History" onClick={onHistory}>History</button>
+        <button className="split-button" type="button" onClick={onSettings}>Settings</button>
+      </nav>
+    </header>
+    <main className="split-main" id="main" tabIndex={-1}>
+      <h1>New application</h1>
+      <div className="split-editor">
+        <form className="split-card split-posting" id={`${id}-form`} aria-busy={running}
+          onSubmit={event => { event.preventDefault(); if (canStart) onSubmit(); }}>
+          <div className="split-posting-bar">
+            <label htmlFor="posting">Job posting</label>
+            <small>{posting.length.toLocaleString()} {posting.length === 1 ? 'character' : 'characters'}</small>
+          </div>
+          <textarea id="posting" placeholder="Paste a job posting here…" required value={posting}
+            onChange={event => onPosting(event.target.value)} onBlur={onPostingBlur} autoComplete="off" spellCheck={false} />
+        </form>
+        <div className="split-status">{status}</div>
+      </div>
+      <aside className="split-card split-tasks" aria-label="Application tasks">
+        <div className="split-activity">
+          <p ref={announcement} className="split-notice" role="status" tabIndex={-1}>{notice}</p>
+          {running && <>
+            {runInfo}
+            <button type="button" className="split-button split-secondary" onClick={onCancel} disabled={!canCancel}>Cancel active Run</button>
+          </>}
+        </div>
+        <div className="split-tabs" role="tablist" aria-label="Application task" onKeyDown={event => {
+          const index = event.key === 'Home' ? 0 : event.key === 'End' ? 1
+            : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? 1 - splitTasks.indexOf(task) : -1;
+          if (index < 0) return;
+          event.preventDefault();
+          event.currentTarget.querySelectorAll('button')[index].focus();
+          onTask(splitTasks[index]);
+        }}>
+          {splitTasks.map((name, index) => <button className="split-button" key={name} type="button" role="tab" id={`${id}-tab-${index}`}
+            aria-controls={`${id}-panel-${index}`} aria-selected={task === name} tabIndex={task === name ? 0 : -1}
+            onClick={event => { event.currentTarget.focus(); onTask(name); }}>{name}</button>)}
+        </div>
+        <div className="split-evaluate" id={`${id}-panel-0`} role="tabpanel" aria-labelledby={`${id}-tab-0`} hidden={task !== 'Evaluate'}>
+          <h2>Compare with</h2>
+          {sources.length ? <ul className="split-sources" role="list">{sources.map(({ path, primary }, index) => <li key={path}>
+            <span className="split-source-icon" aria-hidden="true">{primary ? 'CV' : String(index + 1).padStart(2, '0')}</span>
+            <div><strong title={path}>{path.split(/[\\/]/).pop() || path}</strong>
+              <small>{primary ? `${primary} Primary CV` : 'Read-only career material'}</small></div>
+          </li>)}</ul> : <p className="split-help">No career materials configured.</p>}
+          <details className="split-settings">
+            <summary>Evaluation settings</summary>
+            {settings}
+            <button type="button" className="split-button split-secondary" onClick={onSettings}>Manage sources</button>
+          </details>
+          {readiness}
+          <button ref={startButton} type="submit" className="split-button split-primary" form={`${id}-form`} disabled={!canStart}>
+            {running ? 'Evaluating…' : 'Start Evaluation'} <span aria-hidden="true">→</span>
+          </button>
+          {documentsBusy && <p className="split-help" role="status">Document work is in progress. Switch to Documents to view its status or cancel.</p>}
+        </div>
+        <div className="split-documents" id={`${id}-panel-1`} role="tabpanel" aria-labelledby={`${id}-tab-1`} hidden={task !== 'Documents'}>
+          {/* Mount the dialogs only on their active tab; the authoring hook owns the drafts. */}
+          {task === 'Documents' && documents}
+        </div>
+      </aside>
+      {children && <div className="split-context">{children}</div>}
+    </main>
+  </div>;
 }
 
 function DecisionMethod({ evidence = false }: { evidence?: boolean }) {

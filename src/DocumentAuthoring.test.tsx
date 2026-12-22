@@ -20,14 +20,14 @@ const directResult = (documents: unknown[], explanation: unknown = null) => ({ d
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
-  generator = 'algorithm', opencodeReady = true, runs, desktop = true }: {
+  generator = 'algorithm', opencodeReady = true, runs, desktop = true, split = false }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
-  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean;
+  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean; split?: boolean;
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
     evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments, runs } : null,
-    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false,
+    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false, split,
     onDocumentsChange: (id, update) => setDocuments(previous => ({ ...previous, [id]: update(previous[id] ?? initialDocuments) })),
     refreshReadiness: () => invoke('run_diagnostics'),
   });
@@ -1329,6 +1329,41 @@ test('invalid company details show fixed messages and block only cover letters',
     expect(letter.disabled).toBe(false);
   }
   expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
+});
+
+test('split authoring applies company details and Short form only to the selected outputs', async () => {
+  vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cv', content: savedCv.content }]));
+  render(<AuthoringDesk split />);
+  const output = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Output' });
+  expect(Array.from(output.options, option => option.text)).toEqual(['CV + cover letter', 'CV', 'Cover letter']);
+  expect(output.value).toBe('both');
+  await screen.findByText('Detected from the posting.');
+
+  const company = 'Company details';
+  const generate = 'Generate';
+  fireEvent.click(screen.getByText(company, { selector: 'summary' }));
+  fireEvent.change(field('Role'), { target: { value: '<b>Engineer</b>' } });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: generate, description: 'Check Company details before generating a cover letter.' }).disabled).toBe(true);
+
+  fireEvent.change(output, { target: { value: 'cover_letter' } });
+  expect(screen.queryByLabelText('Short form')).toBeNull();
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: generate });
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(invoke).not.toHaveBeenCalledWith('generate_documents_direct', expect.anything());
+
+  fireEvent.change(output, { target: { value: 'cv' } });
+  expect(screen.queryByText(company, { selector: 'summary' })).toBeNull();
+  fireEvent.click(screen.getByText('Tailoring options', { selector: 'summary' }));
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Short form' }));
+  await clickGenerate(generate);
+  expect(invoke).toHaveBeenLastCalledWith('generate_documents_direct', {
+    request: { posting: 'Rust engineer', paths, kinds: ['cv'], generator: 'algorithm', shortForm: true },
+  });
+  await screen.findByRole('button', { name: 'Open CV' });
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Short form' }).checked).toBe(false);
+  fireEvent.change(output, { target: { value: 'both' } });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Replace selected' }).disabled).toBe(true);
 });
 
 test('company details belong to one Evaluation and are cleared by reset', async () => {
