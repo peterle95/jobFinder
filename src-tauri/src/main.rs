@@ -4,9 +4,11 @@ mod active_operation;
 mod command_store;
 mod company;
 mod company_site;
+mod development;
 mod documents;
 mod evaluation;
 mod evaluation_run;
+mod feedback;
 mod frozen_documents;
 mod jev;
 mod opencode;
@@ -412,10 +414,13 @@ async fn document_language_options(
 #[tauri::command]
 async fn generate_documents(
     request: storage::GenerateDocumentsRequest,
+    model: Option<String>,
+    catalog: tauri::State<'_, opencode::catalog::Catalog>,
     store: tauri::State<'_, Store>,
     session: tauri::State<'_, Session>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<Vec<storage::GeneratedDocument>, storage::StorageError> {
+    catalog.check(model.as_deref())?;
     let loaded = store.load();
     let generator =
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
@@ -458,7 +463,8 @@ async fn generate_documents(
         let generation = frozen_documents::execute(&config, generator, frozen_documents::Origin::Evaluation {
             posting: &evaluation.posting, report: accepted_report, snapshots: &evaluation.snapshots,
             prepared_paragraphs: evaluation.prepared_paragraphs.as_deref(),
-        }, &kinds, company.as_ref(), request.short_form, request.document_language, &operation).await?;
+        }, &kinds, company.as_ref(), request.short_form, request.document_language,
+            &feedback::preferences(&store, &kinds)?, model.as_deref(), &operation).await?;
         storage::persist_generation(
             &pool,
             &request.evaluation_id,
@@ -477,9 +483,12 @@ async fn generate_documents(
 #[tauri::command]
 async fn generate_documents_direct(
     request: storage::DirectDocumentsRequest,
+    model: Option<String>,
+    catalog: tauri::State<'_, opencode::catalog::Catalog>,
     store: tauri::State<'_, Store>,
     active_runs: tauri::State<'_, ActiveOperations>,
 ) -> Result<storage::DirectDocuments, storage::StorageError> {
+    catalog.check(model.as_deref())?;
     let loaded = store.load();
     let generator =
         frozen_documents::Generator::resolve(request.generator.as_deref(), loaded.config.as_ref())?;
@@ -513,6 +522,8 @@ async fn generate_documents_direct(
         company.as_ref(),
         request.short_form,
         request.document_language,
+        &feedback::preferences(&store, &kinds)?,
+        model.as_deref(),
         &operation,
     )
     .await?;
@@ -630,6 +641,7 @@ fn main() {
                 app.path().app_local_data_dir()?,
             ));
             app.manage(ActiveOperations::default());
+            app.manage(opencode::catalog::Catalog::default());
             app.manage(Session::default());
             Ok(())
         })
@@ -641,6 +653,7 @@ fn main() {
             provision_database,
             run_diagnostics,
             run_opencode,
+            opencode::catalog::opencode_models,
             snapshot_sources,
             create_evaluation,
             persist_run,
@@ -652,6 +665,11 @@ fn main() {
             generate_documents,
             generate_documents_direct,
             save_generated_document,
+            feedback::apply_document_feedback,
+            feedback::feedback_history,
+            feedback::feedback_status,
+            feedback::configure_development_harness,
+            feedback::update_writing_preference,
             load_evaluation,
             list_evaluations,
             delete_evaluation,
@@ -833,6 +851,7 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveOperations::default())
+            .manage(opencode::catalog::Catalog::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,
@@ -1028,6 +1047,7 @@ mod tests {
                 temp.path().join("webview"),
             ))
             .manage(ActiveOperations::default())
+            .manage(opencode::catalog::Catalog::default())
             .manage(Session::default())
             .invoke_handler(tauri::generate_handler![
                 load_config,

@@ -117,8 +117,8 @@ pub struct Loaded {
 }
 
 pub struct Store {
-    directory: PathBuf,
-    webview_directory: PathBuf,
+    pub(crate) directory: PathBuf,
+    pub(crate) webview_directory: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -156,7 +156,7 @@ fn resolved_destination(path: &Path) -> std::io::Result<PathBuf> {
         .join(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?))
 }
 
-fn directory(value: &str) -> Result<PathBuf, Diagnostic> {
+pub(crate) fn directory(value: &str) -> Result<PathBuf, Diagnostic> {
     let path = Path::new(value);
     if !path.is_absolute() {
         return Err(config_error("invalid", "Choose absolute, existing repository and working directories. No source files will be opened."));

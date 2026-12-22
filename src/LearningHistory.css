@@ -1,0 +1,10 @@
+.learning-history { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.learning-history h3 { margin-top: 20px; }
+.learning-history h4, .learning-history h5 { margin: 0; font-size: inherit; }
+.learning-history h4:target { outline: 2px solid #244f9c; outline-offset: 3px; }
+.learning-history p, .learning-history ul { margin-block: 8px; }
+.learning-history .actions { gap: 10px; align-items: end; margin-block: 10px; }
+.learning-history .actions label { margin: 0; }
+.learning-history select { display: block; min-height: 44px; margin-top: 6px; padding: 8px; border: 1px solid #8294ac; border-radius: 12px; font: inherit; color: inherit; background: #ffffffc9; }
+.learning-history a { color: #244f9c; }
+.learning-history .criterion ul { padding-inline-start: 20px; white-space: pre-wrap; }

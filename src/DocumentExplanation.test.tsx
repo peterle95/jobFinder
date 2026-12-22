@@ -12,6 +12,14 @@ const explanation = (overrides: Record<string, unknown>) => ({ version: 1, gener
 const letter = (form: string, lines: unknown[], dropped = 0) => ({ form, lines, dropped });
 const panel = () => screen.getByText('What went into this document').closest('details')!;
 
+test('the letter shows only recognized Writing Preferences recorded by that generation', () => {
+  render(<DocumentExplanation kind="cover_letter" explanation={explanation({
+    coverLetter: { ...letter('neutral', []), appliedRules: ['omit_enclosure', 'unknown_rule', null] },
+  })} />);
+  expect(panel().textContent).toContain('Omit the enclosure line');
+  expect(panel().textContent).not.toContain('unknown_rule');
+});
+
 test('Prepared Paragraph warnings appear without opening the explanation', () => {
   const warning = 'Skipped Prepared Paragraph Availability (line 3): invalid metadata or prose.';
   render(<DocumentExplanation kind="cover_letter" explanation={explanation({

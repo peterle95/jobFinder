@@ -1,5 +1,6 @@
 //! Frozen document execution for saved Evaluations and ephemeral direct drafts.
 //! Callers own input capture/storage and retain their operation guard through persistence.
+pub(crate) mod preferences;
 #[cfg(test)]
 use crate::operation_tests;
 use crate::{
@@ -125,7 +126,7 @@ struct Produced {
 
 /// Run the chosen generator on captured inputs, settle cancellation and cleanup,
 /// then return exactly the requested documents.
-// Eight distinct execution inputs; bundling them would churn every caller for no behavior gain.
+// The execution inputs are captured once before the acceptance handoff.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     config: &Config,
@@ -135,6 +136,8 @@ pub(crate) async fn execute(
     company: Option<&storage::CompanyContext>,
     short_form: bool,
     requested_language: Option<DocumentLanguage>,
+    preferences: &[preferences::Preference],
+    model: Option<&str>,
     operation: &Operation<'_>,
 ) -> Result<storage::GenerationAttempt, storage::StorageError> {
     let started = std::time::Instant::now();
@@ -182,6 +185,7 @@ pub(crate) async fn execute(
         snapshots: &snapshots,
         kinds,
         company: company_without_excerpt.as_ref().or(company),
+        preferences,
         started,
     };
     let produced = match generator {
@@ -217,7 +221,7 @@ pub(crate) async fn execute(
             )
         }
         Generator::OpenCode => {
-            opencode_attempt(config, &origin, &inputs, prefix, operation).await?
+            opencode_attempt(config, &origin, &inputs, prefix, model, operation).await?
         }
     };
     #[cfg(test)]
@@ -253,6 +257,7 @@ struct Inputs<'a> {
     /// Confirmed company details; both generators use them only in the cover
     /// letter.
     company: Option<&'a storage::CompanyContext>,
+    preferences: &'a [preferences::Preference],
     started: std::time::Instant,
 }
 
@@ -362,9 +367,10 @@ fn algorithm_attempt(
     let mut diagnostics = Vec::new();
     let resolution = documents::resolve(config, inputs.posting, requested_language, primary_cv);
     let language = resolution.language;
-    let output = resolution
-        .primary_cv
-        .and_then(|primary_cv| documents::compose(&request, language, &primary_cv, prepared));
+    let rules = preferences::rules_for(inputs.preferences, language);
+    let output = resolution.primary_cv.and_then(|primary_cv| {
+        documents::compose_with_preferences(&request, language, &primary_cv, prepared, &rules)
+    });
     let (documents, prompt, failure) = match output {
         Ok(output) => {
             let explanation = Explanation {
@@ -421,6 +427,7 @@ async fn opencode_attempt(
     origin: &Origin<'_>,
     inputs: &Inputs<'_>,
     prefix: &str,
+    model: Option<&str>,
     operation: &Operation<'_>,
 ) -> Result<Produced, storage::StorageError> {
     let kinds = inputs.kinds;
@@ -435,7 +442,7 @@ async fn opencode_attempt(
     let company = inputs
         .company
         .filter(|_| kinds.iter().any(|kind| kind == "cover_letter"));
-    let prompt = match inputs.report {
+    let mut prompt = match inputs.report {
         Some(report) => {
             opencode::documents_prompt(inputs.posting, report, &directory, &mapping, kinds, company)
         }
@@ -443,6 +450,7 @@ async fn opencode_attempt(
             opencode::documents_prompt_direct(inputs.posting, &directory, &mapping, kinds, company)
         }
     };
+    preferences::append_preferences(&mut prompt, inputs.preferences);
     let identities = mapping.iter().map(|(source, _)| source.clone()).collect();
     let prompt_build_ms = inputs.started.elapsed().as_millis() as i64;
     let model_started = std::time::Instant::now();
@@ -451,6 +459,7 @@ async fn opencode_attempt(
         &prompt,
         None,
         identities,
+        model,
         Some(operation.cancellation()),
         |_| {},
     )

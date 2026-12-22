@@ -1,10 +1,8 @@
 //! Deterministic document composition.
 //!
-//! The Primary CV is the only source of wording about the applicant.
-//! Requirements select and order existing CV lines; no requirement text,
-//! paraphrase, translation, or new fact enters a document. The cover letter
-//! adds fixed sentence patterns and the user-confirmed company details
-//! (ADR 0011).
+//! Requirements select and order existing CV lines. Only the cover letter
+//! uses fixed patterns, grammatical changes, confirmed company details and
+//! verbatim Prepared Paragraphs (ADRs 0011 and 0012).
 
 use crate::sources::PreparedInput;
 use crate::storage::{GeneratedDocumentInput, StorageError};
@@ -30,7 +28,7 @@ use matching::{evidence_tokens, meaningful_tokens, requirement_tokens, Key, Toke
 #[cfg(test)]
 mod matching_tests;
 
-pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v6";
+pub(crate) const PROMPT_VERSION: &str = "documents.algorithm.v7";
 pub(crate) const CONTRACT_VERSION: &str = "jobfinder.run.v1";
 pub(crate) const MODEL: &str = "jobfinder.algorithm";
 pub(crate) const EFFORT: &str = "deterministic";
@@ -97,6 +95,8 @@ pub(crate) struct LetterEvidence {
     /// The Matched Technologies the opening names, in posting order.
     pub technologies: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub applied_rules: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prepared_paragraphs: Vec<prepared::Paragraph>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -153,13 +153,23 @@ pub(crate) struct CoverageEvidence {
     pub text: String,
 }
 
-/// Write the requested documents in `language` from the resolved Primary CV
-/// (`language::resolve`).
+#[cfg(test)]
 pub(crate) fn compose(
     request: &Request<'_>,
     language: DocumentLanguage,
     primary_cv: &PrimaryCv,
     prepared_input: PreparedInput<&[u8]>,
+) -> Result<Output, StorageError> {
+    compose_with_preferences(request, language, primary_cv, prepared_input, &[])
+}
+
+/// `rules` are the active Writing Preferences for the resolved Document Language.
+pub(crate) fn compose_with_preferences(
+    request: &Request<'_>,
+    language: DocumentLanguage,
+    primary_cv: &PrimaryCv,
+    prepared_input: PreparedInput<&[u8]>,
+    rules: &[String],
 ) -> Result<Output, StorageError> {
     if request.kinds.is_empty() {
         return Err(error("invalid", "At least one document kind is required."));
@@ -232,6 +242,7 @@ pub(crate) fn compose(
                     language,
                     prepared,
                     warnings,
+                    rules,
                 );
                 let content = parts.render();
                 letter_parts = Some(parts);
@@ -255,10 +266,7 @@ pub(crate) fn compose(
         primary_cv.text.as_bytes(),
         &requirements,
         &coverage,
-        &technologies
-            .iter()
-            .map(|technology| technology.name)
-            .collect::<Vec<_>>(),
+        letter.as_ref(),
         language,
         prepared,
     );
@@ -1412,7 +1420,7 @@ fn build_prompt(
     bytes: &[u8],
     requirements: &[Requirement],
     coverage: &Coverage,
-    technologies: &[&str],
+    letter: Option<&LetterEvidence>,
     language: DocumentLanguage,
     prepared: Option<Value>,
 ) -> String {
@@ -1456,7 +1464,8 @@ fn build_prompt(
         "focus": request.focus,
         "source": request.source,
         "sourceUrl": request.source_url,
-        "technologies": technologies,
+        "technologies": letter.map_or(&[][..], |letter| letter.technologies.as_slice()),
+        "appliedRules": letter.map_or(&[][..], |letter| letter.applied_rules.as_slice()),
     })
     .to_string()
 }
@@ -1518,6 +1527,10 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use letter::{
+        COMBINE_EDUCATION, EXPAND_MOTIVATION, FIRST_PERSON_PROFILE, OMIT_COMPANY_DESCRIPTION,
+        OMIT_EDUCATION, OMIT_ENCLOSURE, OMIT_PROFILE, OMIT_TECHNOLOGY_MATCH,
+    };
 
     const CV: &str = r#"# Alex Example
 - alex@example.com
@@ -2308,13 +2321,14 @@ Frontend developer with experience building React and TypeScript applications.
             {"title": "PostgreSQL services", "weight": 20, "status": "meets"}
         ]});
         let (content, evidence) = letter_for(cv, &report, None, None, None);
-        assert!(content.contains("I currently work as Developer at Cedar Works."));
+        assert!(content.contains("I currently work as a Developer at Cedar Works."));
         assert!(!content.contains("Most recently"), "{content}");
         assert!(content.contains("I completed an MSc in Software Engineering at Fir University."));
+        assert!(content.contains(
+            "As an Engineer at Elm Labs (2022 - 2024), I maintained PostgreSQL services."
+        ));
         assert!(content
-            .contains("As Engineer at Elm Labs (2022 - 2024), I maintained PostgreSQL services."));
-        assert!(content
-            .contains("As Developer at Cedar Works (03/2025 – present), I built Rust tools."));
+            .contains("As a Developer at Cedar Works (03/2025 – present), I built Rust tools."));
         assert_eq!(
             evidence.lines[0].requirement.as_deref(),
             Some("PostgreSQL services")
@@ -2336,7 +2350,7 @@ Frontend developer with experience building React and TypeScript applications.
         let (content, _) = letter_for(&undated, &report, None, None, None);
         assert!(!content.contains("currently work"));
         assert!(!content.contains("Most recently"), "{content}");
-        assert!(!content.contains("As Developer"));
+        assert!(!content.contains("As a Developer"));
         // Only proven degrees compete: the undated MSc does not suppress
         // the explicitly completed BSc, and neither the MSc nor the
         // in-progress PhD is stated.
@@ -2381,7 +2395,7 @@ Frontend developer with experience building React and TypeScript applications.
         .unwrap();
         let content = &output.documents[0].content;
         assert!(
-            content.contains("Most recently, I worked as Senior Developer at Cedar Works."),
+            content.contains("Most recently, I worked as a Senior Developer at Cedar Works."),
             "{content}"
         );
         assert!(!content.contains("currently work"), "{content}");
@@ -2511,13 +2525,13 @@ Frontend developer with experience building React and TypeScript applications.
             let (content, _) = letter_for(&cv, &report, None, None, None);
             assert!(!content.contains("I currently work as"), "{content}");
             assert!(!content.contains("Most recently"), "{content}");
-            assert!(!content.contains("As Engineer at Elm Labs"), "{content}");
+            assert!(!content.contains("As an Engineer at Elm Labs"), "{content}");
             assert!(content.contains("I maintained Rust tools for a team."));
         }
         let cv = "# Alex Example\n\n## Experience\n\n### Engineer - Elm Labs\n\
                   11/2024 – 2024\n\n- Maintained Rust tools for a team.\n";
         let (content, _) = letter_for(cv, &report, None, None, None);
-        assert!(content.contains("As Engineer at Elm Labs (11/2024 – 2024), I maintained Rust"));
+        assert!(content.contains("As an Engineer at Elm Labs (11/2024 – 2024), I maintained Rust"));
         // A month start against a year-only end in the same year cannot be
         // ordered, so no most-recent claim is made from it.
         assert!(!content.contains("Most recently"), "{content}");
@@ -2532,11 +2546,199 @@ Frontend developer with experience building React and TypeScript applications.
             json!({"criteria": [{"title": "AWS infrastructure", "weight": 10, "status": "meets"}]});
         let (content, evidence) = letter_for(cv, &report, None, None, None);
         assert!(content.contains("AWS infrastructure was my focus for the team."));
+        assert!(!content.contains("I AWS"));
         assert!(!content.contains("aWS"));
         assert_eq!(
             evidence.lines[0].text,
             "AWS infrastructure was my focus for the team."
         );
+    }
+
+    const REVIEW_CV: &str =
+        "# Mira Lake\n\n## Profile\n\nSoftware engineer with a focus on tools.\n\n\
+        ## Experience\n\n### Engineer - Kite Mill\n2024 - present\n\n\
+        - Utilizing Rust for internal reports.\n- I maintain Rust libraries.\n\n\
+        ### Intern - Fir Works\n2022 - 2023\n\n- Building Rust dashboards.\n\n\
+        ## Education\n\nMSc in Computing, Birch College, completed in 2024.\n\
+        BSc in Design, Lake College, completed in 2022.\n\
+        PhD in Computing, Spring College, in progress.\n";
+
+    fn with_preferences(
+        cv: &str,
+        language: DocumentLanguage,
+        rules: &[&str],
+        prepared: PreparedInput<&[u8]>,
+    ) -> Output {
+        let german = language == DocumentLanguage::German;
+        compose_with_preferences(
+            &Request {
+                posting: if german {
+                    "Anforderungen:\n- Rust"
+                } else {
+                    "Requirements:\n- Rust"
+                },
+                report: None,
+                kinds: &["cv".into(), "cover_letter".into()],
+                short_form: false,
+                letter_date: LETTER_TEST_DATE,
+                requested_language: None,
+                company: Some("Pine Studio"),
+                role: None,
+                focus: Some(if german {
+                    "entwickelt Software für den Handel"
+                } else {
+                    "builds retail tools"
+                }),
+                source: Some("user"),
+                source_url: None,
+            },
+            language,
+            &resolved_cv("cv.md", cv),
+            prepared,
+            &rules
+                .iter()
+                .map(|rule| (*rule).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn english_predicates_follow_their_own_jobs_and_keep_original_evidence() {
+        let output = with_preferences(
+            REVIEW_CV,
+            DocumentLanguage::English,
+            &[],
+            PreparedInput::NotConfigured,
+        );
+        let letter = &output.documents[1].content;
+        assert!(letter.contains("I utilize Rust for internal reports. I maintain Rust libraries. I built Rust dashboards."), "{letter}");
+        let evidence = output.letter.unwrap();
+        assert_eq!(evidence.lines.len(), 3);
+        for line in &evidence.lines {
+            assert!(REVIEW_CV.contains(&line.text));
+            assert!(output.documents[0].content.contains(&line.text));
+        }
+        let report = json!({"criteria": [{"title":"Kubernetes", "status":"meets"}]});
+        let (fallback, sources) = letter_for(REVIEW_CV, &report, None, Some("Engineer"), None);
+        assert!(fallback.contains("As an Engineer at Kite Mill, I utilize Rust for internal reports and maintain Rust libraries."), "{fallback}");
+        assert!(sources
+            .lines
+            .iter()
+            .all(|line| line.matched == MatchedKind::Fallback));
+    }
+
+    #[test]
+    fn preferences_change_only_the_letter_and_record_only_effective_rules() {
+        let generate = |rules: &[&str]| {
+            with_preferences(
+                REVIEW_CV,
+                DocumentLanguage::English,
+                rules,
+                PreparedInput::NotConfigured,
+            )
+        };
+        let original = generate(&[]);
+        let rules = [
+            OMIT_COMPANY_DESCRIPTION,
+            COMBINE_EDUCATION,
+            OMIT_TECHNOLOGY_MATCH,
+            OMIT_ENCLOSURE,
+            FIRST_PERSON_PROFILE,
+            EXPAND_MOTIVATION,
+        ];
+        let output = generate(&rules);
+        assert_eq!(original.documents[0].content, output.documents[0].content);
+        assert_eq!(original.coverage, output.coverage);
+        let letter = &output.documents[1].content;
+        assert!(letter.contains("I am a software engineer with a focus on tools."));
+        assert!(letter.contains(
+            "I completed an MSc in Computing at Birch College and a BSc in Design at Lake College."
+        ));
+        assert!(letter.contains("What appeals to me about the role"));
+        for omitted in [
+            "builds retail tools",
+            "Enclosure:",
+            "Your focus on",
+            "Spring College",
+        ] {
+            assert!(!letter.contains(omitted), "{letter}");
+        }
+        let evidence = output.letter.unwrap();
+        assert_eq!(evidence.form, "neutral");
+        assert_eq!(evidence.applied_rules, rules);
+        assert!(evidence.technologies.is_empty());
+        let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
+        assert_eq!(prompt["appliedRules"], json!(rules));
+        assert_eq!(prompt["technologies"], json!([]));
+        let omitted = generate(&[
+            COMBINE_EDUCATION,
+            OMIT_EDUCATION,
+            FIRST_PERSON_PROFILE,
+            OMIT_PROFILE,
+            OMIT_PROFILE,
+            "unrecognized",
+        ]);
+        assert_eq!(
+            omitted.letter.unwrap().applied_rules,
+            [OMIT_EDUCATION, OMIT_PROFILE]
+        );
+        assert!(!omitted.documents[1].content.contains("College"));
+        assert!(!omitted.documents[1].content.contains("focus on tools"));
+        assert_eq!(
+            original.documents[1].content,
+            generate(&[]).documents[1].content
+        );
+    }
+
+    #[test]
+    fn preferences_do_not_rewrite_prepared_paragraphs_or_infer_an_extra_degree() {
+        let cv = REVIEW_CV.replace(
+            "BSc in Design, Lake College, completed in 2022.",
+            "### BSc in Design - Lake College\n2019 - 2022",
+        );
+        let prose = "Utilizing Rust is one reason I applied.  I enjoy the work.";
+        let prepared = format!("## Tools\nlang: en | slot: motivation\n\n{prose}");
+        let output = with_preferences(
+            &cv,
+            DocumentLanguage::English,
+            &[FIRST_PERSON_PROFILE, EXPAND_MOTIVATION, COMBINE_EDUCATION],
+            PreparedInput::Captured(prepared.as_bytes()),
+        );
+        let letter = &output.documents[1].content;
+        assert!(letter.contains(&format!("\n\n{prose}\n\n")));
+        assert!(!letter.contains("Lake College"));
+        assert!(!letter.contains("Spring College"));
+        assert!(output.letter.unwrap().applied_rules.is_empty());
+    }
+
+    #[test]
+    fn german_preferences_use_german_templates() {
+        let cv = "# Mira Lake\n\n## Profil\n\nSoftwareentwicklerin mit Erfahrung im Handel.\n\n\
+            ## Berufserfahrung\n\n### Entwicklerin – Kite Mill\n04/2024 – heute\n\n\
+            - Entwickelte Werkzeuge mit Rust.\n\n## Ausbildung\n\n\
+            Master in Informatik, Birch College, abgeschlossen 2024.\n\
+            Bachelor in Design, Lake College, abgeschlossen 2022.\n";
+        let output = with_preferences(
+            cv,
+            DocumentLanguage::German,
+            &[
+                COMBINE_EDUCATION,
+                FIRST_PERSON_PROFILE,
+                EXPAND_MOTIVATION,
+                OMIT_ENCLOSURE,
+            ],
+            PreparedInput::NotConfigured,
+        );
+        let letter = &output.documents[1].content;
+        assert!(
+            letter.contains("Ich bin Softwareentwicklerin mit Erfahrung im Handel."),
+            "{letter}"
+        );
+        assert!(letter.contains("Meine Studienabschlüsse sind Master in Informatik (Birch College) und Bachelor in Design (Lake College)."));
+        assert!(letter.contains("Mich reizt an der Stelle"));
+        assert!(letter.ends_with("Mit freundlichen Grüßen\n\nMira Lake\n"));
+        assert!(letter.contains("Entwickelte Werkzeuge mit Rust."));
     }
 
     #[test]
@@ -2555,7 +2757,7 @@ Frontend developer with experience building React and TypeScript applications.
         assert!(content
             .contains("I built Rust tools for accounting and built Rust tools for inventory."));
         assert!(
-            !content.contains("As Developer"),
+            !content.contains("As a Developer"),
             "mixed jobs have no lead-in"
         );
         assert!(!content.contains("procurement"));
@@ -2602,9 +2804,9 @@ Frontend developer with experience building React and TypeScript applications.
         let report =
             json!({"criteria": [{"title": "Rust tools", "weight": 10, "status": "meets"}]});
         let (content, _) = letter_for(cv, &report, None, None, None);
-        assert!(content.contains("I currently work as Developer at Cedar Works."));
+        assert!(content.contains("I currently work as a Developer at Cedar Works."));
         assert!(
-            !content.contains("As Developer at Cedar Works"),
+            !content.contains("As a Developer at Cedar Works"),
             "no explicit period for a lead-in"
         );
         assert!(content.contains("I completed a BSc Computing at Pine College."));
@@ -3007,7 +3209,7 @@ Frontend developer with experience building React and TypeScript applications.
         let content = &output.documents[0].content;
         assert!(
             content.contains(
-                "As Frontend Developer at Cedar Works, among other things I: \
+                "As a Frontend Developer at Cedar Works, I \
                 built accessible dashboards for customer teams and \
                 shipped reusable interface components."
             ),
@@ -3054,7 +3256,10 @@ Frontend developer with experience building React and TypeScript applications.
             .lines
             .iter()
             .all(|line| line.matched == MatchedKind::Requirement));
-        assert!(!content.contains("among other things"), "{content}");
+        assert!(
+            !content.contains("As a Frontend Developer at Cedar Works, I"),
+            "{content}"
+        );
     }
 
     #[test]
@@ -3133,7 +3338,7 @@ Frontend developer with experience building React and TypeScript applications.
             json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
         let (content, letter) = letter_for(cv, &report, None, Some("Data Analyst"), None);
         assert!(
-            content.contains("As Frontend Developer at Cedar Works, among other things I:"),
+            content.contains("As a Frontend Developer at Cedar Works, I built"),
             "{content}"
         );
         assert!(!content.contains("billing services"), "{content}");
@@ -3160,7 +3365,7 @@ Frontend developer with experience building React and TypeScript applications.
             - Shipped reusable interface components.\n";
         let (content, letter) = letter_for(cv, &report, None, Some("Data Analyst"), None);
         assert!(
-            content.contains("As Frontend Developer at Cedar Works, among other things I:"),
+            content.contains("As a Frontend Developer at Cedar Works, I built"),
             "{content}"
         );
         assert!(!content.contains("billing services"), "{content}");
@@ -3179,7 +3384,7 @@ Frontend developer with experience building React and TypeScript applications.
             - Shipped reusable interface components.\n";
         let (content, letter) = letter_for(cv, &report, None, Some("Data Analyst"), None);
         assert!(
-            content.contains("As Frontend Developer at Cedar Works, among other things I:"),
+            content.contains("As a Frontend Developer at Cedar Works, I built"),
             "{content}"
         );
         assert!(!content.contains("billing services"), "{content}");
@@ -3199,7 +3404,7 @@ Frontend developer with experience building React and TypeScript applications.
             json!({"criteria": [{"title": "Kubernetes", "weight": 100, "status": "meets"}]});
         let (content, letter) = letter_for(cv, &report, None, Some("Frontend Developer"), None);
         assert!(
-            content.contains("Among other things I: built accessible dashboards for customer teams and shipped reusable interface components."),
+            content.contains("Among other things, I built accessible dashboards for customer teams and shipped reusable interface components."),
             "{content}"
         );
         assert_eq!(letter.lines.len(), 2);
@@ -3493,7 +3698,7 @@ Rust",
         )
         .unwrap();
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v6");
+        assert_eq!(prompt["version"], "documents.algorithm.v7");
         assert_eq!(prompt["documentLanguage"], "english");
         assert_eq!(prompt["requestedLanguage"], "english");
         assert_eq!(prompt["postingLanguage"], Value::Null);
@@ -3508,7 +3713,7 @@ Rust",
         );
         let failed: Value =
             serde_json::from_str(&failure_prompt(&request, DocumentLanguage::German)).unwrap();
-        assert_eq!(failed["version"], "documents.algorithm.v6");
+        assert_eq!(failed["version"], PROMPT_VERSION);
         assert_eq!(failed["documentLanguage"], "german");
         assert_eq!(failed["requestedLanguage"], "english");
         assert_eq!(failed["postingLanguage"], Value::Null);
@@ -3617,7 +3822,7 @@ Rust",
         let letter = output.letter.unwrap();
         assert_eq!(letter.technologies, ["Python", "TypeScript", "Claude Code"]);
         let prompt: Value = serde_json::from_str(&output.prompt).unwrap();
-        assert_eq!(prompt["version"], "documents.algorithm.v6");
+        assert_eq!(prompt["version"], PROMPT_VERSION);
         assert_eq!(
             prompt["technologies"],
             json!(["Python", "TypeScript", "Claude Code"])

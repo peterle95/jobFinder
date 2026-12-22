@@ -3,12 +3,13 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { looksGerman, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 
-const { invoke, preflight } = vi.hoisted(() => ({
+const { invoke, preflight, catalog } = vi.hoisted(() => ({
+  catalog: vi.fn<typeof import('@tauri-apps/api/core').invoke>(),
   invoke: vi.fn<typeof import('@tauri-apps/api/core').invoke>(),
   preflight: vi.fn<typeof import('@tauri-apps/api/core').invoke>(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: Parameters<typeof invoke>) => (args[0] === 'document_language_options' ? preflight : invoke)(...args),
+  invoke: (...args: Parameters<typeof invoke>) => (args[0] === 'opencode_models' ? catalog : args[0] === 'document_language_options' ? preflight : invoke)(...args),
 }));
 const paths = ['C:\\disposable\\cv.md'];
 const savedCv: GeneratedDocument = { id: '42', kind: 'cv', content: '# Original CV', generatedContent: '# Original CV', updatedAt: 'now' };
@@ -19,24 +20,25 @@ const directResult = (documents: unknown[], explanation: unknown = null) => ({ d
 // The same interface as App: the caller supplies selection/readiness and owns
 // the Evaluation aggregate; all authoring actions are exercised through the UI.
 function AuthoringDesk({ saved = false, evaluationId = '40', posting = 'Rust engineer', visible = true, resettable = false, documents: initialDocuments = [],
-  generator = 'algorithm', opencodeReady = true, runs, desktop = true }: {
+  generator = 'algorithm', opencodeReady = true, runs, desktop = true, split = false }: {
   saved?: boolean; evaluationId?: string; posting?: string; visible?: boolean; resettable?: boolean; documents?: GeneratedDocument[];
-  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean;
+  generator?: DocumentGenerator; opencodeReady?: boolean; runs?: { id: string; provider?: string; diagnostics?: { kind: string; content: number[] }[] }[]; desktop?: boolean; split?: boolean;
 }) {
   const [documents, setDocuments] = useState<Record<string, GeneratedDocument[]>>({ [evaluationId]: initialDocuments });
   const authoring = useDocumentAuthoring({
     evaluation: saved ? { id: evaluationId, posting: 'Rust engineer', documents: documents[evaluationId] ?? initialDocuments, runs } : null,
-    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false,
+    posting, paths, availability: { saved: '', direct: desktop ? '' : 'Desktop only', desktop, opencodeReady }, defaultGenerator: generator, blocked: false, split,
     onDocumentsChange: (id, update) => setDocuments(previous => ({ ...previous, [id]: update(previous[id] ?? initialDocuments) })),
     refreshReadiness: () => invoke('run_diagnostics'),
   });
-  return <>{visible && authoring.workspace}<button onClick={authoring.suggestCompany}>Leave posting field</button>{resettable && <>
+  return <>{authoring.buildNotice}{visible && authoring.workspace}<button onClick={authoring.suggestCompany}>Leave posting field</button>{resettable && <>
     <button onClick={() => authoring.reset('saved')}>Reset saved authoring</button>
     <button onClick={() => authoring.reset()}>Reset all authoring</button>
   </>}</>;
 }
 
 beforeEach(() => {
+  catalog.mockResolvedValue({ models: [{ id: 'test/demo', name: 'Demo', efforts: [] }], current: null });
   invoke.mockImplementation(async () => { throw new Error('Unexpected command'); });
   preflight.mockResolvedValue({ detected: 'english', selected: 'english', english: null, german: null });
 });
@@ -188,6 +190,283 @@ test.each(['saved', 'direct'] as const)('%s authoring previews and exports a cov
   fireEvent.click(button);
   expect(print).toHaveBeenCalledTimes(2);
   expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
+});
+
+const feedback = { id: 'review-1', corrected: 'I build platforms.', summary: 'Corrected the verb.', suggestions: ['Consider a shorter greeting.'], status: 'No generator changes.' };
+const applyButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Apply feedback' });
+const letterEditor = (direct = false) => screen.getByRole<HTMLTextAreaElement>('textbox', { name: direct ? 'Tailored cover letter' : 'cover letter' });
+function addComment(editor: HTMLTextAreaElement, quote: string, note: string) {
+  const start = editor.value.indexOf(quote);
+  expect(start).toBeGreaterThanOrEqual(0);
+  editor.setSelectionRange(start, start + quote.length);
+  fireEvent.click(screen.getByRole('button', { name: 'Add comment' }));
+  const comment = screen.getByRole('textbox', { name: 'Comment 1' });
+  expect(document.activeElement).toBe(comment);
+  fireEvent.change(comment, { target: { value: note } });
+}
+
+test('switches model and effort after a provider limit, retaining comments and sharing the choice with generation', async () => {
+  const models = [
+    { id: 'demo/first', name: 'First', efforts: ['max'] },
+    { id: 'other/second', name: 'Second', efforts: ['low', 'high'] },
+  ];
+  catalog.mockResolvedValue({ models, current: 'demo/first#max' });
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'apply_document_feedback') {
+      if (args && 'model' in args && args.model === 'demo/first#max') return Promise.reject('Usage limit reached.');
+      return feedback;
+    }
+    if (command === 'generate_documents') return [savedCv];
+    throw new Error('Unexpected command');
+  });
+  render(<AuthoringDesk saved documents={[savedLetter]} />);
+  const dialog = document.querySelector('dialog')!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  await screen.findByRole('button', { name: /First · demo · Effort: max/ });
+  addComment(letterEditor(), 'Original', 'Please reword');
+  fireEvent.click(applyButton());
+  await screen.findByText('Usage limit reached.');
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', expect.objectContaining({ model: 'demo/first#max' }));
+  fireEvent.keyDown(window, { key: 'x', ctrlKey: true });
+  fireEvent.keyDown(window, { key: 'm' });
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'other' } });
+  expect(screen.queryByRole('radio', { name: /First/ })).toBeNull();
+  fireEvent.click(screen.getByRole('radio', { name: /Second/ }));
+  const effort = screen.getByRole<HTMLSelectElement>('combobox', { name: /Effort for Second/ });
+  expect(Array.from(effort.options, option => option.value)).toEqual(['', 'low', 'high']);
+  fireEvent.change(effort, { target: { value: 'high' } });
+  const use = screen.getByRole<HTMLButtonElement>('button', { name: 'Use model' });
+  await waitFor(() => expect(use.disabled).toBe(false));
+  fireEvent.click(use);
+  expect(screen.getByDisplayValue('Please reword')).toBeTruthy();
+  fireEvent.click(applyButton());
+  await screen.findByDisplayValue(feedback.corrected);
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', expect.objectContaining({ model: 'other/second#high' }));
+  fireEvent.change(screen.getByLabelText('Generator for this document'), { target: { value: 'opencode' } });
+  await clickGenerate('Generate CV');
+  await screen.findByDisplayValue(savedCv.content);
+  expect(invoke).toHaveBeenCalledWith('generate_documents', expect.objectContaining({ model: 'other/second#high' }));
+  catalog.mockResolvedValue({ models: [models[0]], current: 'demo/first#max' });
+  fireEvent.click(screen.getAllByRole('button', { name: /Second · other · Effort: high/ })[0]);
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate CV' }).disabled).toBe(true));
+  fireEvent.click(screen.getByRole('button', { name: 'Follow OpenCode' }));
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Generate CV' }).disabled).toBe(false);
+});
+
+test('a direct review anchors comments in UTF-16, exports only text and applies a reversible correction', async () => {
+  const original = '👋 Hello\nBuilding sites.\nEnclosure';
+  const draft = 'Dear team 👋 Hello\nBuilding platforms.';
+  const note = 'Use first person';
+  const clipboard = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
+  const print = vi.spyOn(window, 'print').mockImplementation(() => {});
+  invoke.mockImplementation(async command => {
+    if (command === 'generate_documents_direct') return directResult([{ kind: 'cover_letter', content: original.replaceAll('\n', '\r\n') }]);
+    if (command === 'apply_document_feedback') return feedback;
+    throw new Error('Unexpected command');
+  });
+  const view = render(<AuthoringDesk />);
+  await clickGenerate('Generate tailored cover letter');
+  await screen.findByLabelText('Tailored cover letter');
+  const editor = letterEditor(true);
+  expect(applyButton().disabled).toBe(true);
+  expect(screen.getByRole('button', { name: 'Apply feedback', description: /original letter, current draft, comments, job posting and supporting evidence to OpenCode/ })).toBeTruthy();
+  addComment(editor, 'Building sites', note);
+  for (const value of [`Dear team ${original}`, 'Dear team 👋 Hello\nBuilding sites.', draft]) {
+    fireEvent.change(editor, { target: { value } });
+  }
+  view.rerender(<AuthoringDesk visible={false} />);
+  view.rerender(<AuthoringDesk />);
+  expect(document.querySelector('.review-highlights mark')?.textContent).toBe('Building platforms');
+  expect(screen.getByDisplayValue(note)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Select passage 1' }));
+  const start = draft.indexOf('Building');
+  const end = draft.indexOf('.');
+  expect([letterEditor(true).selectionStart, letterEditor(true).selectionEnd]).toEqual([start, end]);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy cover letter' }));
+  await waitFor(() => expect(clipboard).toHaveBeenCalledWith(draft));
+  fireEvent.click(screen.getByRole('button', { name: 'Print / Save as PDF' }));
+  expect(print).toHaveBeenCalledOnce();
+  const sheet = document.querySelector('.document-print-sheet')!;
+  expect(sheet.textContent).toBe(draft);
+  expect(sheet.querySelector('mark')).toBeNull();
+  expect(invoke).not.toHaveBeenCalledWith('apply_document_feedback', expect.anything());
+  fireEvent.click(applyButton());
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', { request: {
+    original, draft, posting: 'Rust engineer', paths, comments: [{ start, end, quote: 'Building platforms', note }],
+  } });
+  await screen.findByDisplayValue(feedback.corrected);
+  expect(applyButton().disabled).toBe(true);
+  expect(screen.getByText(feedback.summary)).toBeTruthy();
+  expect(screen.getByText(feedback.status)).toBeTruthy();
+  expect(screen.getByText(feedback.suggestions[0])).toBeTruthy();
+  expect(sheet.textContent).toBe(feedback.corrected);
+  const comparison = screen.getByText('Compare before and after').closest('details')!;
+  expect(Array.from(comparison.querySelectorAll('pre'), item => item.textContent)).toEqual([draft, feedback.corrected]);
+  expect(screen.queryByRole('button', { name: 'Save cover letter' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Undo correction' }));
+  expect(letterEditor(true).value).toBe(draft);
+  expect(screen.getByDisplayValue(note)).toBeTruthy();
+  expect(invoke).not.toHaveBeenCalledWith('feedback_status', expect.anything());
+});
+
+test('saved letter edits and deletions use the generated baseline, then the correction; only Save persists', async () => {
+  const letter = { ...savedLetter, content: 'My saved letter' };
+  invoke.mockImplementation(async (command, args) => {
+    if (command === 'apply_document_feedback') return feedback;
+    if (command === 'save_generated_document') return { ...letter, content: (args as { content: string }).content };
+    throw new Error('Unexpected command');
+  });
+  render(<AuthoringDesk saved documents={[savedCv, letter]} />);
+  expect(screen.getAllByRole('button', { name: 'Add comment' })).toHaveLength(1);
+  const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save cover letter' });
+  fireEvent.change(letterEditor(), { target: { value: 'My letter' } });
+  fireEvent.click(applyButton());
+  const source = { evaluationId: '40', documentId: '43', posting: 'Rust engineer', comments: [] };
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', { request: { ...source, original: letter.generatedContent, draft: 'My letter' } });
+  await screen.findByDisplayValue(feedback.corrected);
+  expect(save.disabled).toBe(false);
+  expect(invoke).not.toHaveBeenCalledWith('save_generated_document', expect.anything());
+  fireEvent.click(save);
+  await screen.findByText(/cover letter submitted edits saved/);
+  expect(invoke).toHaveBeenCalledWith('save_generated_document', { evaluationId: '40', documentId: '43', content: feedback.corrected });
+  expect(save.disabled).toBe(true);
+  fireEvent.change(letterEditor(), { target: { value: 'I build.' } });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Undo correction' }).disabled).toBe(true);
+  fireEvent.click(applyButton());
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', { request: { ...source, original: feedback.corrected, draft: 'I build.' } });
+  await waitFor(() => expect(letterEditor().value).toBe(feedback.corrected));
+  expect(screen.getByDisplayValue(savedCv.content)).toBeTruthy();
+});
+
+test('deleting a commented passage retains its note for reattachment, not a stale quote', () => {
+  render(<AuthoringDesk saved documents={[savedLetter]} />);
+  const editor = letterEditor();
+  fireEvent.click(screen.getByRole('button', { name: 'Add comment' }));
+  expect(screen.getByRole('alert').textContent).toContain('Select a passage');
+  addComment(editor, 'Original', 'Reword');
+  fireEvent.change(editor, { target: { value: '#  letter' } });
+  expect(applyButton().disabled).toBe(true);
+  expect(screen.getByDisplayValue('Reword')).toBeTruthy();
+  editor.setSelectionRange(3, 9);
+  fireEvent.click(screen.getByRole('button', { name: 'Reattach comment 1' }));
+  expect(document.querySelector('.review-highlights mark')?.textContent).toBe('letter');
+  expect(applyButton().disabled).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove comment 1' }));
+  expect(document.querySelector('.review-highlights mark')).toBeNull();
+  expect(screen.queryByDisplayValue('Reword')).toBeNull();
+});
+
+test('a repeated passage follows the caret through insertion and deletion before the selected occurrence', async () => {
+  const content = 'Team Team';
+  invoke.mockImplementation(async command => {
+    if (command === 'apply_document_feedback') return feedback;
+    throw new Error('Unexpected command');
+  });
+  render(<AuthoringDesk saved documents={[{ ...savedLetter, content, generatedContent: content }]} />);
+  const editor = letterEditor();
+  addComment(editor, 'Team', 'Change only this one');
+  fireEvent.change(editor, { target: { value: `Team ${content}`, selectionStart: 5, selectionEnd: 5 } });
+  fireEvent.click(screen.getByRole('button', { name: 'Select passage 1' }));
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([5, 9]);
+  fireEvent.change(editor, { target: { value: content, selectionStart: 0, selectionEnd: 0 } });
+  fireEvent.click(applyButton());
+  expect(invoke).toHaveBeenCalledWith('apply_document_feedback', { request: expect.objectContaining({
+    original: content, draft: content, comments: [{ start: 0, end: 4, quote: 'Team', note: 'Change only this one' }],
+  }) });
+  await screen.findByDisplayValue(feedback.corrected);
+});
+
+test('a comment made during regeneration stays with its passage; a fresh replacement clears the review', async () => {
+  let finish!: (value: unknown) => void;
+  invoke.mockImplementation(async command => {
+    if (command === 'generate_documents_direct') return new Promise(resolve => { finish = resolve; });
+    throw new Error('Unexpected command');
+  });
+  render(<AuthoringDesk generator="opencode" />);
+  const generate = screen.getByRole('button', { name: 'Generate tailored cover letter' });
+  const complete = (content: string) => act(async () => finish(directResult([{ kind: 'cover_letter', content }])));
+  fireEvent.click(generate);
+  await complete(savedLetter.content);
+  fireEvent.click(generate);
+  addComment(letterEditor(true), 'Original', 'Reword');
+  await complete('Replacement');
+  expect(letterEditor(true).value).toBe(savedLetter.content);
+  expect(screen.getByDisplayValue('Reword')).toBeTruthy();
+  fireEvent.click(generate);
+  await complete('Fresh');
+  expect(letterEditor(true).value).toBe('Fresh');
+  expect(screen.queryByDisplayValue('Reword')).toBeNull();
+  expect(applyButton().disabled).toBe(true);
+});
+
+test.each(['draft', 'comment', 'reset', 'failure', 'invalid'])('late feedback preserves newer work: %s', async outcome => {
+  let finish!: (value: unknown) => void;
+  let fail!: (error: unknown) => void;
+  invoke.mockImplementation(async command => {
+    if (command === 'apply_document_feedback') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    throw new Error('Unexpected command');
+  });
+  const view = render(<AuthoringDesk saved resettable documents={[savedLetter]} opencodeReady={false} />);
+  addComment(letterEditor(), 'Original', 'Reword');
+  expect(applyButton().disabled).toBe(true);
+  view.rerender(<AuthoringDesk saved resettable documents={[savedLetter]} />);
+  fireEvent.click(applyButton());
+  expect(applyButton().disabled).toBe(true);
+  expect(screen.getByText(/Applying feedback with OpenCode/)).toBeTruthy();
+  if (outcome === 'draft') fireEvent.change(letterEditor(), { target: { value: 'More edits' } });
+  if (outcome === 'comment') fireEvent.change(screen.getByDisplayValue('Reword'), { target: { value: 'New comment' } });
+  if (outcome === 'reset') fireEvent.click(screen.getByRole('button', { name: 'Reset saved authoring' }));
+  await act(async () => {
+    if (outcome === 'failure') fail(new Error('SECRET'));
+    else finish(outcome === 'invalid' ? { ...feedback, corrected: ' ' } : feedback);
+  });
+  expect(letterEditor().value).toBe(outcome === 'draft' ? 'More edits' : savedLetter.content);
+  expect(document.body.textContent).not.toContain('SECRET');
+  expect(screen.queryByRole('button', { name: 'Undo correction' })).toBeNull();
+  if (outcome === 'reset') {
+    expect(screen.queryByText(feedback.summary)).toBeNull();
+    expect(screen.queryByDisplayValue('Reword')).toBeNull();
+  } else {
+    expect(screen.getByDisplayValue(outcome === 'comment' ? 'New comment' : 'Reword')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toMatch(/newer edits were kept|Feedback could not be applied/);
+  }
+});
+
+test('only pending development work is polled and Learning History is notified at both stages', async () => {
+  const changed = vi.fn();
+  window.addEventListener('feedback-changed', changed);
+  vi.useFakeTimers();
+  try {
+    let checks = 0;
+    invoke.mockImplementation(async command => {
+      if (command === 'apply_document_feedback') return { ...feedback, status: 'pending' };
+      if (command === 'feedback_status') return ++checks === 1 ? 'pending' : 'Generator verified.';
+      throw new Error('Unexpected command');
+    });
+    const desk = render(<AuthoringDesk saved documents={[savedLetter]} generator="opencode" />);
+    fireEvent.change(letterEditor(), { target: { value: 'Edit' } });
+    await act(async () => { fireEvent.click(applyButton()); });
+    expect(letterEditor().value).toBe(feedback.corrected);
+    expect(screen.getByText(/Development work in progress/)).toBeTruthy();
+    expect(changed).toHaveBeenCalledOnce();
+    fireEvent.change(letterEditor(), { target: { value: 'More edits' } });
+    desk.rerender(<AuthoringDesk saved visible={false} generator="opencode" />);
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    expect(invoke).toHaveBeenCalledWith('feedback_status', { id: feedback.id });
+    expect(screen.getByText('Generator verified.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    desk.rerender(<AuthoringDesk saved generator="opencode" />);
+    expect(screen.getByText('Generator verified.')).toBeTruthy();
+    expect(changed).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(10000));
+    expect(checks).toBe(2);
+    expect(letterEditor().value).toBe('More edits');
+  } finally {
+    vi.useRealTimers();
+    window.removeEventListener('feedback-changed', changed);
+  }
 });
 
 test.each(['saved', 'direct'] as const)('%s authoring exports current drafts and retains edits after cancelled generation', async origin => {
@@ -1050,6 +1329,41 @@ test('invalid company details show fixed messages and block only cover letters',
     expect(letter.disabled).toBe(false);
   }
   expect(invoke).not.toHaveBeenCalledWith('generate_documents', expect.anything());
+});
+
+test('split authoring applies company details and Short form only to the selected outputs', async () => {
+  vi.mocked(invoke).mockResolvedValue(directResult([{ kind: 'cv', content: savedCv.content }]));
+  render(<AuthoringDesk split />);
+  const output = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Output' });
+  expect(Array.from(output.options, option => option.text)).toEqual(['CV + cover letter', 'CV', 'Cover letter']);
+  expect(output.value).toBe('both');
+  await screen.findByText('Detected from the posting.');
+
+  const company = 'Company details';
+  const generate = 'Generate';
+  fireEvent.click(screen.getByText(company, { selector: 'summary' }));
+  fireEvent.change(field('Role'), { target: { value: '<b>Engineer</b>' } });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: generate, description: 'Check Company details before generating a cover letter.' }).disabled).toBe(true);
+
+  fireEvent.change(output, { target: { value: 'cover_letter' } });
+  expect(screen.queryByLabelText('Short form')).toBeNull();
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: generate });
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(invoke).not.toHaveBeenCalledWith('generate_documents_direct', expect.anything());
+
+  fireEvent.change(output, { target: { value: 'cv' } });
+  expect(screen.queryByText(company, { selector: 'summary' })).toBeNull();
+  fireEvent.click(screen.getByText('Tailoring options', { selector: 'summary' }));
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Short form' }));
+  await clickGenerate(generate);
+  expect(invoke).toHaveBeenLastCalledWith('generate_documents_direct', {
+    request: { posting: 'Rust engineer', paths, kinds: ['cv'], generator: 'algorithm', shortForm: true },
+  });
+  await screen.findByRole('button', { name: 'Open CV' });
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Short form' }).checked).toBe(false);
+  fireEvent.change(output, { target: { value: 'both' } });
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Replace selected' }).disabled).toBe(true);
 });
 
 test('company details belong to one Evaluation and are cleared by reset', async () => {

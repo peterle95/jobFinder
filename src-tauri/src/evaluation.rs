@@ -1148,6 +1148,12 @@ pub fn recalculate_report(
         let criterion = parsed.criteria.get(confirmation.criterion_index)?;
         if !seen.insert(confirmation.criterion_index)
             || !(parsed.uncertainty.contains(&criterion.title)
+                || (parsed.strengths.contains(&criterion.title)
+                    && matches!(criterion.status, CriterionStatus::Meets)
+                    && confirmation.verdict == QualificationVerdict::HaveNot)
+                || (parsed.gaps.contains(&criterion.title)
+                    && matches!(criterion.status, CriterionStatus::Misses)
+                    && confirmation.verdict == QualificationVerdict::Have)
                 || parsed
                     .actions
                     .contains(&format!("Verify evidence for: {}", criterion.title))
@@ -2169,7 +2175,12 @@ mod tests {
         ] {
             assert!(recalculate_report(&report, &choices, &paths).is_none());
         }
-        assert!(recalculate_report(&have, &[choice(0, HaveNot)], &paths).is_none());
+        let reversed =
+            recalculate_report(&resolved, &[choice(0, HaveNot), choice(1, Have)], &paths).unwrap();
+        assert_eq!(reversed["score"], 40);
+        assert_eq!(reversed["strengths"], json!(["Rust systems"]));
+        assert_eq!(reversed["gaps"], json!(["German B2"]));
+        assert!(recalculate_report(&resolved, &[choice(0, Have)], &paths).is_none());
         assert!(serde_json::from_value::<Confirmation>(
             json!({"criterionIndex": 0, "verdict": "maybe"})
         )

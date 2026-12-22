@@ -99,10 +99,12 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         .manage(Store::new(root.join("app"), root.join("webview")))
         .manage(Session::default())
         .manage(ActiveOperations::default())
+        .manage(opencode::catalog::Catalog::default())
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
             run_diagnostics,
+            opencode::catalog::opencode_models,
             start_evaluation,
             retry_evaluation,
             cancel_active_evaluation,
@@ -117,6 +119,11 @@ fn app(root: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
             generate_documents,
             generate_documents_direct,
             save_generated_document,
+            feedback::apply_document_feedback,
+            feedback::feedback_history,
+            feedback::feedback_status,
+            feedback::configure_development_harness,
+            feedback::update_writing_preference,
         ])
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap()
@@ -3465,6 +3472,237 @@ fn direct_from(source: &std::path::Path, kinds: Value) -> Value {
 }
 
 #[test]
+#[ignore = "requires installed OpenCode and JOBFINDER_TEST_MODEL; sends only fictional text"]
+fn installed_opencode_reviews_two_passages_with_selected_model() {
+    let mut fixture = Fixture::new();
+    let model = std::env::var("JOBFINDER_TEST_MODEL").unwrap();
+    let cv = primary_cv(&mut fixture, "# Alex Example\n## Profile\nJunior baker.\n## Education\nStudied at Example College and Maple School.\n");
+    let catalog = fixture.call("opencode_models", json!({})).unwrap();
+    let (id, effort) = model.split_once('#').unwrap();
+    assert!(catalog["models"].as_array().unwrap().iter().any(
+        |item| item["id"] == id && item["efforts"].as_array().unwrap().contains(&json!(effort))
+    ));
+    let draft = "Junior baker.\n\nI studied at Example College.";
+    let mut request = json!({"model":"example/unlisted#invalid", "request":{
+        "original":draft, "draft":draft, "posting":"Example Bakery is hiring a junior baker.", "paths":[cv],
+        "comments":[
+            {"start":0,"end":13,"quote":"Junior baker.","note":"Write this as 'I am a junior baker.'"},
+            {"start":15,"end":draft.len(),"quote":"I studied at Example College.","note":"Also mention my studies at Maple School."}
+        ]
+    }});
+    assert!(fixture
+        .call("apply_document_feedback", request.clone())
+        .unwrap_err()
+        .as_str()
+        .unwrap()
+        .contains("Refresh OpenCode models"));
+    std::env::remove_var("JOBFINDER_FAKE_OPENCODE");
+    request["model"] = json!(model);
+    let response = fixture.call("apply_document_feedback", request).unwrap();
+    let revised = response["corrected"].as_str().unwrap();
+    assert!(revised.contains("I am a junior baker"));
+    assert!(revised.contains("Maple School"));
+}
+
+#[test]
+fn review_learns_from_a_direct_letter_without_postgres_and_can_forget() {
+    let mut fixture = Fixture::new();
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let generate = || {
+        fixture
+            .call(
+                "generate_documents_direct",
+                direct_from(&cv, json!(["cover_letter"])),
+            )
+            .unwrap()["documents"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let letter = generate();
+    let enclosure = "Enclosure: CV";
+    assert!(letter.contains(enclosure));
+    let draft = format!(
+        "🖊 {}",
+        letter.replace("Systems developer.", "I build systems.")
+    );
+    let start = draft
+        .split_once(enclosure)
+        .unwrap()
+        .0
+        .encode_utf16()
+        .count();
+    let mut request = json!({"request":{
+        "original":letter, "draft":draft, "posting":REQUIREMENTS_POSTING, "paths":[cv],
+        "comments":[{"start":start,"end":start+enclosure.len(),"quote":enclosure,"note":"remove this"}]
+    }});
+    let reply = json!({
+        "edits":[{"before":enclosure,"after":""}], "summary":"Removed the enclosure.",
+        "preferences":[{"rule":"omit_enclosure","language":"both"}],
+        "suggestions":["Polish the closing."], "defects":["fragments"]
+    });
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", format!("review:{reply}"));
+    let result = fixture
+        .call("apply_document_feedback", request.clone())
+        .unwrap();
+    assert_eq!(result["corrected"], draft.replace(enclosure, ""));
+    assert_eq!(
+        fixture
+            .call("feedback_status", json!({"id":result["id"]}))
+            .unwrap(),
+        result["status"]
+    );
+    assert!(!generate().contains(enclosure));
+    let history = fixture.call("feedback_history", json!({})).unwrap();
+    assert_eq!(history["reviews"][0]["id"], result["id"]);
+    assert_eq!(
+        history["reviews"][0]["feedback"][0],
+        "“Enclosure: CV” — remove this"
+    );
+    assert_eq!(history["preferences"][0]["reviewId"], result["id"]);
+    let mut preference = history["preferences"][0].clone();
+    preference["newLanguage"] = json!("german");
+    let changed = fixture
+        .call("update_writing_preference", preference.clone())
+        .unwrap();
+    assert_eq!(generate(), letter);
+    assert!(fixture
+        .call("update_writing_preference", preference)
+        .is_err());
+    let mut forget = changed["preferences"][0].clone();
+    forget["newLanguage"] = Value::Null;
+    let forgotten = fixture.call("update_writing_preference", forget).unwrap();
+    assert_eq!(forgotten["preferences"], json!([]));
+    assert_eq!(forgotten["reviews"], history["reviews"]);
+    request["request"]["comments"][0]["start"] = json!(start - 1);
+    assert!(fixture.call("apply_document_feedback", request).is_err());
+    assert_eq!(std::fs::read_to_string(cv).unwrap(), ENGLISH_CV);
+}
+
+#[test]
+fn german_review_scopes_learning_and_keeps_private_feedback_out_of_future_prompts() {
+    let mut fixture = Fixture::new();
+    let cv = primary_cv(&mut fixture, GERMAN_CV);
+    fixture.config.german_primary_cv_path = Some(cv.to_string_lossy().into_owned());
+    fixture.config.career_material_paths.clear();
+    fixture.save_config();
+    let mut request = direct_from(&cv, json!(["cover_letter"]));
+    request["request"]["documentLanguage"] = json!("german");
+    let generate = || {
+        fixture
+            .call("generate_documents_direct", request.clone())
+            .unwrap()
+    };
+    let first = generate();
+    let original = first["documents"][0]["content"].as_str().unwrap();
+    assert!(original.contains("Anlagen"));
+    let reply = json!({
+        "edits":[],"summary":"Private review summary","suggestions":[],"defects":[],
+        "preferences":[{"rule":"omit_enclosure","language":"german"}]
+    });
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", format!("review:{reply}"));
+    fixture
+        .call(
+            "apply_document_feedback",
+            json!({"request":{
+                "original":original, "draft":original.replace("Anlagen", ""), "comments":[],
+                "posting":REQUIREMENTS_POSTING, "paths":[cv]
+            }}),
+        )
+        .unwrap();
+    let next = generate();
+    assert!(!next["documents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Anlagen"));
+    assert_eq!(
+        next["explanation"]["coverLetter"]["appliedRules"],
+        json!(["omit_enclosure"])
+    );
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", "documents_echo");
+    for kind in ["cover_letter", "cv"] {
+        let output = fixture
+            .call(
+                "generate_documents_direct",
+                with_generator(direct_from(&cv, json!([kind])), "opencode"),
+            )
+            .unwrap();
+        let echo: Value =
+            serde_json::from_str(output["documents"][0]["content"].as_str().unwrap()).unwrap();
+        let prompt = echo["prompt"].as_str().unwrap();
+        assert_eq!(
+            prompt.contains("german: omit enclosure"),
+            kind == "cover_letter"
+        );
+        assert!(!prompt.contains("Private review summary"));
+    }
+}
+
+#[test]
+fn a_missing_development_checkout_keeps_the_correction_and_personal_learning() {
+    let fixture = Fixture::new();
+    let directory = &fixture.app.state::<Store>().directory;
+    let missing = fixture._root.path().join("moved-checkout");
+    let previous = json!({"checkout":missing,"preferences":[],"reviews":[]});
+    std::fs::write(
+        directory.join("document-reviews.json"),
+        previous.to_string(),
+    )
+    .unwrap();
+    let reply = json!({
+        "edits":[{"before":"I utilizing","after":"I utilize"}],
+        "summary":"Fixed the verb form.","suggestions":[],"defects":["verb_form"],
+        "preferences":[{"rule":"omit_enclosure","language":"both"}]
+    });
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", format!("review:{reply}"));
+    let result = fixture.call("apply_document_feedback",json!({"request":{
+        "original":"I utilizing Rust.\nEnclosure: CV","draft":"I utilizing Rust.",
+        "posting":REQUIREMENTS_POSTING,"comments":[{"start":0,"end":11,"quote":"I utilizing","note":"Fix the grammar"}]
+    }})).unwrap();
+    assert_eq!(result["corrected"], "I utilize Rust.");
+    assert!(result["status"]
+        .as_str()
+        .unwrap()
+        .starts_with("Unresolved:"));
+    let history = fixture.call("feedback_history", json!({})).unwrap();
+    assert_eq!(history["preferences"][0]["reviewId"], result["id"]);
+    assert_eq!(history["reviews"][0]["status"], result["status"]);
+    assert!(!missing.exists());
+}
+
+#[test]
+fn invalid_review_changes_nothing_and_a_vault_is_never_a_checkout() {
+    let fixture = Fixture::new();
+    let history = || fixture.call("feedback_history", json!({})).unwrap();
+    let before = history();
+    assert!(fixture
+        .call(
+            "configure_development_harness",
+            json!({"checkout":fixture.config.repository})
+        )
+        .is_err());
+    let request = json!({"request":{"posting":REQUIREMENTS_POSTING,"original":"Hello","draft":"Dear team, hello hello", "comments":[]}});
+    for (edits, defects) in [
+        (json!([{"before":"hello","after":"goodbye"}]), json!([])),
+        (
+            json!([{"before":"Dear team","after":"Hello"},{"before":"team","after":"all"}]),
+            json!([]),
+        ),
+        (
+            json!([]),
+            json!(["Put applicant details in generator source"]),
+        ),
+    ] {
+        let reply = json!({"edits":edits,"defects":defects,"summary":"Review","suggestions":[],"preferences":[{"rule":"omit_profile","language":"both"}]});
+        std::env::set_var("JOBFINDER_FAKE_OPENCODE", format!("review:{reply}"));
+        assert!(fixture
+            .call("apply_document_feedback", request.clone())
+            .is_err());
+        assert_eq!(history(), before);
+    }
+}
+
+#[test]
 fn direct_prepared_paragraphs_read_current_text_and_warn_on_missing_file() {
     let mut fixture = Fixture::new();
     let cv = primary_cv(&mut fixture, ENGLISH_CV);
@@ -3503,6 +3741,62 @@ fn direct_prepared_paragraphs_read_current_text_and_warn_on_missing_file() {
         "Availability"
     );
     assert!(current["explanation"]["coverLetter"]["warnings"].is_null());
+}
+
+#[test]
+fn postgres_letter_review_preserves_generation_and_edits_until_save() {
+    let mut fixture = Fixture::new();
+    let Some(_database) = TestDatabase::new(&mut fixture) else {
+        return;
+    };
+    let cv = primary_cv(&mut fixture, ENGLISH_CV);
+    let mut start = submit();
+    start["paths"] = json!([cv]);
+    let evaluation = fixture.call("start_evaluation", start).unwrap();
+    let generate = |replace| {
+        fixture.call("generate_documents", json!({"request":{
+            "evaluationId":evaluation["id"], "kinds":["cover_letter"],"replaceExisting":replace,"generator":"algorithm"
+        }})).unwrap()[0].clone()
+    };
+    let letter = generate(false);
+    let original = letter["content"].as_str().unwrap();
+    let draft = original.replace("Enclosure: CV", "");
+    assert_ne!(original, draft);
+    let reply = json!({
+        "edits":[],"summary":"Omitted the enclosure.",
+        "preferences":[{"rule":"omit_enclosure","language":"both"}],
+        "suggestions":[], "defects":[]
+    });
+    std::env::set_var("JOBFINDER_FAKE_OPENCODE", format!("review:{reply}"));
+    let review = fixture
+        .call(
+            "apply_document_feedback",
+            json!({"request":{
+                "original":original, "draft":draft, "comments":[], "posting":evaluation["posting"],
+                "evaluationId":evaluation["id"],"documentId":letter["id"]
+            }}),
+        )
+        .unwrap();
+    assert_eq!(review["corrected"], draft);
+    let loaded = fixture
+        .call("load_evaluation", json!({"evaluation_id":evaluation["id"]}))
+        .unwrap();
+    assert_eq!(loaded["documents"][0], letter);
+    let saved = fixture
+        .call(
+            "save_generated_document",
+            json!({
+                "evaluationId":evaluation["id"], "documentId":letter["id"], "content":draft
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["content"], draft);
+    assert_eq!(saved["generatedContent"], original);
+    assert_eq!(saved["generationRunId"], letter["generationRunId"]);
+    assert!(!generate(true)["content"]
+        .as_str()
+        .unwrap()
+        .contains("Enclosure: CV"));
 }
 
 #[test]
@@ -3975,13 +4269,13 @@ fn postgres_algorithm_generation_records_local_provenance() {
         ("endpoint", "local"),
         ("model", "jobfinder.algorithm"),
         ("effort", "deterministic"),
-        ("promptVersion", "documents.algorithm.v6"),
+        ("promptVersion", "documents.algorithm.v7"),
         ("contractVersion", "jobfinder.run.v1"),
     ] {
         assert_eq!(run[field], expected, "{field}");
     }
     let prompt: Value = serde_json::from_str(run["prompt"].as_str().unwrap()).unwrap();
-    assert_eq!(prompt["version"], "documents.algorithm.v6");
+    assert_eq!(prompt["version"], documents::PROMPT_VERSION);
     assert_eq!(prompt["origin"], "evaluation");
     assert_eq!(prompt["shortForm"], false);
     for document in documents.as_array().unwrap() {
@@ -4045,12 +4339,12 @@ fn postgres_algorithm_generation_records_local_provenance() {
     assert_eq!(failed["purpose"], "document_generation");
     assert_eq!(failed["lifecycle"], "failed");
     assert_eq!(failed["provider"], "local");
-    assert_eq!(failed["promptVersion"], "documents.algorithm.v6");
+    assert_eq!(failed["promptVersion"], documents::PROMPT_VERSION);
     let prompt: Value = serde_json::from_str(failed["prompt"].as_str().unwrap()).unwrap();
     // Company details are recorded too; this request carried none.
     assert_eq!(
         prompt,
-        json!({"version": "documents.algorithm.v6", "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
+        json!({"version": documents::PROMPT_VERSION, "origin": "evaluation", "kinds": ["cv"], "shortForm": false,
             "documentLanguage": "english", "requestedLanguage": null, "postingLanguage": null,
             "company": null, "role": null, "focus": null, "source": null, "sourceUrl": null})
     );
@@ -4317,5 +4611,5 @@ fn postgres_the_built_in_generator_is_the_saved_default_without_opencode() {
     let run = loaded["runs"].as_array().unwrap().last().unwrap();
     assert_eq!(documents[0]["generationRunId"], run["id"]);
     assert_eq!(run["provider"], "local");
-    assert_eq!(run["promptVersion"], "documents.algorithm.v6");
+    assert_eq!(run["promptVersion"], documents::PROMPT_VERSION);
 }

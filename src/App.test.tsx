@@ -7,7 +7,8 @@ import type { GeneratedDocument } from './DocumentAuthoring';
 
 const invoke = vi.hoisted(() => vi.fn<typeof import('@tauri-apps/api/core').invoke>());
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'document_language_options'
+  invoke: (...args: Parameters<typeof invoke>) => args[0] === 'opencode_models'
+    ? Promise.resolve({ models: [{ id: 'test/demo', name: 'Demo', efforts: [] }], current: null }) : args[0] === 'document_language_options'
     ? Promise.resolve({ detected: 'english', selected: 'english', english: null, german: null })
     : invoke(...args),
   isTauri: vi.fn(),
@@ -15,6 +16,9 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn(), listen: vi.fn() }));
 const config: Config = { schemaVersion: 2, repository: 'C:\\disposable\\sources', workingDirectory: 'C:\\disposable\\working', careerMaterialPaths: ['C:\\disposable\\cv.md'], dbHost: '127.0.0.1', dbPort: 5432, dbName: 'disposable', dbUser: 'test_user', decisionProvider: 'clef-flash', decisionEndpoint: 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-flash' };
+const jevConfig: Config = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' };
+const startHeading = { name: 'New application' };
+const directGenerate = 'Generate';
 const missing: Diagnostic = { id: 'configuration', status: 'missing', message: 'Save local settings to begin.' };
 const checks: Diagnostic[] = [missing,
   { id: 'opencode', status: 'missing', message: 'Install OpenCode for documents only.' },
@@ -42,6 +46,28 @@ async function clickGenerate(name: string | RegExp) {
   const button = await screen.findByRole<HTMLButtonElement>('button', { name });
   await waitFor(() => expect(button.disabled).toBe(false));
   fireEvent.click(button);
+}
+
+function showDocuments() {
+  fireEvent.click(screen.getByRole('tab', { name: 'Documents' }));
+}
+
+function chooseOutput(value: 'cv' | 'cover_letter' | 'both') {
+  fireEvent.change(screen.getByRole('combobox', { name: 'Output' }), { target: { value } });
+}
+
+async function openTailoredDraft(kind: GeneratedDocument['kind']) {
+  const label = kind === 'cv' ? 'CV' : 'cover letter';
+  const button = await screen.findByRole('button', { name: `Open ${label}` });
+  const dialog = button.closest('section')!.querySelector<HTMLDialogElement>('dialog.split-document-editor')!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event('close')); };
+  fireEvent.click(button);
+  return within(screen.getByRole('dialog', { name: `Edit ${label}` })).getByRole<HTMLTextAreaElement>('textbox', { name: `Tailored ${label}` });
+}
+
+function closeTailoredDraft() {
+  fireEvent.click(screen.getByRole('button', { name: 'Close editor' }));
 }
 
 async function openEvaluationInMain(evaluationId: string) {
@@ -298,7 +324,7 @@ test('laya run exposes its raw response and stored-data warning under Technical 
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('9');
   await screen.findByText('Technical details');
   fireEvent.click(screen.getByText('Technical details'));
@@ -321,7 +347,7 @@ test('a ready free-tier Provider unlocks Evaluation start without Jev', async ()
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
@@ -375,7 +401,7 @@ test('Settings chooses the default document generator and saves it with the conf
   expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
   expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
   expect(generator.value).toBe('algorithm');
-  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. No career text leaves the machine.');
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. Generation is local. Apply feedback sends the letter and supporting evidence to OpenCode.');
   fireEvent.change(generator, { target: { value: 'opencode' } });
   expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
@@ -566,6 +592,35 @@ test('Settings waits for qualification removal, preserves failed entries, and al
   fail = false;
   fireEvent.click(remove);
   await screen.findByText('No Remembered Qualifications saved yet.');
+});
+
+test('strength and gap corrections can be undone and submit opposite verdicts together', async () => {
+  const report = { score: 60, recommendation: 'Good match', strengths: ['SQL'], gaps: ['Rust'],
+    criteria: [{ title: 'SQL', status: 'meets', weight: 60 }, { title: 'Rust', status: 'misses', weight: 40 }],
+    uncertainty: [], conflicts: [], actions: [], sources: [] };
+  const evaluation = { id: '1', posting: 'SQL and Rust', lifecycle: 'accepted', acceptedReport: report,
+    reportRunId: '1', createdAt: 'now', snapshots: [], runs: [{ id: '1', lifecycle: 'completed' }], documents: [] };
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_evaluation' || command === 'recalculate_evaluation') return evaluation;
+    throw new Error('Unexpected command');
+  });
+  render(<App />);
+  await openEvaluationInMain('1');
+  const remove = await screen.findByRole('button', { name: 'Remove strength: SQL' });
+  const save = screen.getByRole('button', { name: 'Recalculate' });
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole('button', { name: 'Undo correction: SQL' }));
+  expect(save.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove gap: Rust' }));
+  expect(invoke).not.toHaveBeenCalledWith('recalculate_evaluation', expect.anything());
+  fireEvent.click(save);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('recalculate_evaluation', {
+    evaluation_id: '1', prior_run_id: '1', confirmations: [
+      { criterionIndex: 0, verdict: 'have_not' }, { criterionIndex: 1, verdict: 'have' },
+    ],
+  }));
 });
 
 test.each([
@@ -794,9 +849,9 @@ test('submits a full session report without Postgres, keeps provenance on retry,
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(await screen.findByRole('heading', startHeading)).toBeTruthy();
   expect(screen.queryByText('New brief')).toBeNull();
-  expect(screen.queryByText('Job posting')).toBeNull();
+  expect(screen.getByText('Job posting', { selector: 'label' })).toBeTruthy();
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   expect(screen.queryByText(/Uses the saved source boundary only/)).toBeNull();
   const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
@@ -927,7 +982,7 @@ test.each(['v1', 'v2'])('shows remembered qualification badges in a saved %s rep
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('27');
   await openEvidence('German B2');
   expect(await screen.findByText('Saved correction')).toBeTruthy();
@@ -1033,7 +1088,7 @@ test('uses the requirement filter for every run and shows its decisions while ru
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   expect(screen.queryByRole('group', { name: 'Evaluation version' })).toBeNull();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: evaluation.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
@@ -1114,7 +1169,7 @@ test('run activity keeps diagnostics collapsed, reveals them on demand, and hand
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('2');
   await screen.findByText('The saved requirement filter could not be displayed.');
   expect(screen.queryByText(raw)).toBeNull();
@@ -1142,7 +1197,7 @@ test('clef run exposes its raw response under Technical details', async () => {
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('2');
   await screen.findByText('Technical details');
   expect(screen.queryByText(raw)).toBeNull();
@@ -1166,7 +1221,7 @@ test('run history shows decision-engine identity with Jev fallbacks for legacy r
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('2');
   const toggles = await screen.findAllByText('Technical details');
   expect(toggles).toHaveLength(3);
@@ -1204,7 +1259,7 @@ test('mixed provider history is newest-first and an older Run can be retried wit
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain(evaluation.id);
   await screen.findByText('Run 4');
   const cards = () => Array.from(document.querySelectorAll<HTMLElement>('.run-card'));
@@ -1240,7 +1295,7 @@ test('keeps a failed Evaluation visible without rendering raw bridge errors', as
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(await screen.findByRole('heading', startHeading)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   await screen.findByText(/could not complete/);
@@ -1267,7 +1322,7 @@ test('generation activity cannot change the report producer or the default Evalu
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   await screen.findByDisplayValue('# CV');
   expect(screen.getByText('Evaluation · Run 41')).toBeTruthy();
@@ -1304,7 +1359,7 @@ test.each([null, undefined])('unknown legacy report producer stays unknown indep
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   expect(await screen.findByText('Evaluation · Run —')).toBeTruthy();
   expect(screen.getByText('Accepted · — · —')).toBeTruthy();
@@ -1442,8 +1497,10 @@ test('upgraded history composes manual Provider selection, retry, Confirmations 
   view.unmount();
   window.location.hash = '';
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
+  showDocuments();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'A different direct posting' } });
+  expect(screen.queryByRole('button', { name: 'Open CV' })).toBeNull();
   expect(screen.queryByLabelText('Tailored CV')).toBeNull();
   expect(document.querySelectorAll('.document-print-sheet')).toHaveLength(0);
 });
@@ -1479,7 +1536,7 @@ test('saved generation and explicit replacement refresh activity while ordinary 
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   await clickGenerate('Generate both');
   await screen.findByDisplayValue('# cv from Run 42');
@@ -1530,7 +1587,7 @@ test.each([
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   await screen.findByDisplayValue('# Saved CV');
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Keep my unsaved draft' } });
@@ -1574,7 +1631,7 @@ test.each(['same selection', 'new selection', 'refresh failure'])('unsuccessful 
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   await screen.findByDisplayValue('# Saved CV');
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Draft before cancellation' } });
@@ -1629,7 +1686,7 @@ test.each(['same selection', 'new selection', 'refresh failure'])('post-generati
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('40');
   await clickGenerate('Generate CV');
   await screen.findByDisplayValue('# Generated CV');
@@ -1667,7 +1724,7 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
     throw new Error('Unexpected command');
   });
   render(<App />);
-  expect(await screen.findByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(await screen.findByRole('heading', startHeading)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Cancel active Run' }));
@@ -1709,7 +1766,7 @@ test('history page lists Evaluations and loads the selected one in the app', asy
   }
   fireEvent.click(screen.getByRole('button', { name: /^accepted posting/i }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
-  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(screen.getByRole('heading', startHeading)).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe(accepted.title);
   expect(screen.queryByRole('heading', { name: 'Evaluation history' })).toBeNull();
 });
@@ -1939,7 +1996,7 @@ test('main window loads the Evaluation requested from the history window', async
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('1');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('load_evaluation', { evaluation_id: '1' }));
   expect(screen.getByLabelText('Accepted report')).toBeTruthy();
@@ -1964,24 +2021,53 @@ test.each([
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Unsaved posting' } });
   fireEvent.click(screen.getByRole('button', { name: page }));
   expect(await screen.findByRole('heading', { name: heading })).toBeTruthy();
-  expect(screen.queryByRole('heading', { name: 'From posting to perspective' })).toBeNull();
+  expect(screen.queryByRole('heading', startHeading)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(screen.getByRole('heading', startHeading)).toBeTruthy();
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Unsaved posting');
   expect(screen.queryByRole('button', { name: /V1|V2/ })).toBeNull();
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'open_history_window' || command === 'open_settings_window')).toBe(false);
 });
 
-test('main window shows only the Evaluation desk without the settings sections', async () => {
+test('main window shows the application start page without the settings sections', async () => {
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
+});
+
+test('switches between Evaluate and Documents without moving or losing the posting', async () => {
+  persisted = config;
+  render(<App />);
+  await screen.findByRole('heading', startHeading);
+  const evaluate = screen.getByRole('tab', { name: 'Evaluate', selected: true });
+  const posting = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Job posting' });
+  fireEvent.change(posting, { target: { value: 'Rust systems engineer' } });
+  expect(screen.getByRole('button', { name: 'Start Evaluation' })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Tailored documents' })).toBeNull();
+
+  showDocuments();
+  const documents = screen.getByRole('tab', { name: 'Documents', selected: true });
+  expect(screen.queryByRole('button', { name: 'Start Evaluation' })).toBeNull();
+  expect(screen.getByRole('region', { name: 'Tailored documents' })).toBeTruthy();
+  expect(screen.getByRole('textbox', { name: 'Job posting' })).toBe(posting);
+  expect(posting.value).toBe('Rust systems engineer');
+  fireEvent.change(posting, { target: { value: 'Frontend engineer' } });
+
+  fireEvent.keyDown(documents, { key: 'ArrowLeft' });
+  expect(screen.getByRole('tab', { name: 'Evaluate', selected: true })).toBe(evaluate);
+  expect(document.activeElement).toBe(evaluate);
+  expect(screen.getByRole('button', { name: 'Start Evaluation' })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Tailored documents' })).toBeNull();
+  expect(screen.getByRole('textbox', { name: 'Job posting' })).toBe(posting);
+  expect(posting.value).toBe('Frontend engineer');
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) =>
+    command === 'start_evaluation' || command === 'generate_documents_direct')).toEqual([]);
 });
 
 test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back restores cancellation and its result', async page => {
@@ -2044,7 +2130,7 @@ test('history errors can be refreshed and Back works while page data is still lo
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   await screen.findByText('No Evaluations saved yet. Go back to start a new brief.');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
-  expect(screen.getByRole('heading', { name: 'From posting to perspective' })).toBeTruthy();
+  expect(screen.getByRole('heading', startHeading)).toBeTruthy();
 });
 
 test('saving in-app settings updates the Evaluation source boundary without an event bridge', async () => {
@@ -2213,21 +2299,26 @@ test('the built-in generator tailors drafts while OpenCode is missing and shows 
   });
   render(<App />);
   await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  showDocuments();
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Requirements:\nRust' } });
-  const tailor = screen.getByRole('button', { name: 'Generate tailored CV' }) as HTMLButtonElement;
+  chooseOutput('cv');
+  const tailor = screen.getByRole<HTMLButtonElement>('button', { name: directGenerate });
   await waitFor(() => expect(tailor.disabled).toBe(false));
   expect(screen.queryByText(/Connect OpenCode to tailor documents/)).toBeNull();
   fireEvent.click(tailor);
-  await screen.findByDisplayValue('# Tailored built-in CV');
+  const editor = await openTailoredDraft('cv');
+  expect(editor.value).toBe('# Tailored built-in CV');
   expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Requirements:\nRust', paths: config.careerMaterialPaths, kinds: ['cv'], generator: 'algorithm' } });
-  fireEvent.change(screen.getByLabelText('Tailored CV'), { target: { value: '# Keep this edit' } });
+  fireEvent.change(editor, { target: { value: '# Keep this edit' } });
+  closeTailoredDraft();
+  const replace = 'Replace selected';
   failure = { code: 'primary_cv_not_english', message: notEnglish };
-  fireEvent.click(tailor);
+  await clickGenerate(replace);
   expect((await screen.findByText(notEnglish)).getAttribute('role')).toBe('status');
   failure = { code: 'unknown', message: 'SECRET' };
-  fireEvent.click(tailor);
+  await clickGenerate(replace);
   await screen.findByText('Tailored documents could not be generated. The built-in generator could not produce the document. Check the Primary CV in Settings, then retry. Existing content and drafts are preserved.');
-  expect((screen.getByLabelText('Tailored CV') as HTMLTextAreaElement).value).toBe('# Keep this edit');
+  expect((await openTailoredDraft('cv')).value).toBe('# Keep this edit');
   expect(document.body.textContent).not.toContain('SECRET');
   expect(document.body.textContent).not.toContain('OpenCode readiness');
 });
@@ -2251,7 +2342,7 @@ test('keeps saved authoring drafts with their Evaluation across navigation and a
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('1');
   expect(await screen.findByDisplayValue('# Edited CV')).toBeTruthy();
   expect(within(screen.getByRole('region', { name: 'CV page preview' })).getByRole('heading', { name: 'Edited CV' })).toBeTruthy();
@@ -2307,7 +2398,7 @@ test.each(['success', 'failure'])('pending save %s preserves newer edits across 
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('1');
   await screen.findByDisplayValue('# First CV');
   fireEvent.change(screen.getByLabelText('CV'), { target: { value: '# Submitted first edit' } });
@@ -2355,7 +2446,7 @@ test.each([
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: label }));
   await screen.findByRole('heading', { name: 'Make yourself at home' });
-  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.', { exact: false })).toBeTruthy();
+  expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is needed for freely written documents and Apply feedback. Session work is discarded on restart.', { exact: false })).toBeTruthy();
   await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
@@ -2567,7 +2658,7 @@ test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(pos
   [false, true].map(opencode => ({ status, postgres, opencode })),
 )))('blocks Evaluation with a Jev setup prompt ($status, Postgres $postgres, OpenCode $opencode)', async ({ status, postgres, opencode }) => {
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_config') return { config: jevConfig, diagnostic: missing };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? status
       : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
       : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
@@ -2589,7 +2680,7 @@ test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ pos
   let failed = false;
   const id = postgres ? '43' : 'session-43';
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'load_config') return { config, diagnostic: missing };
+    if (command === 'load_config') return { config: jevConfig, diagnostic: missing };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'jev' ? (failed ? 'unavailable' : 'ready')
       : check.id === 'opencode' ? (opencode ? 'ready' : 'missing')
       : ['postgres', 'migrations'].includes(check.id) ? (postgres ? 'ready' : 'missing') : check.status }));
@@ -2825,7 +2916,7 @@ test('a ready local sidecar unlocks Evaluation start without any hosted key', as
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
@@ -2842,13 +2933,13 @@ test('unavailable local sidecar blocks Evaluation until a foreground recheck rec
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await waitFor(() => expect(checksCount).toBeGreaterThan(0));
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Senior engineer posting' } });
   const start = screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement;
   expect(start.disabled).toBe(true);
   fireEvent.click(start);
-  fireEvent.submit(start.closest('form')!);
+  fireEvent.submit(start.form!);
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'start_evaluation')).toBe(false);
   recovered = true;
   fireEvent(window, new Event('focus'));
@@ -2870,7 +2961,7 @@ test.each(['Julia-1-local', 'Kev-0.8B-Q8_0'])('local run shows returned %s ident
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('2');
   await screen.findByText('Technical details');
   expect(screen.queryByText(raw)).toBeNull();
@@ -2930,7 +3021,7 @@ test('a quota-spent Evaluation stays retryable with frozen inputs after the dail
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByRole('heading', { name: 'From posting to perspective' });
+  await screen.findByRole('heading', startHeading);
   await openEvaluationInMain('7');
   await waitFor(() => expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Rust required'));
   expect((screen.getByRole('button', { name: 'Retry latest Run' }) as HTMLButtonElement).disabled).toBe(true);
@@ -3030,10 +3121,10 @@ test.each([
 });
 
 test.each([
-  ['CV', ['cv']],
-  ['cover letter', ['cover_letter']],
+  ['cv', ['cv']],
+  ['cover_letter', ['cover_letter']],
   ['both', ['cv', 'cover_letter']],
-])('start screen tailors %s without any evaluation', async (label, kinds) => {
+] as const)('start screen tailors %s without any evaluation', async (output, kinds) => {
   const ready = checks.map(check => check.id === 'opencode' ? { ...check, status: 'ready' } : check.id === 'jev' ? { ...check, status: 'missing' } : check);
   vi.mocked(invoke).mockImplementation(async (command) => {
     if (command === 'load_config') return { config, diagnostic: { id: 'configuration', status: 'ready', message: 'Settings loaded.' } };
@@ -3042,14 +3133,15 @@ test.each([
     throw new Error('Unexpected command');
   });
   render(<App />);
-  const tailor = await screen.findByRole('button', { name: `Generate tailored ${label}` });
-  expect((tailor as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText('Paste the job posting above first.')).toBeTruthy();
+  showDocuments();
+  chooseOutput(output);
+  expect(await screen.findByText('Paste the job posting above first.')).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: directGenerate }).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Junior frontend posting' } });
-  await clickGenerate(`Generate tailored ${label}`);
+  await clickGenerate(directGenerate);
   for (const kind of kinds) {
-    const draft = await screen.findByLabelText(`Tailored ${kind === 'cv' ? 'CV' : 'cover letter'}`);
-    expect((draft as HTMLTextAreaElement).value).toBe(`# Tailored ${kind}`);
+    expect((await openTailoredDraft(kind)).value).toBe(`# Tailored ${kind}`);
+    closeTailoredDraft();
   }
   expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds, generator: 'algorithm' } });
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
@@ -3070,7 +3162,9 @@ test('start screen suggests company details when the posting field is left and s
   });
   const storage = vi.spyOn(Storage.prototype, 'setItem');
   render(<App />);
-  await screen.findByRole('button', { name: 'Generate tailored cover letter' });
+  showDocuments();
+  chooseOutput('cover_letter');
+  fireEvent.click(screen.getByText('Company details', { selector: 'summary' }));
   const posting = screen.getByLabelText('Job posting');
   fireEvent.change(posting, { target: { value: 'Junior frontend posting' } });
   expect(invoke).not.toHaveBeenCalledWith('suggest_company_context', expect.anything());
@@ -3078,8 +3172,8 @@ test('start screen suggests company details when the posting field is left and s
   await waitFor(() => expect((screen.getByRole('textbox', { name: 'Company' }) as HTMLInputElement).value).toBe('Contoso'));
   expect(invoke).toHaveBeenCalledWith('suggest_company_context', { posting: 'Junior frontend posting' });
   expect(screen.getByText('The letter will say: Contoso builds shop software.')).toBeTruthy();
-  await clickGenerate('Generate tailored cover letter');
-  await screen.findByDisplayValue('# Tailored letter');
+  await clickGenerate(directGenerate);
+  expect((await openTailoredDraft('cover_letter')).value).toBe('# Tailored letter');
   expect(invoke).toHaveBeenCalledWith('generate_documents_direct', { request: { posting: 'Junior frontend posting', paths: config.careerMaterialPaths, kinds: ['cover_letter'],
     generator: 'algorithm', company: { name: 'Contoso', role: 'Frontend Developer', focus: 'builds shop software', source: 'posting' } } });
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());

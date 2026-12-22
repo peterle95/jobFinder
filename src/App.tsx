@@ -2,11 +2,12 @@ import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, typ
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { generatorLabels, generatorPrivacy, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
-import { DesignShell, StartView, ReportView, criterionExplanation, type DesignScreen } from './EvaluationViews';
+import { DesignShell, SplitWorkspace, ReportView, criterionExplanation, type DesignScreen, type SplitTask } from './EvaluationViews';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
 const DesignPreview = import.meta.env.DEV ? lazy(() => import('./DesignPreview')) : null;
+const LearningHistory = lazy(() => import('./LearningHistory'));
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
@@ -95,7 +96,7 @@ const clefEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCO
 const clefOmniEndpointTemplate = 'https://api.cloudflare.com/client/v4/accounts/ACCOUNT_ID/ai/run/@cf/cloudflare/clef-omni';
 const providerPrivacy: Record<string, string> = {
   gemini: 'Gemini hosted: selected career text and retrieved saved statements leave the device to Google; the no-cost API tier is for prototyping.',
-  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe; OpenCode is needed only if you choose it as the document generator.',
+  jev: 'Jev hosted: selected career text and retrieved saved statements leave the device to TypeSafe. OpenCode is separate and handles optional document generation and feedback.',
   'clef-flash': 'Free-tier hosted: selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets.',
   'clef-omni': 'Free-tier hosted (larger model): selected career text and retrieved saved statements leave the device to the hosted Provider; no card required, daily allocation resets. Uses roughly 4x the daily allocation per Run.',
   laya: 'Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials.',
@@ -115,9 +116,10 @@ const isCommunityEndpoint = (endpoint?: string) => {
   catch { return false; }
 };
 
-const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is only needed for freely written documents. Session work is discarded on restart.';
+const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is needed for freely written documents and Apply feedback. Session work is discarded on restart.';
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
+const engineDiagnosticIds = ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'];
 
 function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSetup: () => void }) {
   const postgres = storageReady(diagnostics);
@@ -340,6 +342,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   const [notice, setNotice] = useState('Loading local setup...');
   const [layaWarning, setLayaWarning] = useState<string | null>(null);
   const [localEngine, setLocalEngine] = useState('Julia-1');
+  const [learningExpanded, setLearningExpanded] = useState(false);
   const desktop = isTauri();
 
   function pickProvider(value: string) {
@@ -481,6 +484,15 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
         <p className="helper">{sessionNote} Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
         {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
         {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} initialSearch={qualificationSearch} />}
+        {desktop && <section className="glass qualifications-card" aria-labelledby="learning-title">
+          <h2><button type="button" className="qualification-toggle" aria-expanded={learningExpanded} aria-controls="learning-history" onClick={() => setLearningExpanded(!learningExpanded)}>
+            <span><span id="learning-title">Learning History</span><span className="helper">Writing Preferences, Document Reviews and the Development Harness</span></span>
+            <span className="disclosure-arrow" aria-hidden="true">{learningExpanded ? '−' : '+'}</span>
+          </button></h2>
+          <div id="learning-history" hidden={!learningExpanded}>{learningExpanded && <Suspense fallback={<p>Loading Learning History…</p>}>
+            <LearningHistory disabled={busy || workBusy} />
+          </Suspense>}</div>
+        </section>}
         <section className="glass setup" aria-labelledby="setup-title">
           <div className="setup-heading">
             <div className="setup-kicker"><p className="eyebrow">01 / Foundation</p><span className="badge setup-device">
@@ -672,6 +684,7 @@ function RunTechnicalDetails({ run }: { run: Run }) {
 function EvaluationApp() {
   const [reportScreen, setReportScreen] = useState<'review' | 'breakdown' | 'evidence'>('review');
   const [selectedCriterion, setSelectedCriterion] = useState(0);
+  const [startTask, setStartTask] = useState<SplitTask>('Evaluate');
   const [page, setPage] = useState<'evaluation' | 'history' | 'settings'>(() =>
     window.location.hash.startsWith('#/settings') ? 'settings' : window.location.hash.startsWith('#/history') ? 'history' : 'evaluation');
   const [qualificationSearch, setQualificationSearch] = useState('');
@@ -686,13 +699,14 @@ function EvaluationApp() {
   const selectionVersion = useRef(0);
   const diagnosticsVersion = useRef(0);
   const pendingDiagnostics = useRef<{ version: number; request: Promise<Diagnostic[]> } | null>(null);
-  const [evalBusy, setEvalBusy] = useState(false);
+  const [evaluationOperation, setEvaluationOperation] = useState<'running' | 'loading' | null>(null);
   const [evalNotice, setEvalNotice] = useState('');
   const [historyDeleteBusy, setHistoryDeleteBusy] = useState(false);
   const historyDeletion = useRef(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const desktop = isTauri();
-  const engineReady = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'].includes(item.id) && item.status === 'ready');
+  const evalBusy = evaluationOperation !== null;
+  const engineReady = diagnostics.some(item => engineDiagnosticIds.includes(item.id) && item.status === 'ready');
   const opencodeReady = diagnostics.some(item => item.id === 'opencode' && item.status === 'ready');
   const postgresReady = storageReady(diagnostics);
   const sessionOnly = evaluation ? isSessionEvaluation(evaluation) : !postgresReady;
@@ -706,7 +720,7 @@ function EvaluationApp() {
   const authoring = useDocumentAuthoring({
     evaluation: evaluation?.acceptedReport ? evaluation : null, posting, paths,
     availability: { saved: documentGate, direct: directGate, desktop, opencodeReady },
-    defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy,
+    defaultGenerator: savedConfig?.documentGenerator ?? defaultDocumentGenerator, blocked: externalWorkBusy, split: !evaluation?.acceptedReport,
     onDocumentsChange: (evaluationId, update) => setEvaluation(previous => previous?.id === evaluationId ? { ...previous, documents: update(previous.documents) } : previous),
     refreshActivity: async evaluationId => {
       const version = selectionVersion.current;
@@ -791,9 +805,10 @@ function EvaluationApp() {
     setPage('settings');
   }
 
+  const focusPage = page === 'evaluation' && evaluation?.acceptedReport ? 'report' : page;
   useEffect(() => {
     document.getElementById('main')?.focus();
-  }, [page]);
+  }, [focusPage]);
 
   useEffect(() => {
     if (!desktop) {
@@ -814,7 +829,7 @@ function EvaluationApp() {
     const check = () => {
       if (document.visibilityState !== 'hidden') void refreshDiagnosticsFromEffect().catch(() => {});
     };
-    const retry = diagnostics.some(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'local', 'decision-engine'].includes(item.id) && item.status === 'unavailable')
+    const retry = diagnostics.some(item => engineDiagnosticIds.includes(item.id) && item.status === 'unavailable')
       ? window.setTimeout(check, 60_000) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('online', check);
@@ -845,8 +860,9 @@ function EvaluationApp() {
 
   async function runEvaluation(command: 'start_evaluation' | 'retry_evaluation', arguments_: Record<string, unknown>) {
     selectionVersion.current++;
+    setStartTask('Evaluate');
     setConfirmations({});
-    setEvalBusy(true);
+    setEvaluationOperation('running');
     setRunEvents([]);
     setEvalNotice('Evaluation running. Comparing this posting with your saved sources.');
     try {
@@ -864,7 +880,7 @@ function EvaluationApp() {
     } catch (error) {
       if (!clearExpiredEvaluation(error)) setEvalNotice('The Evaluation could not complete. Check the source boundary and decision-engine readiness in Settings, then retry.');
       void refreshDiagnostics().catch(() => {});
-    } finally { setEvalBusy(false); }
+    } finally { setEvaluationOperation(null); }
   }
 
   async function startEvaluation() {
@@ -887,8 +903,9 @@ function EvaluationApp() {
   async function selectEvaluation(evaluationId: string) {
     if (historyDeletion.current) return;
     const version = ++selectionVersion.current;
+    setStartTask('Evaluate');
     setConfirmations({});
-    setEvalBusy(true);
+    setEvaluationOperation('loading');
     setRunEvents([]);
     setEvalNotice('Loading the selected Evaluation from local history...');
     try {
@@ -901,7 +918,7 @@ function EvaluationApp() {
       setEvalNotice(`Evaluation ${selected.lifecycle}. Its frozen inputs, Runs, and accepted report are shown below.`);
     } catch {
       if (version === selectionVersion.current) setEvalNotice('This Evaluation could not be loaded. Refresh local history and try again.');
-    } finally { if (version === selectionVersion.current) setEvalBusy(false); }
+    } finally { if (version === selectionVersion.current) setEvaluationOperation(null); }
   }
 
   async function recalculate() {
@@ -933,6 +950,26 @@ function EvaluationApp() {
     const index = evaluation!.acceptedReport!.criteria.findIndex(criterion => criterion.title === title);
     const pending = confirmations[index];
     const disabled = index < 0 || !desktop || !evaluation?.reportRunId || busy || workBusy;
+    function undo() {
+      setConfirmations(previous => {
+        const { [index]: _, ...remaining } = previous;
+        return remaining;
+      });
+    }
+    if (heading === 'strength' || heading === 'gap') {
+      const strength = heading === 'strength';
+      if (evaluation?.acceptedReport?.criteria[index]?.status !== (strength ? 'meets' : 'misses')) return null;
+      const verdict = strength ? 'have_not' : 'have';
+      const label = pending ? `Undo correction: ${item}` : `Remove ${heading}: ${item}`;
+      return <>
+        {pending && <span className="helper" role="status">Pending: {confirmationLabels[pending]}</span>}
+        <button type="button" className="correct-finding" aria-label={label} disabled={disabled}
+          title={pending ? 'Undo' : confirmationLabels[verdict]}
+          onClick={pending ? undo : () => setConfirmations(previous => ({ ...previous, [index]: verdict }))}>
+          {pending ? 'Undo' : '×'}
+        </button>
+      </>;
+    }
     return <div className="choices" role="group" aria-label={`${heading}: ${item}`}>
       {suggestion ? <button type="button" aria-pressed={pending === suggestion.verdict} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: suggestion.verdict }))}>Confirm: {confirmationLabels[suggestion.verdict]}</button> : <>
         <button type="button" aria-pressed={pending === 'have'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have' }))}>I have this</button>
@@ -940,7 +977,7 @@ function EvaluationApp() {
         <button type="button" aria-label="I don't have this" aria-pressed={pending === 'have_not'} disabled={disabled} onClick={() => setConfirmations(previous => ({ ...previous, [index]: 'have_not' }))}>I don’t have this</button>
       </>}
       {pending && <><span className="helper">Pending: {confirmationLabels[pending]}</span>
-        <button type="button" disabled={disabled} onClick={() => setConfirmations(previous => { const { [index]: _, ...remaining } = previous; return remaining; })}>Undo</button></>}
+        <button type="button" disabled={disabled} onClick={undo}>Undo</button></>}
       {index < 0 && <span className="helper">Informational notice; no qualification to confirm.</span>}
     </div>;
   }
@@ -953,7 +990,7 @@ function EvaluationApp() {
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
 
-  const status = <AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />;
+  const status = <><AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />{authoring.buildNotice}</>;
   if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
   const selectedVersion = selectionVersion.current;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics} historyRevision={historyRevision}
@@ -980,6 +1017,10 @@ function EvaluationApp() {
          {isEvaluationRun(run) && <button type="button" onClick={() => void retryEvaluation(run)} disabled={!desktop || !engineReady || workBusy}>Retry Run {run.id}</button>}
       </li>)}</ul></details> : null}</div>;
 
+  const runProgress = <>
+    <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>
+    {runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
+  </>;
   const workspace = <div className="legacy-content">
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
@@ -993,11 +1034,10 @@ function EvaluationApp() {
             autoComplete="off" spellCheck={false} onChange={event => setPosting(event.target.value)} onBlur={authoring.suggestCompany} />
           <button className="primary" type="button" onClick={() => void startEvaluation()} disabled={!canStart}>{evalBusy ? 'Evaluating...' : 'Start Evaluation'}</button></>}
           <div className="actions">
-            {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
+             {evalBusy && evaluation?.acceptedReport && <button type="button" onClick={() => void cancelEvaluation()} disabled={!desktop}>Cancel active Run</button>}
             {!evalBusy && latestEvaluationRun ? <button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button> : null}
           </div>
-            {evalBusy && evaluation?.acceptedReport && <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>}
-            {evalBusy && evaluation?.acceptedReport && runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
+             {evalBusy && evaluation?.acceptedReport && runProgress}
            {evaluationContext}
          {evaluation?.acceptedReport && <section>
            {evaluation.acceptedReport.sources.length > 0 && <div><h3>Linked sources</h3>
@@ -1014,13 +1054,42 @@ function EvaluationApp() {
       selectionVersion.current++;
       setEvaluation(null); setConfirmations({}); authoring.reset(); setRunEvents([]); setPosting('');
       setEvalNotice('');
+      setStartTask('Evaluate');
     } else if (screen !== 'index') setReportScreen(screen);
     requestAnimationFrame(() => { window.scrollTo(0, 0); document.getElementById('main')?.focus(); });
   };
   const report = evaluation?.acceptedReport;
+  if (!report || !evaluation) {
+    const engine = diagnostics.find(item => item.id === savedConfig?.decisionProvider)
+      ?? diagnostics.find(item => engineDiagnosticIds.includes(item.id));
+    const provider = savedConfig?.decisionProvider || engine?.id;
+    const engineName = ({ gemini: 'Gemini Decision 1', jev: 'Jev', 'clef-flash': 'clef-flash', 'clef-omni': 'clef-omni', laya: 'Laya', local: 'Local sidecar' } as Record<string, string>)[provider ?? ''] ?? 'Decision engine';
+    const openSettings = () => setPage('settings');
+    return <SplitWorkspace posting={posting} onPosting={setPosting} onPostingBlur={authoring.suggestCompany}
+      onSubmit={() => void startEvaluation()} canStart={canStart} running={evaluationOperation === 'running'} onCancel={() => void cancelEvaluation()} canCancel={desktop}
+      task={startTask} onTask={setStartTask} onSettings={openSettings} onHistory={() => setPage('history')} onNew={() => navigate('start')}
+      sources={paths?.map(path => ({ path, primary: path === savedConfig?.englishPrimaryCvPath ? 'English' : path === savedConfig?.germanPrimaryCvPath ? 'German' : undefined })) ?? []}
+      settings={<>
+        <p className="split-help">{engineName}: {engine?.status ?? (desktop && busy ? 'checking' : 'not checked')} · {postgresReady ? 'Local history on' : diagnostics.length ? 'Local session only — history off' : 'History not checked'}</p>
+        {engine && engine !== billingSwitch && <p className="split-help">{engine.message}</p>}
+        {!postgresReady && <p className="split-help">{sessionNote}</p>}
+      </>}
+      readiness={<>
+        {desktop && !busy && !savedConfig && <p className="split-help">Open Settings to configure the source boundary before starting an Evaluation.</p>}
+        {desktop && !busy && !engineReady && <p className="split-help">Evaluation requires a ready decision engine. <button className="split-button split-secondary" type="button" onClick={openSettings}>{provider === 'jev' ? 'Set up or check Jev' : 'Check decision engine'}</button></p>}
+        {billingNotice}
+      </>}
+      documents={authoring.workspace} documentsBusy={authoring.busy} status={desktop ? status : authoring.buildNotice} notice={evalNotice} runInfo={runProgress}>
+      {(tutorialPrototype || evaluation) && <>
+        {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
+        {!evalBusy && latestEvaluationRun && <button className="split-button split-secondary" type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button>}
+        {evaluationContext}
+      </>}
+    </SplitWorkspace>;
+  }
   const tools = <section className="workspace-tools" aria-label="Evaluation workspace">{workspace}</section>;
-  return <DesignShell screen={report ? reportScreen : 'start'} onNavigate={navigate} onSettings={() => setPage('settings')} onHistory={() => setPage('history')} status={status}>
-    {report && evaluation ? <ReportView screen={reportScreen} report={report} run={reportRun} lifecycle={evaluation.lifecycle} selectedCriterion={selectedCriterion}
+  return <DesignShell screen={reportScreen} onNavigate={navigate} status={status}>
+    <ReportView screen={reportScreen} report={report} run={reportRun} lifecycle={evaluation.lifecycle} selectedCriterion={selectedCriterion}
       onNavigate={navigate} onCriterion={index => { setSelectedCriterion(index); navigate('evidence'); }} onQualification={openQualifications}
       reviewed={report.uncertainty.filter(title => confirmations[report.criteria.findIndex(criterion => criterion.title === title)]).length}
       renderControls={confirmationControls} renderEvidence={criterion => <>
@@ -1033,25 +1102,7 @@ function EvaluationApp() {
       </>}>
       <div className="live-actions"><button type="button" className="btn" disabled={!desktop || busy || workBusy || !evaluation.reportRunId || !Object.keys(confirmations).length} onClick={() => void recalculate()}>{recalculateBusy ? 'Recalculating...' : 'Recalculate'}</button><p>{sessionOnly ? 'Recalculate creates a new in-memory Run. Qualifications are not remembered; session work is discarded on restart.' : 'Choices stay pending until Recalculate saves a new Run and remembers your qualifications.'}</p></div>
       {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}{tools}
-    </ReportView> : <StartView posting={posting} onPosting={setPosting} onPostingBlur={authoring.suggestCompany} onSubmit={() => void startEvaluation()} canStart={canStart} running={evalBusy}
-      onCancel={() => void cancelEvaluation()} canCancel={desktop}
-      runInfo={evalBusy ? <>
-        <p className="run-progress" role="status">{runEvents.some(event => event.activity === 'matched') ? 'Finishing your report…' : runEvents.some(event => event.activity === 'classified') ? 'Matching qualifications with your evidence…' : 'Reviewing the job requirements…'}</p>
-        {runEvents.filter(event => event.filter).slice(-1).map((event, index) => <RequirementFilterSummary key={index} filter={event.filter!} />)}
-      </> : undefined}>
-      {evalNotice ? <p className="notice" role="status">{evalNotice}</p> : null}
-      {desktop && !busy && (!savedConfig || !engineReady) && <p className="notice">Open Settings to configure your sources and check Jev before starting an Evaluation.</p>}
-      {(evaluation || !postgresReady || (!busy && (!engineReady || !savedConfig))) && <div className="legacy-content">
-        {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
-        {!postgresReady && <p className="helper">{sessionNote}</p>}
-        {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
-        {billingNotice}
-        {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        {!evalBusy && latestEvaluationRun ? <div className="actions"><button type="button" onClick={() => void retryEvaluation()} disabled={!desktop || !engineReady || workBusy}>Retry latest Run</button></div> : null}
-        {evaluationContext}
-      </div>}
-      <div className="legacy-content">{authoring.workspace}</div>
-    </StartView>}
+    </ReportView>
   </DesignShell>;
 }
 

@@ -25,7 +25,7 @@ The opt-in variant of a Tailored CV, chosen for one generation, that drops unmat
 _Avoid_: Compact CV, summary CV
 
 **Document Generator**:
-The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device from verbatim Primary CV lines) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
+The component that writes Generated Documents: either the built-in algorithm (the default, which composes them on the device using the Primary CV) or OpenCode. The default is chosen in Settings and can be overridden for one document; there is no automatic fallback between them.
 _Avoid_: Engine, writer, model
 
 **Primary CV**:
@@ -47,6 +47,22 @@ _Avoid_: Skill, keyword, tag
 **Prepared Paragraph**:
 A short passage the user writes once in their own words and tags with the situations and Document Language it fits. The built-in cover letter may use it word for word, never altered.
 _Avoid_: Snippet, template, boilerplate
+
+**Document Review**:
+The comments on selected passages, direct edits and deletions a user submits together for one Generated Document. A correction can apply only to that document, express a Writing Preference or reveal a defect in the Document Generator.
+_Avoid_: Rating, Confirmation
+
+**Writing Preference**:
+A reusable choice about wording, content or structure learned from a user's Document Review. The user can inspect, change or forget it; it does not establish a qualification.
+_Avoid_: Remembered Qualification, Prepared Paragraph
+
+**Feedback Harness**:
+The process that revises a Generated Document from a Document Review, distinguishes personal choices from general defects and reports what it changed for future documents.
+_Avoid_: Scorecard, Document Generator
+
+**Learning History**:
+The record of what the Feedback Harness learned or could not resolve, linked to the originating Document Review. It distinguishes a user's Writing Preferences from changes to the Document Generator.
+_Avoid_: Run history, edit history
 
 **Example Set**:
 The fixed collection of postings, fictional Primary CVs, Evaluations and hand-written expected answers that every built-in Document Generator version is judged against. It never contains the user's real Career Materials.

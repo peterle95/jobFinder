@@ -398,11 +398,11 @@ fn has_completion_marker(status: &str, german: bool) -> bool {
 // closed period ending unambiguously before the letter date qualifies
 // (`Date::ordering`; a year-only end in the letter's own year does not).
 // Only proven degrees rank, so an unproven entry never suppresses one.
-pub(super) fn highest_completed_degree(
+pub(super) fn completed_degrees(
     cv: &Cv,
     german: bool,
     letter_date: chrono::NaiveDate,
-) -> Option<Degree<'_>> {
+) -> Option<(Degree<'_>, Option<Degree<'_>>)> {
     let letter_date = Date {
         year: u16::try_from(letter_date.year()).unwrap_or_default(),
         month: Some(letter_date.month() as u8),
@@ -510,6 +510,7 @@ pub(super) fn highest_completed_degree(
             if complete && institution.chars().any(char::is_alphabetic) {
                 candidates.push((
                     rank,
+                    explicit,
                     Degree {
                         name: degree,
                         institution,
@@ -521,14 +522,21 @@ pub(super) fn highest_completed_degree(
             }
         }
     }
-    let highest = candidates.iter().map(|(rank, _)| *rank).max()?;
-    let mut highest = candidates.into_iter().filter(|(rank, _)| *rank == highest);
-    let (_, first) = highest.next()?;
-    highest
-        .all(|(_, candidate)| {
-            (candidate.name, candidate.institution) == (first.name, first.institution)
-        })
-        .then_some(first)
+    candidates.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+    let mut candidates = candidates.into_iter();
+    let (highest, _, first) = candidates.next()?;
+    let mut second = None;
+    for (rank, explicit, candidate) in candidates {
+        if rank == highest {
+            if (candidate.name, candidate.institution) != (first.name, first.institution) {
+                return None;
+            }
+        } else if explicit && second.is_none() {
+            // A preference cannot turn a second period into a new degree claim.
+            second = Some(candidate);
+        }
+    }
+    Some((first, second))
 }
 
 #[cfg(test)]
@@ -571,7 +579,7 @@ mod tests {
                 DocumentLanguage::English
             },
         );
-        let degree = highest_completed_degree(&cv, german, letter_date)?;
+        let (degree, _) = completed_degrees(&cv, german, letter_date)?;
         let [name, institution] = degree.slots();
         let value = |slot: Slot| match slot {
             Slot::Cv { value, .. } => value,

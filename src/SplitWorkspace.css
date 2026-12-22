@@ -1,0 +1,320 @@
+.split-workspace {
+  --split-ink: #1d2943;
+  --split-muted: #5e6880;
+  --split-accent: #3759cb;
+  --split-line: #dce2f0;
+  --split-wash: #edf2ff;
+  --split-padding: 24px;
+  min-block-size: 100vh;
+  background: #f2f5fb;
+  color: var(--split-ink);
+  font: .9375rem/1.5 "Segoe UI", system-ui, sans-serif;
+}
+
+.split-header {
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 22px 4%;
+  background: white;
+  border-bottom: 1px solid var(--split-line);
+}
+
+.split-header nav,
+.split-brand,
+.split-posting-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.split-header nav {
+  flex-wrap: wrap;
+}
+
+.split-brand {
+  color: inherit;
+  font-size: 1.3125rem;
+  font-weight: 700;
+  letter-spacing: -.05em;
+  text-decoration: none;
+}
+
+.split-brand span {
+  display: grid;
+  place-items: center;
+  inline-size: 34px;
+  block-size: 34px;
+  background: var(--split-accent);
+  color: white;
+  border-radius: 11px;
+  font-size: 1rem;
+}
+
+.split-main {
+  inline-size: min(1090px, 93%);
+  margin: clamp(12px, 5vh, 68px) auto 0;
+  padding-block-end: 32px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+
+.split-main > h1,
+.split-context {
+  grid-column: 1 / -1;
+}
+
+.split-main > h1 {
+  margin: 0;
+  font-size: 1.875rem;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -.035em;
+}
+
+.split-card {
+  min-inline-size: 0;
+  padding: var(--split-padding);
+  background: white;
+  border: 1px solid var(--split-line);
+  border-radius: 14px;
+  box-shadow: 0 3px 6px #172a4505;
+}
+
+.split-posting-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-block-end: 12px;
+}
+
+.split-posting-bar label {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 700;
+}
+
+.split-posting-bar small,
+.split-sources small,
+.split-help {
+  color: var(--split-muted);
+  font-size: .8125rem;
+}
+
+.split-posting textarea {
+  display: block;
+  inline-size: 100%;
+  block-size: clamp(240px, 45vh, 510px);
+  min-block-size: 8rem;
+  margin: 0;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: white;
+  font-size: 1rem;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.split-status:not(:empty) {
+  margin-block-start: 10px;
+}
+
+.split-status .addon-status {
+  min-block-size: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--split-line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--split-muted);
+  text-align: start;
+}
+
+.split-status .addon-status:hover {
+  background: var(--split-wash);
+  color: var(--split-accent);
+}
+
+.split-button {
+  min-block-size: 40px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font-size: .875rem;
+  font-weight: 600;
+}
+
+.split-button:hover:not(:disabled),
+.split-button.split-secondary {
+  border-color: transparent;
+  background: var(--split-wash);
+  color: var(--split-accent);
+}
+
+.split-button.split-secondary:hover:not(:disabled) {
+  border-color: var(--split-accent);
+}
+
+.split-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  margin-block-end: 22px;
+  border-radius: 11px;
+  background: #f1f3f8;
+}
+
+.split-tabs .split-button {
+  flex: 1;
+  min-inline-size: 0;
+  padding-inline: 5px;
+  overflow-wrap: anywhere;
+}
+
+.split-tabs .split-button[aria-selected="true"] {
+  position: relative;
+  background: white;
+  color: var(--split-accent);
+  box-shadow: 0 2px 6px #13223012;
+}
+
+.split-tabs [aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 30% 0;
+  border-block-end: 2px solid currentColor;
+  border-radius: 2px;
+}
+
+.split-tasks > [hidden] {
+  display: none;
+}
+
+.split-evaluate h2 {
+  font-size: 1.3125rem;
+  font-weight: 700;
+  letter-spacing: -.03em;
+  margin-block-end: 15px;
+}
+
+.split-sources {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.split-sources li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 0;
+  border-block-start: 1px solid var(--split-line);
+  overflow-wrap: anywhere;
+}
+
+.split-sources strong {
+  display: block;
+}
+
+.split-source-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 40px;
+  min-block-size: 40px;
+  border-radius: 10px;
+  background: var(--split-wash);
+  color: var(--split-accent);
+  font-weight: 600;
+}
+
+.split-settings {
+  border-block-start: 1px solid var(--split-line);
+  margin-block-end: 12px;
+}
+
+.split-settings > summary {
+  padding: 12px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: .875rem;
+  font-weight: 600;
+}
+
+.split-settings > summary:hover {
+  background: var(--split-wash);
+  color: var(--split-accent);
+}
+
+.split-help {
+  margin-block: 0 10px;
+  overflow-wrap: anywhere;
+}
+
+.split-primary.split-button {
+  inline-size: 100%;
+  min-block-size: 46px;
+  background: var(--split-accent);
+  color: white;
+}
+
+.split-primary.split-button:hover:not(:disabled) {
+  background: #2b48ad;
+  color: white;
+}
+
+.split-primary + .split-help {
+  margin-block: 10px 0;
+}
+
+.split-activity:has(.split-notice:not(:empty), button) {
+  padding-block-end: 12px;
+  margin-block-end: 12px;
+  border-block-end: 1px solid var(--split-line);
+}
+
+.split-notice {
+  margin: 0;
+  color: var(--split-ink);
+  font-size: .875rem;
+}
+
+.split-activity .run-progress {
+  margin-block: 10px;
+}
+
+.split-evaluate .notice {
+  margin: 8px 0 12px;
+  padding: 8px 0;
+}
+
+.split-context {
+  min-inline-size: 0;
+}
+
+.split-context .evaluation-context {
+  margin-block-start: 8px;
+}
+
+.split-workspace :is(.split-button, .split-brand, .split-posting textarea, .split-settings > summary):focus-visible {
+  outline: 3px solid var(--split-accent);
+  outline-offset: 3px;
+}
+
+@media (max-width: 850px) {
+  .split-workspace { --split-padding: 17px; }
+  .split-header { padding-block: 12px; }
+  .split-main { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .split-posting textarea { block-size: 200px; }
+}
+
+@media (min-width: 851px) and (max-height: 820px) {
+  .split-header { padding-block: 14px; }
+  .split-main { margin-block-start: 14px; }
+  .split-posting textarea { block-size: clamp(240px, 39vh, 510px); }
+}
+
+@media (pointer: coarse) {
+  .split-button, .split-status .addon-status { min-block-size: 44px; }
+}
