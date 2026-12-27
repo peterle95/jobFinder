@@ -28,6 +28,11 @@ const checks: Diagnostic[] = [missing,
 ];
 let persisted: Config | null;
 
+Object.assign(HTMLDialogElement.prototype, {
+  showModal(this: HTMLDialogElement) { this.open = true; },
+  close(this: HTMLDialogElement) { this.open = false; },
+});
+
 beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
   persisted = null;
@@ -70,6 +75,22 @@ function closeTailoredDraft() {
   fireEvent.click(screen.getByRole('button', { name: 'Close editor' }));
 }
 
+async function openSettingsDialog(name: string | RegExp, title = name) {
+  fireEvent.click(await screen.findByRole('button', { name }));
+  return screen.findByRole('dialog', { name: title });
+}
+
+function closeSettingsDialog(name = 'Close dialog') {
+  fireEvent.click(screen.getByRole('button', { name }));
+}
+
+const setupTitle = 'Set up jobFinder';
+const checksButton = /^Setup (checks|ready|needs attention)/;
+const checksTitle = 'Setup checks';
+const decisionCard = /^Decision engine /;
+const careerCard = /^Career materials /;
+const qualificationCard = /^Qualifications /;
+
 async function openEvaluationInMain(evaluationId: string) {
   const call = await waitFor(() => {
     const found = vi.mocked(listen).mock.calls.find(([event]) => event === OPEN_EVALUATION_EVENT);
@@ -97,11 +118,12 @@ test('Settings shows the legacy first file as English and saves both Primary CV 
   const german = 'C:\\disposable\\lebenslauf.md';
   persisted = { ...config, careerMaterialPaths: [...config.careerMaterialPaths, other] };
   render(<App />);
-  const english = await screen.findByLabelText<HTMLInputElement>('English Primary CV');
+  await openSettingsDialog(careerCard, 'Career materials');
+  const english = await screen.findByLabelText<HTMLInputElement>('English CV');
   await waitFor(() => expect(english.value).toBe(config.careerMaterialPaths[0]));
-  expect(screen.getByLabelText<HTMLTextAreaElement>('Other career-material files').value).toBe(other);
-  fireEvent.change(screen.getByLabelText('German Primary CV'), { target: { value: german } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>('Other files').value).toBe(other);
+  fireEvent.change(screen.getByLabelText('German CV'), { target: { value: german } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', {
     config: expect.objectContaining({ englishPrimaryCvPath: config.careerMaterialPaths[0], germanPrimaryCvPath: german, careerMaterialPaths: [other] }),
   }));
@@ -111,12 +133,13 @@ test('Settings saves Prepared Paragraphs separately from career materials', asyn
   window.location.hash = '#/settings';
   persisted = config;
   render(<App />);
-  const input = await screen.findByLabelText<HTMLInputElement>('Prepared Paragraphs (optional)');
-  const english = screen.getByLabelText<HTMLInputElement>('English Primary CV');
+  await openSettingsDialog(careerCard, 'Career materials');
+  const input = await screen.findByLabelText<HTMLInputElement>('Prepared paragraphs');
+  const english = screen.getByLabelText<HTMLInputElement>('English CV');
   await waitFor(() => expect(english.value).toBe(config.careerMaterialPaths[0]));
   const paragraphs = `${config.repository}\\paragraphs.md`;
   fireEvent.change(input, { target: { value: ` ${paragraphs} ` } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', {
     config: expect.objectContaining({ preparedParagraphsPath: paragraphs, careerMaterialPaths: [] }),
   }));
@@ -135,15 +158,17 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
   fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'JEV-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText('Settings saved.');
+  await openSettingsDialog(/^Local storage /, 'Local storage');
   await screen.findByText('One-time PostgreSQL setup');
   expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'JEV-SECRET' });
   expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0] } });
-  expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
+  expect(screen.queryByLabelText('Decision-engine key')).toBeNull();
   fireEvent.change(screen.getByLabelText('Administrator password'), { target: { value: 'ADMIN-SECRET' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create local database' }));
   await screen.findByText('Database ready.');
@@ -151,6 +176,23 @@ test('uses backend defaults and sends secrets only through dedicated setup comma
   await waitFor(() => expect(screen.queryByLabelText('Administrator password')).toBeNull());
   expect(JSON.stringify(persisted)).not.toContain('SECRET');
   expect(document.body.textContent).not.toContain('SECRET');
+});
+
+test('rejects a whitespace-only repository before writing a first-run credential', async () => {
+  window.location.hash = '#/settings';
+  render(<App />);
+  const setup = within(await openSettingsDialog(setupTitle));
+  const repository = setup.getByLabelText<HTMLInputElement>('General information repository');
+  fireEvent.change(repository, { target: { value: ' \t\u00a0 ' } });
+  fireEvent.change(setup.getByLabelText('Decision-engine key'), { target: { value: 'UNSAVED-SECRET' } });
+
+  expect(repository.validity.patternMismatch).toBe(true);
+  fireEvent.click(setup.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.submit(repository.form!);
+
+  expect(setup.getByRole('status').textContent).toBe('Enter a repository folder path.');
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
 });
 
 test('new users start on Gemini and can explicitly configure the free-tier Provider', async () => {
@@ -165,8 +207,8 @@ test('new users start on Gemini and can explicitly configure the free-tier Provi
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByText(checks[4].message);
-  const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
+  await openSettingsDialog(setupTitle);
+  let provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
   expect(provider.value).toBe('gemini');
   expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
   fireEvent.change(provider, { target: { value: 'clef-flash' } });
@@ -182,16 +224,21 @@ test('new users start on Gemini and can explicitly configure the free-tier Provi
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'clef-flash', key: 'CLEF-SECRET' });
   expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'clef-flash', decisionEndpoint: clefEndpoint }) });
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  provider = within(screen.getByRole('dialog')).getByLabelText('Evaluation provider') as HTMLSelectElement;
   expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('');
   expect(document.body.textContent).not.toContain('SECRET');
   fireEvent.change(provider, { target: { value: 'jev' } });
   expect(screen.getByText(/Jev hosted: selected career text/)).toBeTruthy();
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' }) }));
+  expect((screen.getByLabelText('Endpoint') as HTMLInputElement).value).toBe('https://api.typesafe.ai/v1/systemone');
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Settings saved.');
+  expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://api.typesafe.ai/v1/systemone' }) });
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  provider = within(screen.getByRole('dialog')).getByLabelText('Evaluation provider') as HTMLSelectElement;
   fireEvent.change(provider, { target: { value: 'clef-omni' } });
   expect(provider.value).toBe('clef-omni');
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toContain('clef-omni');
+  expect((screen.getByLabelText('Endpoint') as HTMLInputElement).value).toContain('clef-omni');
   expect(screen.getByText(/Free-tier hosted \(larger model\)/)).toBeTruthy();
 });
 
@@ -205,7 +252,7 @@ test('community option shows stored-data warning; declining keeps current Provid
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
   const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
   expect(provider.value).toBe('clef-flash');
@@ -231,7 +278,7 @@ test('accepting the community warning selects laya and retains the warning on it
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
   fireEvent.change(provider, { target: { value: 'laya' } });
   await screen.findByText(/may be stored/i);
@@ -249,16 +296,19 @@ test('hosted switching binds a newly entered Jev secret to Jev and restores only
   vi.mocked(invoke).mockImplementation(async (command, args) => command === 'save_decision_key'
     ? { id: 'jev', status: 'ready', message: 'Key saved.' } : baseInvoke(command, args));
   render(<App />);
-  await screen.findByText(checks[4].message);
-  const provider = screen.getByLabelText('Decision-engine provider');
-  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  const provider = within(screen.getByRole('dialog')).getByLabelText('Evaluation provider');
+  fireEvent.click(screen.getByText('Connection settings'));
+  const endpoint = screen.getByLabelText('Endpoint') as HTMLInputElement;
   fireEvent.change(provider, { target: { value: 'clef-flash' } });
   expect(endpoint.value).toBe(config.decisionEndpoint);
   fireEvent.change(endpoint, { target: { value: 'https://clef.example/v1/systemone' } });
   fireEvent.change(provider, { target: { value: 'jev' } });
   expect(endpoint.value).toBe('https://jev.example/v1/systemone');
+  fireEvent.click(screen.getByRole('button', { name: 'Replace API key' }));
   fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'NEW-JEV-SECRET' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_decision_key', { provider: 'jev', key: 'NEW-JEV-SECRET' }));
   expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' }) });
 });
@@ -267,27 +317,29 @@ test('community acceptance persists its recipient and a changed endpoint needs n
   window.location.hash = '#/settings';
   persisted = { ...config };
   render(<App />);
-  await screen.findByText(checks[4].message);
-  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'laya' } });
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  fireEvent.change(within(screen.getByRole('dialog')).getByLabelText('Evaluation provider'), { target: { value: 'laya' } });
   fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
-  await waitFor(() => expect(persisted).toEqual(expect.objectContaining({
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Settings saved.');
+  expect(persisted).toEqual(expect.objectContaining({
     decisionProvider: 'laya', communityConsentEndpoint: 'https://api.laya.community/v1/systemone',
-  })));
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
+  }));
+  await openSettingsDialog(decisionCard, 'Decision engine');
   vi.mocked(invoke).mockClear();
-  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  const endpoint = screen.getByLabelText('Endpoint') as HTMLInputElement;
   fireEvent.change(endpoint, { target: { value: 'https://community.example/v1/systemone' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
   expect(warning.textContent).toContain('https://community.example/v1/systemone');
   fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
   expect(endpoint.value).toBe('https://community.example/v1/systemone');
   expect(persisted?.decisionEndpoint).toBe('https://api.laya.community/v1/systemone');
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() => expect(persisted?.communityConsentEndpoint).toBe('https://community.example/v1/systemone'));
 });
 
@@ -295,18 +347,41 @@ test('a relabeled community recipient cannot save or submit a key without accept
   window.location.hash = '#/settings';
   persisted = { ...config, decisionProvider: 'jev' };
   render(<App />);
-  await screen.findByText(checks[4].message);
-  const endpoint = screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement;
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  const endpoint = screen.getByLabelText('Endpoint') as HTMLInputElement;
   fireEvent.change(endpoint, { target: { value: 'https://API.LAYA.COMMUNITY.:443/v1/systemone' } });
   fireEvent.change(screen.getByLabelText('Decision-engine key'), { target: { value: 'UNSENT-SECRET' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   const warning = await screen.findByRole('alertdialog', { name: 'Community endpoint warning' });
   fireEvent.click(within(warning).getByRole('button', { name: 'Not now' }));
   expect(endpoint.value).toBe('https://API.LAYA.COMMUNITY.:443/v1/systemone');
-  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('jev');
+  expect(within(screen.getByRole('dialog')).getByLabelText<HTMLSelectElement>('Evaluation provider').value).toBe('jev');
   expect((screen.getByLabelText('Decision-engine key') as HTMLInputElement).value).toBe('UNSENT-SECRET');
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
   expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('Cancel and Escape discard the decision draft and its credential without touching saved settings', async () => {
+  window.location.hash = '#/settings';
+  persisted = jevConfig;
+  render(<App />);
+  await screen.findByText(/Saved settings loaded/);
+  for (const dismiss of ['button', 'escape']) {
+    const dialog = await openSettingsDialog(decisionCard, 'Decision engine');
+    const provider = within(dialog).getByLabelText<HTMLSelectElement>('Evaluation provider');
+    const key = within(dialog).getByLabelText<HTMLInputElement>('Decision-engine key');
+    expect(provider.value).toBe('jev');
+    expect(key.value).toBe('');
+    fireEvent.change(provider, { target: { value: 'clef-omni' } });
+    fireEvent.change(key, { target: { value: 'UNSAVED-SECRET' } });
+    if (dismiss === 'button') closeSettingsDialog('Cancel');
+    else fireEvent(dialog, new Event('cancel', { cancelable: true }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /Decision engine Jev/ })).toBeTruthy();
+  }
+  expect(persisted).toEqual(jevConfig);
+  expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'save_config' || command === 'save_decision_key')).toEqual([]);
 });
 
 test('laya run exposes its raw response and stored-data warning under Technical details', async () => {
@@ -352,10 +427,55 @@ test('a ready free-tier Provider unlocks Evaluation start without Jev', async ()
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
-test('launches the production setup shell and shows actionable first-run diagnostics', async () => {
+test('Defaults saves both selections together, independently of canceled dialog edits', async () => {
+  window.location.hash = '#/settings';
+  persisted = jevConfig;
+  render(<App />);
+  const form = within(screen.getByRole('form', { name: 'Defaults' }));
+  const provider = form.getByLabelText<HTMLSelectElement>('Evaluation provider');
+  await waitFor(() => expect(provider.disabled).toBe(false));
+  fireEvent.change(provider, { target: { value: 'local' } });
+  fireEvent.change(form.getByLabelText('New documents'), { target: { value: 'opencode' } });
+  expect(form.getByText('Offline · Evidence stays on this device.')).toBeTruthy();
+  const dialog = within(await openSettingsDialog(decisionCard, 'Decision engine'));
+  expect(dialog.getByLabelText<HTMLSelectElement>('Evaluation provider').value).toBe('jev');
+  fireEvent.change(dialog.getByLabelText('Decision-engine key'), { target: { value: 'discard' } });
+  closeSettingsDialog('Cancel');
+  expect(provider.value).toBe('local');
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  fireEvent.click(form.getByRole('button', { name: 'Save defaults' }));
+  await screen.findByRole('button', { name: 'Decision engine Local' });
+  expect(persisted).toMatchObject({ repository: jevConfig.repository, decisionProvider: 'local',
+    decisionEndpoint: 'http://127.0.0.1:8080/v1/systemone', documentGenerator: 'opencode' });
+  expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
+});
+
+test('Defaults requires consent before switching to the community endpoint', async () => {
+  const layaEndpoint = 'https://api.laya.community/v1/systemone';
+  window.location.hash = '#/settings';
+  persisted = jevConfig;
+  render(<App />);
+  const provider = screen.getByLabelText<HTMLSelectElement>('Evaluation provider');
+  await waitFor(() => expect(provider.disabled).toBe(false));
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+  expect(provider.value).toBe('jev');
+  fireEvent.change(provider, { target: { value: 'laya' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and use community' }));
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+  fireEvent.click(screen.getByRole('button', { name: 'Save defaults' }));
+  await screen.findByRole('button', { name: 'Decision engine Laya' });
+  expect(persisted).toMatchObject({ decisionProvider: 'laya', decisionEndpoint: layaEndpoint, communityConsentEndpoint: layaEndpoint });
+});
+
+test('launches the Settings overview with six cards and separate actionable first-run checks', async () => {
   window.location.hash = '#/settings';
   render(<App />);
-  expect(screen.getByRole('heading', { name: 'Make yourself at home' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: /^(Career materials|Decision engine|Document generator|Qualifications|Learning history|Local storage) / })).toHaveLength(6);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const checksDialog = await openSettingsDialog(checksButton, checksTitle);
+  expect(document.activeElement).toBe(within(checksDialog).getByRole('heading', { name: checksTitle }));
   expect(await screen.findByText(checks[4].message)).toBeTruthy();
   expect(screen.getByText('Install OpenCode for documents only.')).toBeTruthy();
   expect(screen.getByText('Jev authenticated successfully.')).toBeTruthy();
@@ -363,17 +483,35 @@ test('launches the production setup shell and shows actionable first-run diagnos
   expect(screen.queryByRole('button', { name: /start evaluation/i })).toBeNull();
 });
 
-test('Foundation separates sources from the engine and associates guidance with its controls', async () => {
+test.each([
+  [undefined, 'missing', 'Setup ready', 'Built-in'],
+  ['opencode', 'missing', 'Setup needs attention', 'OpenCode'],
+  ['opencode', null, 'Setup needs attention', 'OpenCode'],
+  ['opencode', 'ready', 'Setup ready', 'OpenCode'],
+] as const)('reports readiness for generator %s with OpenCode check %s', async (documentGenerator, status, readiness, summary) => {
+  window.location.hash = '#/settings';
+  persisted = { ...jevConfig, documentGenerator };
+  const baseInvoke = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (command, args) => command === 'run_diagnostics'
+    ? checks.flatMap(check => check.id === 'configuration' ? [{ ...check, status: 'ready' }]
+      : check.id !== 'opencode' ? [check] : status ? [{ ...check, status }] : [])
+    : baseInvoke(command, args));
+
+  render(<App />);
+  await screen.findByRole('button', { name: `Document generator ${summary}` });
+  await screen.findByRole('button', { name: readiness });
+});
+
+test('first-run setup associates source and engine guidance with their controls', async () => {
   window.location.hash = '#/settings';
   render(<App />);
-  await screen.findByText(checks[4].message);
-  const foundation = screen.getByRole('region', { name: 'Make yourself at home' });
+  const foundation = await openSettingsDialog(setupTitle);
   const sources = within(foundation).getByRole('group', { name: 'Local directories' });
   const engine = within(foundation).getByRole('group', { name: 'Decision engine' });
   const repository = within(sources).getByLabelText('General information repository') as HTMLInputElement;
   expect(repository.labels?.[0].htmlFor).toBe(repository.id);
   expect(repository.getAttribute('aria-describedby')).toBe('repository-help');
-  expect(within(sources).getByLabelText('Other career-material files').getAttribute('aria-describedby')).toBe('career-material-help');
+  expect(within(sources).getByLabelText('Other files').getAttribute('aria-describedby')).toBe('career-material-help');
   expect(within(sources).queryByRole('combobox')).toBeNull();
   const provider = within(engine).getByRole('combobox', { name: 'Decision-engine provider' });
   expect(provider.getAttribute('aria-describedby')).toBe('decision-privacy');
@@ -384,6 +522,34 @@ test('Foundation separates sources from the engine and associates guidance with 
   expect(within(advanced).getByLabelText('OpenCode working directory')).toBeTruthy();
 });
 
+test.each([
+  ['Advanced local settings', setupTitle, setupTitle, 'Save & check setup'],
+  [null, /^Local storage /, 'Local storage', 'Save changes'],
+] as const)('reveals an invalid port before saving %s', async (section, card, title, saveLabel) => {
+  window.location.hash = '#/settings';
+  if (title !== setupTitle) persisted = config;
+  render(<App />);
+  const settings = within(await openSettingsDialog(card, title));
+  if (title === setupTitle) fireEvent.change(settings.getByLabelText('General information repository'), { target: { value: config.repository } });
+  const disclosure = section && settings.getByText(section).closest('details')!;
+  if (disclosure) disclosure.open = true;
+  const port = settings.getByRole<HTMLInputElement>('spinbutton', { name: 'Port' });
+  const save = settings.getByRole<HTMLButtonElement>('button', { name: saveLabel });
+  await waitFor(() => expect(save.disabled).toBe(false));
+  fireEvent.change(port, { target: { value: '65536' } });
+  if (disclosure) disclosure.open = false;
+
+  fireEvent.click(save);
+
+  expect(port.validity.rangeOverflow).toBe(true);
+  if (disclosure) expect(disclosure.open).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
+
+  fireEvent.change(port, { target: { value: '65535' } });
+  fireEvent.click(save);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('save_config', { config: expect.objectContaining({ dbPort: 65535 }) }));
+});
+
 test('Settings chooses the default document generator and saves it with the configuration', async () => {
   window.location.hash = '#/settings';
   persisted = config;
@@ -391,20 +557,21 @@ test('Settings chooses the default document generator and saves it with the conf
     if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'save_config') { persisted = (args as { config: Config }).config; return { id: 'configuration', status: 'ready', message: 'Settings saved.' }; }
     if (command === 'list_remembered_qualifications') return [];
-    return checks;
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
   });
   render(<App />);
-  const foundation = screen.getByRole('region', { name: 'Make yourself at home' });
-  await waitFor(() => expect((within(foundation).getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
-  const group = within(foundation).getByRole('group', { name: 'Document generator' });
-  const generator = within(group).getByRole('combobox', { name: 'Document generator' }) as HTMLSelectElement;
-  expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in (on this device)'], ['opencode', 'OpenCode']]);
+  await screen.findByText(/Saved settings loaded/);
+  const group = await openSettingsDialog(/^Document generator /, 'Document generator');
+  expect(within(group).queryByLabelText('General information repository')).toBeNull();
+  const generator = within(group).getByRole('combobox', { name: 'New documents' }) as HTMLSelectElement;
+  expect(Array.from(generator.options, option => [option.value, option.text])).toEqual([['algorithm', 'Built-in'], ['opencode', 'OpenCode']]);
   expect(generator.getAttribute('aria-describedby')).toBe('generator-privacy');
   expect(generator.value).toBe('algorithm');
-  expect(document.getElementById('generator-privacy')?.textContent).toBe('Documents are composed on this device from your Primary CV. Generation is local. Apply feedback sends the letter and supporting evidence to OpenCode.');
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('CVs and letters stay on this device.');
   fireEvent.change(generator, { target: { value: 'opencode' } });
-  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode writes freely worded documents using its own provider configuration; jobFinder does not observe where OpenCode sends career text.');
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  expect(document.getElementById('generator-privacy')?.textContent).toBe('OpenCode may send source material to its model provider.');
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await screen.findByText('Settings saved.');
   expect(invoke).toHaveBeenCalledWith('save_config', { config: { ...config, documentGenerator: 'opencode', careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0] } });
 });
@@ -413,7 +580,7 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
   window.location.hash = '#/settings';
   const expectedSaved = { ...config, careerMaterialPaths: [], englishPrimaryCvPath: config.careerMaterialPaths[0], decisionProvider: 'gemini', decisionEndpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions' };
   const view = render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: config.careerMaterialPaths[0] } });
@@ -427,15 +594,22 @@ test('saves nonsecret form values, checks, and reloads the saved configuration a
     if (command === 'load_config') return { config: persisted, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'list_evaluations') return [];
     if (command === 'list_remembered_qualifications') return [];
-    return checks;
+    if (command === 'run_diagnostics') return checks;
+    throw new Error('Unexpected command');
   });
   render(<App />);
-  await waitFor(() => expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe(config.repository));
-  expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('gemini');
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(careerCard, 'Career materials');
+  await waitFor(() => expect((screen.getByLabelText('Read-only folder') as HTMLInputElement).value).toBe(config.repository));
+  closeSettingsDialog('Cancel');
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  expect(within(screen.getByRole('dialog')).getByLabelText<HTMLSelectElement>('Evaluation provider').value).toBe('gemini');
+  expect((screen.getByLabelText('Endpoint') as HTMLInputElement).value).toBe(expectedSaved.decisionEndpoint);
+  closeSettingsDialog('Cancel');
+  await openSettingsDialog(checksButton, checksTitle);
   await screen.findByText(checks[4].message);
-  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
-  await screen.findByText('Checks complete. Results apply to saved settings, not unsaved edits.');
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+  await screen.findByText('Checks complete');
 });
 
 test('reviews the saved source boundary before creating snapshots through the desktop command', async () => {
@@ -447,9 +621,12 @@ test('reviews the saved source boundary before creating snapshots through the de
     throw new Error('Unexpected command');
   });
   render(<App />);
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(careerCard, 'Career materials');
+  fireEvent.click(screen.getByText('Read-only folder'));
   expect(await screen.findByRole('heading', { name: 'Saved source boundary' })).toBeTruthy();
   expect(screen.getByText(config.careerMaterialPaths[0])).not.toBeNull();
-  expect(screen.getByLabelText<HTMLInputElement>('English Primary CV').value).toBe(config.careerMaterialPaths[0]);
+  expect(screen.getByLabelText<HTMLInputElement>('English CV').value).toBe(config.careerMaterialPaths[0]);
   expect(invoke).not.toHaveBeenCalledWith('snapshot_sources', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Check selected sources' }));
   expect(await screen.findByText('cv.md - 2 bytes')).toBeTruthy();
@@ -459,7 +636,7 @@ test('reviews the saved source boundary before creating snapshots through the de
 test('keeps invalid edits visible and never renders raw bridge errors', async () => {
   window.location.hash = '#/settings';
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: 'relative' } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'invalid', message: 'Choose absolute directories.' });
@@ -477,14 +654,16 @@ test('browser preview is explicitly disconnected, with no backend calls or prete
   vi.mocked(isTauri).mockReturnValue(false);
   render(<App />);
   expect(await screen.findByText(/Browser preview only/)).toBeTruthy();
-  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
-  for (const name of ['Local directories', 'Decision engine', 'Local PostgreSQL']) {
-    expect((screen.getByRole('group', { name, hidden: true }) as HTMLFieldSetElement).disabled).toBe(true);
+  for (const [card, field] of [[careerCard, 'Read-only folder'], [decisionCard, 'Evaluation provider'], [/^Local storage /, 'PostgreSQL host']] as const) {
+    const dialog = await openSettingsDialog(card, /Career materials|Decision engine|Local storage/);
+    expect(within(dialog).getByLabelText(field).closest('fieldset')?.disabled).toBe(true);
+    expect(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(true);
+    closeSettingsDialog('Cancel');
   }
   expect(invoke).not.toHaveBeenCalled();
 });
 
-test('Settings keeps qualifications compact above setup, expands and searches them, and removes only the selected entry durably', async () => {
+test('Settings summarizes qualifications and opens a searchable dialog with durable removal', async () => {
   window.location.hash = '#/settings';
   let qualifications = [
     { normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' },
@@ -502,13 +681,11 @@ test('Settings keeps qualifications compact above setup, expands and searches th
     throw new Error('Unexpected command');
   });
   const view = render(<App />);
+  await screen.findByRole('button', { name: 'Qualifications 3 saved' });
+  expect(screen.queryByRole('region', { name: 'Remembered Qualifications' })).toBeNull();
+  await openSettingsDialog(qualificationCard, 'Qualifications');
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
-  await panel.findByText('3 saved · 1 Have · 1 Partially have · 1 Have not');
-  expect(panel.queryByText('german b2')).toBeNull();
-  const toggle = panel.getByRole('button', { name: /Remembered Qualifications/ });
-  expect(toggle.getAttribute('aria-expanded')).toBe('false');
-  expect(screen.getByRole('region', { name: 'Remembered Qualifications' }).compareDocumentPosition(screen.getByRole('heading', { name: 'Make yourself at home' })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  fireEvent.click(toggle);
+  await panel.findByRole('list', { name: '3 saved · 1 Have · 1 Partially have · 1 Have not' });
   await panel.findByText('german b2');
   const rows = panel.getAllByRole('listitem');
   expect(rows).toHaveLength(3);
@@ -517,7 +694,7 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   expect(within(rows[1]).getByText('Have not')).toBeTruthy();
   expect(within(rows[1]).getByText('2026-09-22')).toBeTruthy();
   expect(within(rows[2]).getByText('Partially have')).toBeTruthy();
-  fireEvent.change(panel.getByRole('searchbox', { name: 'Find a qualification' }), { target: { value: 'RUST' } });
+  fireEvent.change(panel.getByRole('searchbox', { name: 'Search qualifications' }), { target: { value: 'RUST' } });
   expect(panel.queryByText('german b2')).toBeNull();
   expect(panel.getByText('rust systems')).toBeTruthy();
   fireEvent.change(panel.getByRole('searchbox'), { target: { value: '' } });
@@ -525,15 +702,17 @@ test('Settings keeps qualifications compact above setup, expands and searches th
   await waitFor(() => expect(panel.queryByText('german b2')).toBeNull());
   expect(invoke).toHaveBeenCalledWith('delete_remembered_qualification', { statement: 'german b2' });
   expect(panel.getByText('rust systems')).toBeTruthy();
+  closeSettingsDialog();
+  expect(screen.getByRole('button', { name: 'Qualifications 2 saved' })).toBeTruthy();
   view.unmount();
   render(<App />);
-  fireEvent.click(await screen.findByRole('button', { name: /Remembered Qualifications/ }));
+  await openSettingsDialog(qualificationCard, 'Qualifications');
   await screen.findByText('rust systems');
   expect(screen.queryByText('german b2')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Remove rust systems' }));
   await waitFor(() => expect(screen.queryByText('rust systems')).toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'Remove sql systems' }));
-  expect(await screen.findByText('No Remembered Qualifications saved yet.')).toBeTruthy();
+  expect(await screen.findByText('Nothing saved')).toBeTruthy();
 });
 
 test('Settings recovers a failed qualification load and refreshes newly remembered entries', async () => {
@@ -550,13 +729,13 @@ test('Settings recovers a failed qualification load and refreshes newly remember
     throw new Error('Unexpected command');
   });
   render(<App />);
+  await openSettingsDialog(qualificationCard, 'Qualifications');
   await screen.findByText('Remembered Qualifications could not be loaded. Check PostgreSQL and refresh.');
-  expect(screen.queryByText('No Remembered Qualifications saved yet.')).toBeNull();
+  expect(screen.queryByText('Nothing saved')).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
-  fireEvent.click(screen.getByRole('button', { name: /Remembered Qualifications/ }));
   available = true;
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-  await screen.findByText('No Remembered Qualifications saved yet.');
+  await screen.findByText('Nothing saved');
   qualifications = [{ normalizedStatement: 'german b2', verdict: 'have', updatedAt: '2026-09-21 12:30:00+00' }];
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   expect(await screen.findByText('german b2')).toBeTruthy();
@@ -578,7 +757,7 @@ test('Settings waits for qualification removal, preserves failed entries, and al
     throw new Error('Unexpected command');
   });
   render(<App />);
-  fireEvent.click(await screen.findByRole('button', { name: /Remembered Qualifications/ }));
+  await openSettingsDialog(qualificationCard, 'Qualifications');
   const remove = await screen.findByRole('button', { name: 'Remove german b2' });
   fireEvent.click(remove);
   expect(screen.getByText('german b2')).toBeTruthy();
@@ -591,7 +770,7 @@ test('Settings waits for qualification removal, preserves failed entries, and al
   expect((remove as HTMLButtonElement).disabled).toBe(false);
   fail = false;
   fireEvent.click(remove);
-  await screen.findByText('No Remembered Qualifications saved yet.');
+  await screen.findByText('Nothing saved');
 });
 
 test('strength and gap corrections can be undone and submit opposite verdicts together', async () => {
@@ -1025,21 +1204,22 @@ test.each([
   fireEvent.click(within(row).getByRole('button', { name: badge }));
   const panel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
   await panel.findByText(savedStatement);
-  expect(panel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('true');
-  expect((panel.getByRole('searchbox', { name: 'Find a qualification' }) as HTMLInputElement).value).toBe(savedStatement);
+  expect(screen.getByRole('dialog', { name: 'Qualifications' })).toBeTruthy();
+  expect((panel.getByRole('searchbox', { name: 'Search qualifications' }) as HTMLInputElement).value).toBe(savedStatement);
   expect(panel.getByText('Partially have')).toBeTruthy();
   expect(panel.getByText('2026-09-21')).toBeTruthy();
   expect(panel.queryByText('german b2')).toBeNull();
   fireEvent.change(panel.getByRole('searchbox'), { target: { value: '' } });
   expect(panel.getByText('german b2')).toBeTruthy();
+  closeSettingsDialog();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(await screen.findByRole('heading', { name: title })).toBeTruthy();
   expect(within(screen.getByRole('group', { name: `Review saved match: ${title}` })).getByText("Pending: I don't have this")).toBeTruthy();
   expect(JSON.stringify(evaluation)).toBe(original);
   expect(invoke).not.toHaveBeenCalledWith('delete_remembered_qualification', expect.anything());
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  const settingsPanel = within(await screen.findByRole('region', { name: 'Remembered Qualifications' }));
-  expect(settingsPanel.getByRole('button', { name: /Remembered Qualifications/ }).getAttribute('aria-expanded')).toBe('false');
+  expect(await screen.findByRole('button', { name: qualificationCard })).toBeTruthy();
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
 
 test('shows the original saved correction behind a semantic match and allows a pending override', async () => {
@@ -1431,12 +1611,14 @@ test('upgraded history composes manual Provider selection, retry, Confirmations 
     throw new Error(`Unexpected command: ${command}`);
   });
   const view = render(<App />);
-  await screen.findByRole('heading', { name: 'Make yourself at home' });
-  await waitFor(() => expect((screen.getByLabelText('Decision-engine provider') as HTMLSelectElement).value).toBe('clef-omni'));
-  expect((screen.getByLabelText('Decision-engine endpoint') as HTMLInputElement).value).toBe('https://saved-recipient.example/v1/systemone?tenant=legacy');
-  fireEvent.change(screen.getByLabelText('Decision-engine provider'), { target: { value: 'local' } });
-  fireEvent.change(screen.getByLabelText('Decision-engine endpoint'), { target: { value: 'http://127.0.0.1:8080/v1/systemone?tenant=current' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(decisionCard, 'Decision engine');
+  const providerSelect = within(screen.getByRole('dialog')).getByLabelText<HTMLSelectElement>('Evaluation provider');
+  await waitFor(() => expect(providerSelect.value).toBe('clef-omni'));
+  expect((screen.getByLabelText('Endpoint') as HTMLInputElement).value).toBe('https://saved-recipient.example/v1/systemone?tenant=legacy');
+  fireEvent.change(providerSelect, { target: { value: 'local' } });
+  fireEvent.change(screen.getByLabelText('Endpoint'), { target: { value: 'http://127.0.0.1:8080/v1/systemone?tenant=current' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await screen.findByText('Settings saved.');
   expect(persisted?.decisionProvider).toBe('local');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
@@ -1735,14 +1917,14 @@ test('exposes cancellation while an Evaluation Run is active', async () => {
 test('does not report a failed save when only the subsequent checks fail', async () => {
   window.location.hash = '#/settings';
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: config.repository } });
   fireEvent.change(screen.getByLabelText('OpenCode working directory'), { target: { value: config.workingDirectory } });
   vi.mocked(invoke).mockResolvedValueOnce({ id: 'configuration', status: 'ready', message: 'Settings saved.' })
     .mockRejectedValueOnce(new Error('SECRET'))
     .mockResolvedValueOnce({ config, diagnostic: { ...missing, status: 'ready' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
-  await screen.findByText('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.');
+  await screen.findByText('Settings were saved, but diagnostics could not complete. Open Setup checks and select Check again.');
   expect(document.body.textContent).not.toContain('SECRET');
 });
 
@@ -2007,7 +2189,7 @@ test('main window loads the Evaluation requested from the history window', async
 });
 
 test.each([
-  ['Settings', 'Make yourself at home'],
+  ['Settings', 'Settings'],
   ['Local History', 'Evaluation history'],
 ])('%s opens an in-app page and Back preserves the posting', async (page, heading) => {
   vi.mocked(invoke).mockImplementation(async command => {
@@ -2036,9 +2218,9 @@ test('main window shows the application start page without the settings sections
   });
   render(<App />);
   await screen.findByRole('heading', startHeading);
-  expect(screen.queryByRole('heading', { name: 'Make yourself at home' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'Settings' })).toBeNull();
   expect(screen.queryByRole('heading', { name: 'Saved source boundary' })).toBeNull();
-  expect(screen.queryByRole('heading', { name: 'A clear starting point' })).toBeNull();
+  expect(screen.queryByRole('heading', { name: checksTitle })).toBeNull();
 });
 
 test('switches between Evaluate and Documents without moving or losing the posting', async () => {
@@ -2088,12 +2270,14 @@ test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back 
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: result.posting } });
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: page }));
-  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save & check setup' : /^Older posting/ });
+  if (page === 'Settings') await openSettingsDialog(careerCard, 'Career materials');
+  const blocked = await screen.findByRole('button', { name: page === 'Settings' ? 'Save changes' : /^Older posting/ });
   expect((blocked as HTMLButtonElement).disabled).toBe(true);
   if (page === 'Local History') {
     for (const name of ['Clear all', 'Delete posting: Older posting']) expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
   }
   expect(screen.getByText(/An operation is still running/)).toBeTruthy();
+  if (page === 'Settings') closeSettingsDialog('Cancel');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: 'Cancel active Run' }));
   expect(invoke).toHaveBeenCalledWith('cancel_active_evaluation');
@@ -2121,7 +2305,9 @@ test('history errors can be refreshed and Back works while page data is still lo
   await screen.findByRole('button', { name: 'Local History' });
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('run_diagnostics'));
-  expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(true);
+  const dialog = await openSettingsDialog(careerCard, 'Career materials');
+  expect(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(true);
+  closeSettingsDialog('Cancel');
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   fireEvent.click(screen.getByRole('button', { name: 'Local History' }));
   await screen.findByText('Local history is unavailable. Check PostgreSQL and refresh.');
@@ -2145,12 +2331,13 @@ test('saving in-app settings updates the Evaluation source boundary without an e
   await screen.findByRole('button', { name: 'Local History' });
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Draft posting' } });
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  await screen.findByText(checks[4].message);
+  await screen.findByText(/Saved settings loaded/);
+  await openSettingsDialog(careerCard, 'Career materials');
   const newPath = 'C:\\disposable\\new-cv.md';
-  fireEvent.change(screen.getByLabelText('English Primary CV'), { target: { value: newPath } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save & check setup' }));
+  fireEvent.change(screen.getByLabelText('English CV'), { target: { value: newPath } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
   await screen.findByText('Settings saved.');
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Save & check setup' }) as HTMLButtonElement).disabled).toBe(false));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect((screen.getByLabelText('Job posting') as HTMLTextAreaElement).value).toBe('Draft posting');
   fireEvent.click(screen.getByRole('button', { name: 'Start Evaluation' }));
@@ -2445,9 +2632,10 @@ test.each([
   fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
   expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: label }));
-  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  await screen.findByRole('dialog', { name: checksTitle });
   expect(screen.getByText('Postgres and OpenCode are optional add-ons. Evaluate now; connect Postgres for history and saved documents. OpenCode is needed for freely written documents and Apply feedback. Session work is discarded on restart.', { exact: false })).toBeTruthy();
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Check saved settings' }) as HTMLButtonElement).disabled).toBe(false));
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Check again' }) as HTMLButtonElement).disabled).toBe(false));
+  closeSettingsDialog();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
   expect(screen.getByDisplayValue('Rust required')).toBeTruthy();
@@ -2456,8 +2644,9 @@ test.each([
   expect(screen.getByRole('button', { name: label })).toBeTruthy();
   expect(screen.queryByText(/Local history is unavailable/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: label }));
-  await screen.findByRole('heading', { name: 'Make yourself at home' });
-  expect(screen.getByRole('button', { name: label })).toBeTruthy();
+  await screen.findByRole('dialog', { name: checksTitle });
+  closeSettingsDialog();
+  await openSettingsDialog(/^Local storage /, 'Local storage');
   expect(screen.getByText(/Connecting Postgres starts history with future Evaluations/)).toBeTruthy();
 });
 
@@ -2474,16 +2663,19 @@ test('keeps history off until migrations are ready and refreshes add-on status a
   });
   render(<App />);
   fireEvent.click(await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres' }));
-  await screen.findByRole('button', { name: 'Check saved settings' });
+  const checkButton = await screen.findByRole<HTMLButtonElement>('button', { name: 'Check again' });
+  await waitFor(() => expect(checkButton.disabled).toBe(false));
+  const statusOf = (name: string) => within(screen.getByRole('heading', { name }).closest('li')!);
   migrations = 'ready';
-  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
-  await screen.findByRole('button', { name: 'History on • OpenCode connected' });
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+  await statusOf('Migrations').findByText('ready');
   opencode = 'unavailable';
-  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
-  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+  await statusOf('OpenCode').findByText('unavailable');
   migrations = 'unavailable';
-  fireEvent.click(screen.getByRole('button', { name: 'Check saved settings' }));
-  await screen.findByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+  await statusOf('Migrations').findByText('unavailable');
+  closeSettingsDialog();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: 'Local session only — history off • Connect Postgres / OpenCode' })).toBeTruthy();
 });
@@ -2502,8 +2694,10 @@ test('shares one startup readiness check between Settings and the document contr
   await act(async () => {});
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'run_diagnostics')).toHaveLength(1);
   await act(async () => finishCheck(checks.map(check => ({ ...check, status: 'ready', message: `${check.id} is ready.` }))));
+  expect(screen.getByRole('button', { name: 'Local storage PostgreSQL · History on' })).toBeTruthy();
+  await openSettingsDialog(checksButton, checksTitle);
   await screen.findByText('opencode is ready.');
-  expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
+  closeSettingsDialog();
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.getByRole('button', { name: 'History on • OpenCode connected' })).toBeTruthy();
 });
@@ -2544,8 +2738,15 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
     visibility.mockRestore();
   }
   else fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  if (recovery === 'settings') {
+    await screen.findByText(/Saved settings loaded/);
+    await openSettingsDialog(checksButton, checksTitle);
+    const opencodeCheck = within(screen.getByRole('heading', { name: 'OpenCode' }).closest('li')!);
+    await opencodeCheck.findByText('ready');
+    closeSettingsDialog();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
+  }
   await screen.findByRole('button', { name: 'History on • OpenCode connected' });
-  if (recovery === 'settings') fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   await waitFor(() => expect((screen.getByRole('button', { name: 'Generate cover letter' }) as HTMLButtonElement).disabled).toBe(false));
   expect(screen.queryByText(/OpenCode could not be reached/)).toBeNull();
   expect(screen.getByDisplayValue('# Unsaved CV edit')).toBeTruthy();
@@ -2587,9 +2788,12 @@ test.each([
   const initialChecks = checksCount;
   expect(initialChecks).toBeGreaterThan(0);
   if (page === 'settings') {
+    fireEvent.click(screen.getByRole('button', { name: checksButton }));
     expect(screen.getByText(/Check connectivity/)).toBeTruthy();
     expect(screen.getByText(/recheck automatically|retry every minute/i)).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('General information repository'), { target: { value: 'Unsaved source edit' } });
+    closeSettingsDialog();
+    fireEvent.click(screen.getByRole('button', { name: careerCard }));
+    fireEvent.change(screen.getByLabelText('Read-only folder'), { target: { value: 'Unsaved source edit' } });
   }
   if (page === 'evaluation') {
     fireEvent.change(screen.getByLabelText('Job posting'), { target: { value: 'Rust required' } });
@@ -2603,8 +2807,10 @@ test.each([
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(checksCount).toBe(initialChecks + 2);
   if (page === 'settings') {
+    expect((screen.getByLabelText('Read-only folder') as HTMLInputElement).value).toBe('Unsaved source edit');
+    closeSettingsDialog('Cancel');
+    fireEvent.click(screen.getByRole('button', { name: checksButton }));
     expect(screen.getByText('clef-flash authenticated successfully.')).toBeTruthy();
-    expect((screen.getByLabelText('General information repository') as HTMLInputElement).value).toBe('Unsaved source edit');
   }
   if (page === 'evaluation') expect((screen.getByRole('button', { name: 'Start Evaluation' }) as HTMLButtonElement).disabled).toBe(false);
   await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
@@ -2672,7 +2878,7 @@ test.each(['missing', 'unavailable'].flatMap(status => [false, true].flatMap(pos
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());
   expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Set up or check Jev' }));
-  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  await screen.findByRole('dialog', { name: checksTitle });
 });
 
 test.each([false, true].flatMap(postgres => [false, true].map(opencode => ({ postgres, opencode }))))(
@@ -2789,8 +2995,11 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
   expect((screen.getByRole('button', { name: 'Generate both' }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: page }));
   if (page === 'Settings') {
-    await screen.findByText(checks[4].message);
+    await openSettingsDialog(/^Local storage /, 'Local storage');
     expect(screen.getByText(/Connecting Postgres starts history with future Evaluations; session work is not migrated/)).toBeTruthy();
+    closeSettingsDialog('Cancel');
+    await openSettingsDialog(checksButton, checksTitle);
+    await screen.findByText(checks[4].message);
   }
   else {
     await screen.findByText(/No Evaluations saved yet/);
@@ -2798,8 +3007,12 @@ test.each(['Settings', 'Local History'])('keeps session confirmations in a new R
     await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
   }
   connected = true;
-  fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check saved settings' : 'Refresh' }));
-  await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
+  fireEvent.click(screen.getByRole('button', { name: page === 'Settings' ? 'Check again' : 'Refresh' }));
+  if (page === 'Settings') {
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Check again' }).disabled).toBe(false));
+    closeSettingsDialog();
+    await screen.findByRole('button', { name: 'Local storage PostgreSQL · History on' });
+  } else await screen.findByRole('button', { name: 'History on • Connect OpenCode' });
   fireEvent.click(screen.getByRole('button', { name: 'Back to Evaluation' }));
   expect(screen.queryByRole('main', { name: 'Accepted report' })).toBeNull();
   expect(screen.queryByRole('region', { name: 'Run history' })).toBeNull();
@@ -2884,7 +3097,7 @@ test('local sidecar Provider shows local-only privacy, setup hint, and persists 
     throw new Error('Unexpected command');
   });
   render(<App />);
-  await screen.findByText(checks[4].message);
+  await openSettingsDialog(setupTitle);
   const provider = screen.getByLabelText('Decision-engine provider') as HTMLSelectElement;
   fireEvent.change(provider, { target: { value: 'local' } });
   expect(screen.getByText(/Local-only: Career Materials stay on this device/)).toBeTruthy();
@@ -2988,6 +3201,7 @@ test('shows a distinct daily-reset message for spent clef-flash allocation and k
     throw new Error('Unexpected command');
   });
   await act(async () => { render(<App />); });
+  fireEvent.click(screen.getByRole('button', { name: checksButton }));
   const initialChecks = checksCount;
   expect(initialChecks).toBeGreaterThan(0);
   expect(screen.getByText(/daily free allocation is spent/)).toBeTruthy();
@@ -3046,6 +3260,7 @@ test('Settings shows Jev 402 billing copy with a manual switch suggestion', asyn
   });
   window.location.hash = '#/settings';
   render(<App />);
+  await openSettingsDialog(checksButton, checksTitle);
   await screen.findByText(/HTTP 402/);
   expect(screen.getByText(/billing/i)).toBeTruthy();
   expect(screen.getByText(/switch/i)).toBeTruthy();
@@ -3064,7 +3279,7 @@ test('Evaluation suggests a manual provider switch on Jev 402 and never switches
   await screen.findByText(/HTTP 402/);
   expect(screen.getByText(/billing/i)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /switch provider/i }));
-  await screen.findByRole('heading', { name: 'Make yourself at home' });
+  await screen.findByRole('dialog', { name: 'Decision engine' });
   expect(invoke).not.toHaveBeenCalledWith('save_config', expect.anything());
   expect(invoke).not.toHaveBeenCalledWith('save_decision_key', expect.anything());
   expect(invoke).not.toHaveBeenCalledWith('start_evaluation', expect.anything());

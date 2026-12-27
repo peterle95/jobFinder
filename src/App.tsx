@@ -1,13 +1,15 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { generatorLabels, generatorPrivacy, useDocumentAuthoring, type DocumentGenerator, type GeneratedDocument } from './DocumentAuthoring';
 import { DesignShell, SplitWorkspace, ReportView, criterionExplanation, type DesignScreen, type SplitTask } from './EvaluationViews';
+import './Settings.css';
 
 const PrototypeGeneratedCv = import.meta.env.DEV ? lazy(() => import('./PrototypeGeneratedCv')) : null;
 const PrototypeTutorial = import.meta.env.DEV ? lazy(() => import('./PrototypeTutorial')) : null;
 const DesignPreview = import.meta.env.DEV ? lazy(() => import('./DesignPreview')) : null;
 const LearningHistory = lazy(() => import('./LearningHistory'));
+export const settingsPreview = import.meta.env.DEV && new URLSearchParams(location.search).get('preview') === 'settings' && !isTauri();
 
 export const OPEN_EVALUATION_EVENT = 'jobfinder:open-evaluation';
 export const HISTORY_CHANGED_EVENT = 'jobfinder:history-changed';
@@ -120,6 +122,7 @@ const sessionNote = 'Postgres and OpenCode are optional add-ons. Evaluate now; c
 const storageReady = (diagnostics: Diagnostic[]) => ['postgres', 'migrations'].every(id => diagnostics.some(item => item.id === id && item.status === 'ready'));
 const isSessionEvaluation = (evaluation: Evaluation | null) => evaluation?.id.startsWith('session-') ?? false;
 const engineDiagnosticIds = ['gemini', 'jev', 'clef-flash', 'clef-omni', 'laya', 'decision-engine', 'local'];
+const providerNames: Record<string, string> = { gemini: 'Gemini Decision 1', jev: 'Jev', 'clef-flash': 'clef-flash', 'clef-omni': 'clef-omni', laya: 'Laya', local: 'Local sidecar' };
 
 function AddonStatus({ diagnostics, onSetup }: { diagnostics: Diagnostic[]; onSetup: () => void }) {
   const postgres = storageReady(diagnostics);
@@ -279,13 +282,18 @@ function HistoryApp({ onBack, onSelect, onDeleted, onDeleteBusy, historyRevision
   </main></div>;
 }
 
-function RememberedQualificationsPanel({ initialSearch = '' }: { initialSearch?: string }) {
+function RememberedQualificationsPanel({ search, setSearch, disabled, onSummary }: {
+  search: string; setSearch: (value: string) => void; disabled: boolean; onSummary: (value: string) => void;
+}) {
   const [qualifications, setQualifications] = useState<RememberedQualification[] | null>(null);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState('Loading Remembered Qualifications...');
-  const [expanded, setExpanded] = useState(!!initialSearch);
-  const [search, setSearch] = useState(initialSearch);
   const visible = qualifications?.filter(item => item.normalizedStatement.toLowerCase().includes(search.trim().toLowerCase()));
+  const counts = qualifications && `${qualifications.length} saved · ${qualifications.filter(item => item.verdict === 'have').length} Have · ${qualifications.filter(item => item.verdict === 'partially_have').length} Partially have · ${qualifications.filter(item => item.verdict === 'have_not').length} Have not`;
+
+  useEffect(() => {
+    onSummary(qualifications ? `${qualifications.length} saved` : busy ? 'Loading saved answers…' : 'Saved answers unavailable');
+  }, [busy, onSummary, qualifications]);
 
   async function refresh() {
     setBusy(true);
@@ -300,52 +308,170 @@ function RememberedQualificationsPanel({ initialSearch = '' }: { initialSearch?:
   useEffect(() => { void refresh(); }, []);
 
   async function remove(statement: string) {
+    if (busy || disabled) return;
     setBusy(true);
     try {
       await invoke('delete_remembered_qualification', { statement });
       setQualifications(previous => previous?.filter(item => item.normalizedStatement !== statement) ?? null);
-      setNotice('Remembered Qualification removed. Subsequent Evaluations will no longer use it.');
+      setNotice('');
     } catch {
       setNotice('Remembered Qualification could not be removed. Check PostgreSQL and try again.');
     } finally { setBusy(false); }
   }
 
-  return <section className="glass qualifications-card" aria-label="Remembered Qualifications" aria-busy={busy}>
-    <h2><button type="button" className="qualification-toggle" aria-expanded={expanded} aria-controls="saved-qualifications" onClick={() => setExpanded(!expanded)}>
-      <span><span className="eyebrow">Your saved answers</span>Remembered Qualifications
-        <span className="helper">{qualifications ? `${qualifications.length} saved · ${qualifications.filter(item => item.verdict === 'have').length} Have · ${qualifications.filter(item => item.verdict === 'partially_have').length} Partially have · ${qualifications.filter(item => item.verdict === 'have_not').length} Have not` : 'Saved answers for future evaluations'}</span>
-      </span><span className="disclosure-arrow" aria-hidden="true">{expanded ? '−' : '+'}</span>
-    </button></h2>
-    <div className="section-heading"><span className="helper">{expanded ? 'Review or remove your saved answers.' : 'Click to browse and manage your qualifications.'}</span><button className="quiet-button" type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button></div>
+  return <section aria-label="Remembered Qualifications" aria-busy={busy}>
+    {((!qualifications?.length && !settingsPreview) || busy || notice) && <button type="button" onClick={() => void refresh()} disabled={busy}>Refresh</button>}
     {notice && <p role="status">{notice}</p>}
-    <div id="saved-qualifications" hidden={!expanded}>{expanded && <>
-    <p className="helper">These verdicts apply to future Evaluations. To change a verdict, confirm it again from an Evaluation.</p>
-    {!!qualifications?.length && <label>Find a qualification<input type="search" autoFocus={!!initialSearch} value={search} placeholder="Search your saved answers" onChange={event => setSearch(event.target.value)} /></label>}
-    {qualifications && (qualifications.length ? <ul className="criteria qualification-list">{visible?.map(item => <li className="criterion" key={item.normalizedStatement}>
-      <p className="source-path">{item.normalizedStatement}</p>
-      <div className="actions"><span className={`status ${item.verdict === 'have' ? 'ready' : 'missing'}`}>{verdictLabels[item.verdict]}</span><time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
-        <button type="button" aria-label={`Remove ${item.normalizedStatement}`} disabled={busy} onClick={() => void remove(item.normalizedStatement)}>Remove</button></div>
-    </li>)}</ul> : <p className="helper">No Remembered Qualifications saved yet.</p>)}
-    {!!qualifications?.length && visible?.length === 0 && <p className="helper">No qualifications match your search.</p>}
-    </>}</div>
+    {qualifications && <input type="search" aria-label="Search qualifications" value={search} placeholder="Search answers" onChange={event => setSearch(event.target.value)} />}
+    {qualifications && (qualifications.length ? <ul className="settings-records" aria-label={counts ?? undefined}>{visible?.map(item => <li key={item.normalizedStatement}>
+      <details>
+        <summary>{item.normalizedStatement}</summary>
+        <span>{verdictLabels[item.verdict]}</span> · <time className="helper" dateTime={item.updatedAt.slice(0, 10)}>{item.updatedAt.slice(0, 10)}</time>
+        {!busy && !notice && <button type="button" onClick={() => void refresh()}>Refresh</button>}
+      </details>
+      <button type="button" aria-label={`Remove ${item.normalizedStatement}`} disabled={busy || disabled} onClick={() => void remove(item.normalizedStatement)}>Remove</button>
+    </li>)}</ul> : <small>Nothing saved</small>)}
+    {!!qualifications?.length && visible?.length === 0 && <small>No matching answers</small>}
   </section>;
 }
 
-function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDiagnostics, qualificationSearch }: { onBack: () => void; onChanged: () => void; workBusy: boolean; status: ReactNode; diagnostics: Diagnostic[]; checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch?: string }) {
-  const [config, setConfig] = useState(defaults);
+const settingsCards = {
+  career: { title: 'Career materials', icon: 'M3 19V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18' },
+  decision: { title: 'Decision engine', icon: 'M6 6h12v12H6zM10 10h4v4h-4zM9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4' },
+  generator: { title: 'Document generator', icon: 'M14 3H5v18h14V8zM14 3v5h5M9 13h6m-6 4h6' },
+  qualifications: { title: 'Qualifications', icon: 'M4 3h16v18H4zM8 9l2 2 5-5M8 16h8' },
+  learning: { title: 'Learning history', icon: 'M3 12a9 9 0 1 1 3 6M3 5v7h7m2-5v6l4 2' },
+  storage: { title: 'Local storage', icon: 'M3 6a9 3.5 0 1 0 18 0 9 3.5 0 1 0-18 0v12a9 3.5 0 0 0 18 0V6M3 12a9 3.5 0 0 0 18 0' },
+} as const;
+type SettingsCard = keyof typeof settingsCards;
+type SettingsPanel = SettingsCard | 'setup' | 'checks';
+const settingsPanels = {
+  ...settingsCards,
+  setup: { title: 'Set up jobFinder', description: 'Choose your read-only sources and the engine used for Evaluations.' },
+  checks: { title: 'Setup checks', description: 'Checks use saved settings. Unavailable checks recheck automatically while the window is visible.' },
+};
+const reviewLinkPrefix = '#/settings/review-';
+const chevronPath = 'M9 5l7 7-7 7';
+const closePath = 'M6 6l12 12M6 18 18 6';
+const repositoryRequired = 'Enter a repository folder path.';
+const shortProviders: Record<string, string> = {
+  gemini: 'Gemini', 'clef-flash': 'Clef Flash', 'clef-omni': 'Clef Omni', jev: 'Jev', laya: 'Laya', local: 'Local',
+};
+const shortGenerators = { algorithm: 'Built-in', opencode: 'OpenCode' };
+const loadedNotice = 'Saved settings loaded. Checks use saved settings only.';
+
+function providerHint(provider: string) {
+  if (provider === 'local') return 'Offline · Evidence stays on this device.';
+  if (provider === 'laya') return 'Community endpoint · Shares job and career data with an independent operator.';
+  return `Job text and selected evidence go to ${shortProviders[provider] ?? provider}.`;
+}
+
+function generatorHint(generator: DocumentGenerator) {
+  return generator === 'algorithm' ? 'CVs and letters stay on this device.' : 'OpenCode may send source material to its model provider.';
+}
+
+function SettingsIcon({ path }: { path: string }) {
+  return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={path} /></svg>;
+}
+
+function SettingsApp({ onBack, onChanged, workBusy, buildNotice, diagnostics, checkDiagnostics, qualificationSearch, initialPanel }: {
+  onBack: () => void; onChanged: () => void; workBusy: boolean; buildNotice: ReactNode; diagnostics: Diagnostic[];
+  checkDiagnostics: () => Promise<Diagnostic[]>; qualificationSearch: string; initialPanel: SettingsPanel | null;
+}) {
+  // A dialog starts from saved values, never from unsubmitted overview edits.
+  const [dialogConfig, setDialogConfig] = useState(defaults);
+  const [quickConfig, setQuickConfig] = useState(defaults);
+  const baseline = useRef(defaults);
   const [decisionKey, setDecisionKey] = useState('');
+  const [replaceKey, setReplaceKey] = useState(false);
+  const [checked, setChecked] = useState(false);
   const [adminUser, setAdminUser] = useState('postgres');
   const [adminPassword, setAdminPassword] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [snapshots, setSnapshots] = useState<SourceSnapshot[]>([]);
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('Loading local setup...');
+  const [savedNotice, setSavedNotice] = useState('');
   const [layaWarning, setLayaWarning] = useState<string | null>(null);
   const [localEngine, setLocalEngine] = useState('Julia-1');
-  const [learningExpanded, setLearningExpanded] = useState(false);
-  const desktop = isTauri();
+  const [search, setSearch] = useState(qualificationSearch);
+  const [qualificationSummary, setQualificationSummary] = useState('Loading saved answers…');
+  const [learningSummary, setLearningSummary] = useState('Loading Writing Preferences…');
+  const [panel, setPanel] = useState<SettingsPanel | null>(() =>
+    window.location.hash.startsWith(reviewLinkPrefix) ? 'learning' : initialPanel);
+  const [reviewHash, setReviewHash] = useState(() => window.location.hash);
+  const config = panel ? dialogConfig : quickConfig;
+  const setConfig = panel ? setDialogConfig : setQuickConfig;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const consent = useRef<HTMLDialogElement>(null);
+  const consentCancel = useRef<HTMLButtonElement>(null);
+  const firstCard = useRef<HTMLButtonElement>(null);
+  const overview = useRef<HTMLElement>(null);
+  const desktop = isTauri() || settingsPreview;
+  const blocked = busy || loading || workBusy || !desktop;
+  const editPanel = panel === 'setup' || panel === 'career' || panel === 'decision' || panel === 'generator' || panel === 'storage';
+  const needsRepository = !savedConfig && panel !== 'career' && panel !== 'setup';
+  const workBusyNotice = workBusy && <p className="split-help" role="status">An operation is still running. Go back to view progress or cancel the active Run before changing settings.</p>;
+
+  useLayoutEffect(() => {
+    if (!panel) return;
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+    heading.current?.focus();
+  }, [panel]);
+
+  useLayoutEffect(() => {
+    if (!layaWarning) return;
+    consent.current?.showModal();
+    consentCancel.current?.focus();
+  }, [layaWarning]);
+
+  useEffect(() => {
+    function openReview() {
+      setReviewHash(window.location.hash);
+      if (!busy && !dialog.current?.open && window.location.hash.startsWith(reviewLinkPrefix)) setPanel('learning');
+    }
+    window.addEventListener('hashchange', openReview);
+    return () => window.removeEventListener('hashchange', openReview);
+  }, [busy]);
+
+  function closePanel(saved = false) {
+    if (panel) dialog.current?.close();
+    if (panel === 'setup' && saved) firstCard.current?.focus();
+    else if (document.activeElement === document.body) overview.current?.focus();
+    setPanel(null);
+    if (!saved && savedConfig) setNotice('');
+    setReplaceKey(false);
+    setChecked(false);
+    setDialogConfig(baseline.current);
+    if (saved) setQuickConfig(baseline.current);
+    setDecisionKey('');
+    setAdminUser('postgres');
+    setAdminPassword('');
+    setLocalEngine('Julia-1');
+    setSearch('');
+    if (window.location.hash.startsWith(reviewLinkPrefix)) {
+      window.history.replaceState(null, '', '#/settings');
+      setReviewHash('#/settings');
+    }
+  }
+
+  function closeConsent(accepted: boolean) {
+    consent.current?.close();
+    if (accepted && layaWarning) {
+      setDecisionKey('');
+      setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaWarning, communityConsentEndpoint: layaWarning });
+    }
+    setLayaWarning(null);
+  }
 
   function pickProvider(value: string) {
+    setReplaceKey(false);
+    if (settingsPreview) {
+      setConfig(previous => ({ ...previous, decisionProvider: value }));
+      return;
+    }
     // The community endpoint needs explicit stored-data consent before first
     // use; declining leaves the current Provider and endpoint untouched.
     if (value === 'laya' && config.decisionProvider !== 'laya')
@@ -360,11 +486,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
     }
   }
 
-  async function refresh() {
-    await checkDiagnostics();
-  }
-
-  const refreshFromEffect = useEffectEvent(() => refresh());
+  const refreshFromEffect = useEffectEvent(() => checkDiagnostics());
 
   async function notifyHistoryChanged() {
     try {
@@ -376,34 +498,46 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   useEffect(() => {
     if (!desktop) {
       setNotice('Browser preview only. Open the desktop app to save settings and run local checks.');
-      setBusy(false);
+      setLoading(false);
       return;
     }
     async function load() {
       try {
         const loaded = await invoke<Loaded>('load_config');
-        if (loaded.config) { setConfig(editPrimaryCvs(loaded.config)); setSavedConfig(loaded.config); }
-        else if (loaded.defaults) setConfig(loaded.defaults);
-        setNotice(loaded.config ? 'Saved settings loaded. Checks use saved settings only.' : 'Welcome. Add your local settings to begin.');
+        baseline.current = loaded.config ? editPrimaryCvs(loaded.config) : loaded.defaults ?? defaults;
+        setDialogConfig(baseline.current);
+        setQuickConfig(baseline.current);
+        setSavedConfig(loaded.config);
+        setNotice(loaded.config ? loadedNotice : 'Welcome. Add your local settings to begin.');
         await refreshFromEffect();
       } catch {
         setNotice('Desktop setup could not be loaded. Restart jobFinder and check access to its app configuration folder.');
-      } finally { setBusy(false); }
+      } finally { setLoading(false); }
     }
     void load();
   }, [desktop]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (workBusy) return;
-    if ((config.decisionProvider === 'laya' || isCommunityEndpoint(config.decisionEndpoint))
+    if (blocked || (panel && !editPanel) || needsRepository) return;
+    if (!panel && isClefProvider(config.decisionProvider) && config.decisionEndpoint?.includes('ACCOUNT_ID')) {
+      setDialogConfig(config);
+      setPanel('decision');
+      setNotice('Enter your Cloudflare account ID in Connection settings before saving.');
+      return;
+    }
+    if (!config.repository.trim()) {
+      setNotice(repositoryRequired);
+      return;
+    }
+    if (!settingsPreview && (config.decisionProvider === 'laya' || isCommunityEndpoint(config.decisionEndpoint))
       && config.communityConsentEndpoint !== config.decisionEndpoint) {
       setLayaWarning(config.decisionEndpoint || layaEndpoint);
       return;
     }
     setBusy(true);
     try {
-      if (decisionKey && config.decisionProvider !== 'local') {
+      if ((panel === 'setup' || panel === 'decision') && decisionKey && config.decisionProvider !== 'local') {
         const secret = decisionKey;
         setDecisionKey('');
         const result = await invoke<Diagnostic>('save_decision_key', { provider: config.decisionProvider || 'gemini', key: secret });
@@ -411,23 +545,35 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       }
       const englishPrimaryCvPath = config.englishPrimaryCvPath?.trim() || undefined;
       const germanPrimaryCvPath = config.germanPrimaryCvPath?.trim() || undefined;
-      const result = await invoke<Diagnostic>('save_config', { config: {
-        ...config, englishPrimaryCvPath, germanPrimaryCvPath,
+      const careerMaterialPaths = config.careerMaterialPaths.map(path => path.trim()).filter(Boolean);
+      const submitted: Config = {
+        ...config, englishPrimaryCvPath, germanPrimaryCvPath, careerMaterialPaths,
         preparedParagraphsPath: config.preparedParagraphsPath?.trim() || undefined,
-        primaryCvsConfigured: !englishPrimaryCvPath && !germanPrimaryCvPath && config.careerMaterialPaths.length ? true : undefined,
-      } });
-      setNotice(result.message);
-      if (result.status === 'ready') {
-        setSavedConfig(null);
+        primaryCvsConfigured: !englishPrimaryCvPath && !germanPrimaryCvPath && careerMaterialPaths.length ? true : undefined,
+      };
+      const result = await invoke<Diagnostic>('save_config', { config: submitted });
+      if (result.status !== 'ready') setNotice(result.message);
+      else {
+        setNotice('');
+        baseline.current = submitted;
         setSnapshots([]);
-        try { await refresh(); }
-        catch { setNotice('Settings were saved, but diagnostics could not complete. Use Check saved settings to try again.'); }
+        try { await checkDiagnostics(); }
+        catch { setNotice('Settings were saved, but diagnostics could not complete. Open Setup checks and select Check again.'); }
         try {
           const saved = await invoke<Loaded>('load_config');
-          if (saved.config) { setConfig(editPrimaryCvs(saved.config)); setSavedConfig(saved.config); }
-          if (saved.config) { onChanged(); await notifyHistoryChanged(); }
+          setSavedConfig(saved.config);
+          if (saved.config) {
+            baseline.current = editPrimaryCvs(saved.config);
+            onChanged();
+            await notifyHistoryChanged();
+            setSavedNotice(result.message);
+            closePanel(true);
+          }
           else setNotice('Settings were saved, but the source boundary could not be reloaded. Review the paths and save again.');
-        } catch { setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.'); }
+        } catch {
+          setSavedConfig(null);
+          setNotice('Settings were saved, but the source boundary could not be reloaded. Restart jobFinder before processing.');
+        }
       }
     } catch {
       setNotice('Settings could not be saved. Restart jobFinder and check app configuration folder permissions.');
@@ -435,29 +581,30 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
   }
 
   async function check() {
+    if (busy || loading || !desktop) return;
     setBusy(true);
-    try { await refresh(); setNotice('Checks complete. Results apply to saved settings, not unsaved edits.'); }
+    try { await checkDiagnostics(); setChecked(true); setNotice(''); }
     catch { setNotice('Checks could not complete. Restart the desktop app and try again.'); }
     finally { setBusy(false); }
   }
 
   async function provision(event: FormEvent) {
     event.preventDefault();
-    if (workBusy) return;
+    if (blocked || !savedConfig) return;
     const password = adminPassword;
     setAdminPassword('');
     setBusy(true);
     try {
       const result = await invoke<Diagnostic>('provision_database', { user: adminUser, password });
       setNotice(result.message);
-      await refresh();
+      await checkDiagnostics();
       if (result.status === 'ready') { onChanged(); await notifyHistoryChanged(); }
     } catch { setNotice('Database setup could not finish. Start PostgreSQL and retry the one-time administrator prompt.'); }
     finally { setBusy(false); }
   }
 
   async function checkSources() {
-    if (!savedConfig) return;
+    if (busy || loading || !desktop || !savedConfig) return;
     setBusy(true);
     try {
       const captured = await invoke<SourceSnapshot[]>('snapshot_sources', { paths: careerMaterialPaths(savedConfig) });
@@ -475,138 +622,255 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
       onChange={event => setConfig({ ...config, [key]: event.target.value })} /></label>;
   }
 
-  return <div className="shell">
-    <header><button type="button" onClick={onBack}>Back to Evaluation</button>{status}<span className="badge">Local workspace - Settings</span></header>
-    <main id="main" tabIndex={-1}>
-      {workBusy && <p role="status">An operation is still running. Go back to view progress or cancel the active Run before changing settings.</p>}
-      <div className="layout">
-        <div className="settings-main">
-        <p className="helper">{sessionNote} Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
-        {!storageReady(diagnostics) && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
-        {desktop && savedConfig && <RememberedQualificationsPanel key={JSON.stringify(savedConfig)} initialSearch={qualificationSearch} />}
-        {desktop && <section className="glass qualifications-card" aria-labelledby="learning-title">
-          <h2><button type="button" className="qualification-toggle" aria-expanded={learningExpanded} aria-controls="learning-history" onClick={() => setLearningExpanded(!learningExpanded)}>
-            <span><span id="learning-title">Learning History</span><span className="helper">Writing Preferences, Document Reviews and the Development Harness</span></span>
-            <span className="disclosure-arrow" aria-hidden="true">{learningExpanded ? '−' : '+'}</span>
-          </button></h2>
-          <div id="learning-history" hidden={!learningExpanded}>{learningExpanded && <Suspense fallback={<p>Loading Learning History…</p>}>
-            <LearningHistory disabled={busy || workBusy} />
-          </Suspense>}</div>
-        </section>}
-        <section className="glass setup" aria-labelledby="setup-title">
-          <div className="setup-heading">
-            <div className="setup-kicker"><p className="eyebrow">01 / Foundation</p><span className="badge setup-device">
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="12" rx="2" /><path d="M12 15v5M8 20h8" /></svg>On this device
-            </span></div>
-            <h2 id="setup-title">Make yourself at home</h2>
-            <p className="setup-intro">Choose your read-only sources and the engine used for Evaluations.</p>
-          </div>
-          <form className="setup-form" onSubmit={save}>
-            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
-              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 2h18" /></svg></span>Local directories
-            </legend>
-              <div className="field-block"><div className="field-label-row"><label className="field-name" htmlFor="repository-field">General information repository</label><span className="field-help"><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button><span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span></div><input id="repository-field" className="setup-path" required value={config.repository} placeholder={'C:\\Users\\you\\Career'}
-                autoComplete="off" spellCheck={false}
-                aria-describedby="repository-help"
-                onChange={event => setConfig({ ...config, repository: event.target.value })} /></div>
-              <label>English Primary CV<input className="setup-path" value={config.englishPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder={'C:\\Users\\you\\CV.md'}
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, englishPrimaryCvPath: event.target.value })} /></label>
-              <label>German Primary CV<input className="setup-path" value={config.germanPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder={'C:\\Users\\you\\Lebenslauf.md'}
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, germanPrimaryCvPath: event.target.value })} /></label>
-              <label>Prepared Paragraphs (optional)<input className="setup-path" value={config.preparedParagraphsPath ?? ''} aria-describedby="prepared-paragraphs-help"
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, preparedParagraphsPath: event.target.value })} /></label>
-              <p className="helper" id="prepared-paragraphs-help">Enter the absolute path to a UTF-8 Markdown file in your vault. Only the built-in cover letter uses this input.</p>
-              <label>Other career-material files<textarea className="setup-path" aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder={'C:\\Users\\you\\portfolio.pdf'}
-                autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean) })} /></label>
-              <p className="helper" id="career-material-help">Primary CVs are optional UTF-8 Markdown or text files and also count as Evaluation evidence. Enter one absolute, existing file per line. The saved repository and exact files form the read-only source boundary. They must stay outside the writable working and app-data directories.</p>
-            </fieldset>
-            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
-              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="6" y="6" width="12" height="12" rx="3" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /><rect x="10" y="10" width="4" height="4" rx="1" /></svg></span>Decision engine
-            </legend>
-              <label>Decision-engine provider<span className="setup-select"><select aria-label="Decision-engine provider" aria-describedby="decision-privacy" value={config.decisionProvider || 'gemini'}
-                onChange={event => pickProvider(event.target.value)}>
-                <option value="gemini">gemini-decision-1 (Google AI Studio)</option>
-                <option value="clef-flash">clef-flash (free-tier hosted)</option>
-                <option value="clef-omni">clef-omni (free-tier hosted, larger)</option>
-                <option value="jev">jev (paid legacy)</option>
-                <option value="laya">laya (community)</option>
-                <option value="local">Julia-1 / kev-0.8B (local sidecar, offline)</option>
-              </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
-              <p className="helper setup-privacy" id="decision-privacy">{privacyFor(config.decisionProvider)}</p>
-              {layaWarning && <div className="history-confirm" role="alertdialog" aria-label="Community endpoint warning">
-                <p>Community endpoint: selected career text and retrieved saved statements leave the device to the community Provider, rate-limited per IP; requests may be stored. Avoid sensitive Career Materials. Use the community endpoint?</p>
-                <p>Recipient: {layaWarning}</p>
-                <div className="actions"><button type="button" className="primary" onClick={() => { setLayaWarning(null); setDecisionKey(''); setConfig({ ...config, decisionProvider: 'laya', decisionEndpoint: layaWarning, communityConsentEndpoint: layaWarning }); }}>Accept and use community</button>
-                  <button type="button" onClick={() => setLayaWarning(null)}>Not now</button></div>
-              </div>}
-              {config.decisionProvider === 'local' && <>
-                <label>Local engine setup<span className="setup-select"><select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
-                  <option value="Julia-1">Julia-1</option><option value="Kev-0.8B">kev-0.8B</option>
-                </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
-                <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then Save &amp; check setup. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
-              </>}
-              {isClefProvider(config.decisionProvider) && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
-              <label>Decision-engine endpoint<input className="setup-path" value={config.decisionEndpoint ?? ''} placeholder={providerEndpointDefault(config.decisionProvider)}
-                autoComplete="off" spellCheck={false}
-                onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} /></label>
-              <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
-              <p className="helper setup-security" id="setup-security"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" /><path d="m8.5 12 2.5 2.5 4.5-5" /></svg><span>Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</span></p>
-            </fieldset>
-            <fieldset className="setup-group" disabled={busy || workBusy || !desktop}><legend>
-              <span className="setup-group-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg></span>Document generator
-            </legend>
-              <label>Default for new documents<span className="setup-select"><select aria-label="Document generator" aria-describedby="generator-privacy" value={config.documentGenerator ?? defaultDocumentGenerator}
-                onChange={event => setConfig({ ...config, documentGenerator: event.target.value as DocumentGenerator })}>
-                {(Object.keys(generatorLabels) as DocumentGenerator[]).map(id => <option key={id} value={id}>{generatorLabels[id]}</option>)}
-              </select><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="m6 9 6 6 6-6" /></svg></span></label>
-              <p className="helper setup-privacy" id="generator-privacy">{generatorPrivacy[config.documentGenerator ?? defaultDocumentGenerator]}</p>
-            </fieldset>
-            <details className="setup-advanced"><summary>Advanced local settings<span className="helper">Optional</span></summary>
-            <fieldset disabled={busy || workBusy || !desktop}><legend>Local PostgreSQL</legend>
-              {textField('workingDirectory', 'OpenCode working directory', 'Automatic app-data directory')}
-              <div className="fields">{textField('dbHost', 'Host', '127.0.0.1')}
-                <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
-                {textField('dbName', 'Database')}{textField('dbUser', 'User')}
-              </div>
-              <p className="helper">Only loopback PostgreSQL is supported. Setup creates a dedicated role and database; embedded migrations apply automatically.</p>
-            </fieldset>
-            </details>
-            <div className="actions setup-actions"><button className="primary" disabled={busy || workBusy || !desktop} type="submit">Save & check setup</button><span className="helper">Nonsecret settings only</span></div>
-          </form>
-          {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
-            <fieldset disabled={busy || workBusy || !desktop}><legend>One-time PostgreSQL setup</legend>
-              <p className="helper">Install and start PostgreSQL first. Authorize creation of the application role and database using a local superuser. This password is used once and never saved.</p>
-              <label>PostgreSQL administrator<input required autoComplete="username" value={adminUser} onChange={event => setAdminUser(event.target.value)} /></label>
-              <label>Administrator password<input type="password" autoComplete="off" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} /></label>
-              <button type="submit">Create local database</button>
-            </fieldset>
-          </form>}
-          <p className="notice" role="status">{notice}</p>
-        </section>
+  const postgresReady = storageReady(diagnostics);
+  const provider = savedConfig?.decisionProvider || 'gemini';
+  const engine = diagnostics.find(item => item.id === provider) ?? diagnostics.find(item => item.id === 'decision-engine');
+  const generator = savedConfig?.documentGenerator ?? defaultDocumentGenerator;
+  const openCodeStatus = diagnostics.find(item => item.id === 'opencode')?.status;
+  const generatorReady = generator !== 'opencode' || openCodeStatus === 'ready';
+  const setupReady = !!savedConfig && diagnostics.some(item => item.id === 'configuration' && item.status === 'ready')
+    && engine?.status === 'ready' && generatorReady;
+  const readiness = !desktop ? 'Setup checks · Desktop only' : !diagnostics.length ? 'Setup checks · Checking…'
+    : setupReady ? 'Setup ready' : 'Setup needs attention';
+  const sourcePaths = savedConfig ? careerMaterialPaths(savedConfig) : [];
+  const summaries: Record<SettingsCard, string> = {
+    career: savedConfig ? `${sourcePaths.length} ${sourcePaths.length === 1 ? 'file' : 'files'} · Read-only` : 'Read-only sources not configured',
+    decision: shortProviders[provider] ?? 'Configured Provider',
+    generator: shortGenerators[generator],
+    qualifications: !desktop ? 'Available in the desktop app' : savedConfig ? qualificationSummary : 'Save setup to connect PostgreSQL',
+    learning: desktop ? learningSummary : 'Available in the desktop app',
+    storage: `PostgreSQL · ${postgresReady ? 'History on' : diagnostics.length ? 'History off' : 'Not checked'}`,
+  };
+
+  const quickProvider = quickConfig.decisionProvider || 'gemini';
+  const quickGenerator = quickConfig.documentGenerator ?? defaultDocumentGenerator;
+  const quickBlocked = blocked || !savedConfig;
+  const endpointField = <label>{panel === 'setup' ? 'Decision-engine endpoint' : 'Endpoint'}
+    <input value={config.decisionEndpoint ?? ''} placeholder={panel === 'setup' ? providerEndpointDefault(config.decisionProvider) : 'Provider default'}
+      autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, decisionEndpoint: event.target.value, communityConsentEndpoint: null })} />
+  </label>;
+  const storageFields = <fieldset disabled={blocked}>
+    {panel === 'setup' && <legend>Local PostgreSQL</legend>}
+    <div className="fields">{textField('dbHost', 'PostgreSQL host', '127.0.0.1')}
+      <label>Port<input type="number" required min="1" max="65535" value={config.dbPort} onChange={event => setConfig({ ...config, dbPort: Number(event.target.value) })} /></label>
+      {textField('dbName', 'Database')}{textField('dbUser', 'User')}
+    </div>
+    <details className="settings-details" open={panel === 'setup' || undefined}>
+      <summary><SettingsIcon path={chevronPath} />Working directory</summary>
+      {textField('workingDirectory', panel === 'setup' ? 'OpenCode working directory' : 'OpenCode folder', 'Automatic')}
+      <p className="helper" hidden={panel !== 'setup'}>Only loopback PostgreSQL is supported. Connecting Postgres starts history with future Evaluations; session work is not migrated.</p>
+    </details>
+  </fieldset>;
+  return <div className="split-workspace split-settings-page">
+    <header className="split-header">
+      <a className="split-brand" href="#main" onClick={event => { event.preventDefault(); onBack(); }}><span aria-hidden="true">jf</span>jobFinder</a>
+      <nav aria-label="Workspace"><button type="button" onClick={onBack}><span aria-hidden="true">←</span> Back to Evaluation</button></nav>
+    </header>
+    <main className="split-main settings-overview" id="main" tabIndex={-1} ref={overview}>
+      <div className="settings-heading">
+        <h1>Settings</h1>
+        <button type="button" className="settings-readiness" disabled={busy} aria-haspopup="dialog" onClick={() => setPanel('checks')}>
+          <span className={`settings-readiness-dot${setupReady ? ' ready' : ''}`} aria-hidden="true" />{readiness}<SettingsIcon path={chevronPath} />
+        </button>
+      </div>
+      {!panel && workBusyNotice}
+      <form className="split-card settings-quick" aria-labelledby="defaults-title" onSubmit={save} onChange={() => { setNotice(''); setSavedNotice(''); }}>
+        <div className="settings-heading">
+          <h2 id="defaults-title">Defaults</h2>
+          <output hidden={notice === loadedNotice || (!!panel && !savedNotice)}>{panel ? savedNotice : notice || savedNotice}</output>
         </div>
-         <aside className="rail">
-           {savedConfig && <section className="glass sources" aria-labelledby="sources-title" aria-busy={busy}>
-            <p className="eyebrow">02 / Sources</p><h2 id="sources-title">Saved source boundary</h2>
-            <p className="source-path"><strong>General information repository</strong><span>{savedConfig.repository}</span></p>
-            <h3>Explicit career materials</h3>
-            {careerMaterialPaths(savedConfig).length ? <ul className="source-list">{careerMaterialPaths(savedConfig).map(path => <li key={path}>{path}</li>)}</ul> : <p className="helper">No explicit career-material files saved.</p>}
-            <button type="button" onClick={() => void checkSources()} disabled={busy || !desktop || careerMaterialPaths(savedConfig).length === 0}>Check selected sources</button>
-            {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
-            <p className="helper">Checking reads exact bytes without changing source files. Starting an Evaluation freezes these snapshots with your posting below.</p>
-          </section>}
-          <section className="glass checks" aria-labelledby="checks-title" aria-busy={busy}>
-            <p className="eyebrow">03 / Readiness</p><h2 id="checks-title">A clear starting point</h2>
-            <p className="helper">Checks run on launch, after saving, and when you return. Unavailable checks recheck automatically while the window is visible.</p>
-            <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
-              <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', gemini: 'Gemini Decision 1 (Google AI Studio)', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
-              <p>{item.message}</p>
-            </li>)}</ul>
-            <button type="button" onClick={() => void check()} disabled={busy || !desktop}>{busy ? 'Checking...' : 'Check saved settings'}</button>
-          </section>
-        </aside>
+        <div className="fields">
+          <div>
+            <label>Evaluation provider<select name="decisionProvider" disabled={quickBlocked} aria-describedby="quick-provider-help"
+              value={quickProvider} onChange={event => pickProvider(event.target.value)}>
+              {Object.entries(shortProviders).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select></label>
+            <small id="quick-provider-help">{providerHint(quickProvider)}</small>
+          </div>
+          <div>
+            <label>New documents<select name="documentGenerator" disabled={quickBlocked} aria-describedby="quick-generator-help"
+              value={quickGenerator} onChange={event => setQuickConfig({ ...quickConfig, documentGenerator: event.target.value as DocumentGenerator })}>
+              {Object.entries(shortGenerators).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select></label>
+            <small id="quick-generator-help">{generatorHint(quickGenerator)}</small>
+          </div>
+          <button type="submit" className="split-primary" disabled={quickBlocked}>Save defaults</button>
+        </div>
+      </form>
+      <div className="settings-grid">
+        {(Object.keys(settingsCards) as SettingsCard[]).map(id => <button type="button" ref={id === 'career' ? firstCard : undefined} key={id}
+          className="split-card settings-card" disabled={busy} aria-haspopup="dialog" onClick={() => setPanel(id)}>
+          <span className="settings-card-icon"><SettingsIcon path={settingsCards[id].icon} /></span><SettingsIcon path={chevronPath} />
+          <span className="settings-card-copy">{settingsCards[id].title}<small>{summaries[id]}</small></span>
+        </button>)}
+      </div>
+      <div className="settings-caption">
+        {!savedConfig && desktop && !loading && <button className="split-button split-secondary" type="button" aria-haspopup="dialog" onClick={() => setPanel('setup')}>{settingsPanels.setup.title}</button>}
+        {buildNotice}
       </div>
     </main>
-    <footer>jobFinder®<span>Windows-first - Read-only sources</span></footer>
+    <dialog ref={dialog} className="split-card settings-dialog" aria-labelledby="settings-dialog-title"
+      onCancel={event => { event.preventDefault(); if (!busy) closePanel(); }}>
+      {panel && <>
+        <div className="settings-heading">
+          <h1 id="settings-dialog-title" tabIndex={-1} ref={heading}>{settingsPanels[panel].title}</h1>
+          <button type="button" className="split-button settings-close" aria-label="Close dialog" disabled={busy} onClick={() => closePanel()}><SettingsIcon path={closePath} /></button>
+        </div>
+        {(panel === 'setup' || (panel === 'checks' && !setupReady)) && <p className="settings-description">{settingsPanels[panel].description}</p>}
+        {workBusyNotice}
+      </>}
+      {editPanel && <form id="settings-edit" onSubmit={save} onInvalid={event => {
+        // The browser can only focus and explain an invalid field once it is visible.
+        const disclosure = event.target instanceof HTMLElement ? event.target.closest('details') : null;
+        if (disclosure) disclosure.open = true;
+      }}>
+        {(panel === 'setup' || panel === 'career') && <fieldset disabled={blocked}>
+          {panel === 'setup' && <legend>Local directories</legend>}
+          <div className="fields">
+          <div className="settings-full">
+            <div className="field-label-row">
+              {panel === 'career' && savedConfig ? <details className="settings-inline settings-folder">
+                <summary id="folder-label" title="Review and check saved sources">Read-only folder</summary>
+                <section aria-labelledby="sources-title" aria-busy={busy}>
+                  <h2 id="sources-title">Saved source boundary</h2>
+                  <p className="source-path">{savedConfig.repository}</p>
+                  <ul className="source-list">{sourcePaths.map(path => <li key={path}>{path}</li>)}</ul>
+                  <button type="button" onClick={() => void checkSources()} disabled={busy || loading || !desktop || !sourcePaths.length}>Check selected sources</button>
+                  {snapshots.length > 0 && <ul className="snapshot-list">{snapshots.map(item => <li key={item.sourcePath}>{item.sourcePath.split(/[\\/]/).pop()} - {item.byteLength} bytes</li>)}</ul>}
+                </section>
+              </details> : <label className="field-name" htmlFor="repository-field">{panel === 'setup' ? 'General information repository' : 'Read-only folder'}</label>}
+              <span className="field-help" hidden={panel !== 'setup'}><button type="button" className="help-dot" aria-label="What is the General information repository?" aria-describedby="repository-help">?</button>
+                <span className="help-popup" role="tooltip" id="repository-help">Read-only source boundary: the app may only read files inside this folder plus the career-material files listed below. No Obsidian vault? Point it at any existing folder, e.g. the folder holding your CVs, and list your files below; only those files are evaluated.</span></span>
+            </div>
+            <input id="repository-field" aria-labelledby={panel === 'career' && savedConfig ? 'folder-label' : undefined} required pattern={/\s*\S[\s\S]*/.source} title={repositoryRequired}
+              value={config.repository} placeholder={'C:\\Users\\you\\Career'} autoComplete="off" spellCheck={false}
+              aria-describedby="repository-help" onChange={event => setConfig({ ...config, repository: event.target.value })} />
+          </div>
+          <label>{panel === 'setup' ? 'English Primary CV' : 'English CV'}<input value={config.englishPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder="Optional · .md or .txt"
+            autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, englishPrimaryCvPath: event.target.value })} /></label>
+          <label>{panel === 'setup' ? 'German Primary CV' : 'German CV'}<input value={config.germanPrimaryCvPath ?? ''} aria-describedby="career-material-help" placeholder="Optional · .md or .txt"
+            autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, germanPrimaryCvPath: event.target.value })} /></label>
+          </div>
+          <details className="settings-details"><summary><SettingsIcon path={chevronPath} />Additional files</summary>
+            <div className="fields">
+            <label>Prepared paragraphs<input placeholder="Markdown file" value={config.preparedParagraphsPath ?? ''} aria-describedby="prepared-paragraphs-help"
+              autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, preparedParagraphsPath: event.target.value })} /></label>
+            <label>Other files<textarea rows={2} aria-describedby="career-material-help" value={config.careerMaterialPaths.join('\n')} placeholder="One path per line"
+              autoComplete="off" spellCheck={false} onChange={event => setConfig({ ...config, careerMaterialPaths: event.target.value.split(/\r?\n/) })} /></label>
+            </div>
+            <p className="helper" hidden={panel !== 'setup'} id="prepared-paragraphs-help">Use a UTF-8 Markdown file in your folder for built-in cover letters.</p>
+            <p className="helper" hidden={panel !== 'setup'} id="career-material-help">Enter one absolute path per line. Keep sources outside the working and app-data directories.</p>
+          </details>
+        </fieldset>}
+        {(panel === 'setup' || panel === 'decision') && <fieldset disabled={blocked}>
+          {panel === 'setup' && <legend>Decision engine</legend>}
+          <label>{panel === 'setup' ? 'Decision-engine provider' : 'Evaluation provider'}<select aria-describedby="decision-privacy" value={config.decisionProvider || 'gemini'} onChange={event => pickProvider(event.target.value)}>
+            {Object.entries(shortProviders).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          <p className="helper setup-privacy" id="decision-privacy">{panel === 'setup' ? privacyFor(config.decisionProvider) : providerHint(config.decisionProvider || 'gemini')}</p>
+          <details className="settings-details" key={config.decisionProvider === 'local' ? 'local' : 'remote'} open={panel === 'setup' || undefined}
+            ref={element => { if (element && config.decisionEndpoint?.includes('ACCOUNT_ID')) element.open = true; }}>
+          <summary><SettingsIcon path={chevronPath} />{config.decisionProvider === 'local' ? 'Local setup' : 'Connection settings'}</summary>
+          {config.decisionProvider === 'local' && <details className="settings-inline" open={panel === 'setup' || undefined}>
+            <summary><small>Run Julia-1 or kev-0.8B on 127.0.0.1:8080. No API key needed.</small></summary>
+            <label>Local engine setup<select value={localEngine} onChange={event => setLocalEngine(event.target.value)}>
+              <option value="Julia-1">Julia-1</option><option value="Kev-0.8B">kev-0.8B</option>
+            </select></label>
+            <p className="helper">Download llama.cpp b11513 and ggml-org/{localEngine}-GGUF, {localEngine}-Q8_0.gguf. This build supports the native SystemOne API; a chat-only model cannot serve it. Start: <code>{`llama-server -m ${localEngine}-Q8_0.gguf --alias ${localEngine}-Q8_0 --host 127.0.0.1 --port 8080 -np 1 -c 8192 -b 8192 -ub 8192 --offline`}</code>. Keep the endpoint at {localEndpointDefault}. Restart the sidecar with the chosen weights, then save your changes. This selector only changes setup instructions, not the running server; Runs record its returned model. Downloads, trade-offs and offline verification are documented in docs/local-sidecar.md. After downloading, no key or network is needed.</p>
+            {endpointField}
+          </details>}
+          {config.decisionProvider !== 'local' && <>
+            {isClefProvider(config.decisionProvider) && <p className="helper">Replace ACCOUNT_ID in the endpoint with your Cloudflare account ID before saving and checking setup.</p>}
+            {endpointField}
+            {settingsPreview ? <button type="button" className="settings-readiness settings-key" onClick={() => setReplaceKey(true)}>
+              {replaceKey ? 'Demo key replaced' : 'Replace demo key'}
+            </button> : panel !== 'setup' && <button type="button" className="settings-readiness settings-key" aria-expanded={replaceKey}
+              onClick={() => { setReplaceKey(!replaceKey); setDecisionKey(''); }}>{replaceKey ? 'Keep saved key' : 'Replace API key'}</button>}
+          </>}
+          <div hidden={settingsPreview || (panel !== 'setup' && !replaceKey)}>
+            {panel !== 'setup' && <p className="helper">{privacyFor(config.decisionProvider)}</p>}
+            <label>Decision-engine key<input type="password" aria-describedby="setup-security" disabled={config.decisionProvider === 'local'} autoComplete="new-password" value={decisionKey} onChange={event => setDecisionKey(event.target.value)} placeholder={config.decisionProvider === 'local' ? 'No key needed for the local sidecar' : 'Leave blank to keep the saved key'} /></label>
+            <p className="helper" id="setup-security">Secrets are stored in your OS credential manager. The working directory and database settings have automatic defaults.</p>
+          </div>
+          </details>
+        </fieldset>}
+        {(panel === 'setup' || panel === 'generator') && <fieldset disabled={blocked}>
+          {panel === 'setup' && <legend>Document generator</legend>}
+          <label>New documents<select aria-describedby="generator-privacy" value={config.documentGenerator ?? defaultDocumentGenerator}
+            onChange={event => setConfig({ ...config, documentGenerator: event.target.value as DocumentGenerator })}>
+            {Object.entries(panel === 'setup' ? generatorLabels : shortGenerators).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          <p className="helper setup-privacy" id="generator-privacy">{panel === 'setup' ? generatorPrivacy[config.documentGenerator ?? defaultDocumentGenerator] : generatorHint(config.documentGenerator ?? defaultDocumentGenerator)}</p>
+        </fieldset>}
+        {panel === 'storage' && storageFields}
+        {panel === 'setup' && <details className="settings-details">
+          <summary><SettingsIcon path={chevronPath} />Advanced local settings</summary>
+          {storageFields}
+        </details>}
+        {needsRepository && desktop && <p className="split-help">Save a Career Materials folder first. <button className="split-button split-secondary" type="button" disabled={blocked} onClick={() => setPanel('setup')}>{settingsPanels.setup.title}</button></p>}
+      </form>}
+      {panel === 'storage' && <>
+        {savedConfig && diagnostics.some(item => item.id === 'postgres' && item.status !== 'ready') && <form onSubmit={provision}>
+          <fieldset disabled={blocked}><legend>One-time PostgreSQL setup</legend>
+            <p className="helper">Install and start PostgreSQL first. Authorize creation of the saved application role and database using a local superuser. This password is used once and never saved.</p>
+            <label>PostgreSQL administrator<input required autoComplete="username" value={adminUser} onChange={event => setAdminUser(event.target.value)} /></label>
+            <label>Administrator password<input type="password" autoComplete="off" value={adminPassword} onChange={event => setAdminPassword(event.target.value)} /></label>
+            <button type="submit">Create local database</button>
+          </fieldset>
+        </form>}
+      </>}
+      <div hidden={panel !== 'qualifications'}>
+        {!postgresReady && <p className="helper">Connect Postgres to save and reuse Remembered Qualifications. Confirmations still recalculate the current session report.</p>}
+        {desktop && savedConfig && <RememberedQualificationsPanel key={`${savedConfig.dbHost}:${savedConfig.dbPort}/${savedConfig.dbName}/${savedConfig.dbUser}:${postgresReady}`}
+          search={search} setSearch={setSearch} disabled={blocked} onSummary={setQualificationSummary} />}
+      </div>
+      {desktop && <Suspense fallback={panel === 'learning' ? <p>Loading Learning History…</p> : null}>
+        <LearningHistory active={panel === 'learning'} disabled={blocked} reviewHash={reviewHash} onSummary={setLearningSummary}
+          preview={settingsPreview} onClose={saved => { closePanel(); if (saved && settingsPreview) setSavedNotice('Saved in preview'); }} />
+      </Suspense>}
+      {!desktop && (panel === 'learning' || panel === 'qualifications') && <p>Available in the desktop app.</p>}
+      {panel === 'checks' && <div aria-busy={busy || loading}>
+        {!setupReady && <p className="helper">{sessionNote}</p>}
+        {setupReady && <ul className="settings-records">{[
+          { title: 'Decision engine', checks: diagnostics.filter(item => item === engine || item.id === 'configuration') },
+          { title: 'OpenCode', checks: diagnostics.filter(item => item.id === 'opencode') },
+          { title: 'PostgreSQL', checks: diagnostics.filter(item => item.id === 'postgres' || item.id === 'migrations') },
+        ].map(({ title, checks }) => {
+          const ready = checks.length > 0 && checks.every(item => item.status === 'ready') && (title !== 'PostgreSQL' || postgresReady);
+          return <li key={title}>
+            <details open={!ready || undefined}>
+              <summary>{title}</summary>
+              {checks.map(item => <small key={item.id}>{item.message}</small>)}
+            </details>
+            <span className="settings-result"><span className={`settings-readiness-dot${ready ? ' ready' : ''}`} />{ready ? 'Ready' : 'Unavailable'}</span>
+          </li>;
+        })}</ul>}
+        {!setupReady && <ul className="diagnostics">{diagnostics.map(item => <li key={item.id}>
+          <div className="diagnostic-heading"><h3>{({ configuration: 'Configuration', gemini: 'Gemini Decision 1 (Google AI Studio)', jev: 'Jev / TypeSafe', 'clef-flash': 'clef-flash (free-tier hosted)', 'clef-omni': 'clef-omni (free-tier hosted, larger)', laya: 'Laya (community)', local: 'Local sidecar', opencode: 'OpenCode', postgres: 'PostgreSQL', migrations: 'Migrations' } as Record<string, string>)[item.id] ?? item.id}</h3><span className={`status ${item.status}`}>{item.status}</span></div>
+          <p>{item.message}</p>
+        </li>)}</ul>}
+        <div className="actions settings-actions">
+          <output>{settingsPreview ? checked ? '3 of 3 ready · Demo' : 'Sample results' : checked ? 'Checks complete' : 'Saved settings'}</output>
+          <button type="button" className="settings-readiness" onClick={() => void check()} disabled={busy || loading || !desktop}>{busy ? 'Checking...' : 'Check again'}</button>
+        </div>
+      </div>}
+      {panel && notice && notice !== loadedNotice && <p className="notice" role="status">{notice}</p>}
+      {editPanel && <div className="actions settings-actions">
+        <button type="button" disabled={busy} onClick={() => closePanel()}>Cancel</button>
+        <button className="split-primary" form="settings-edit" disabled={blocked || needsRepository} type="submit">{panel === 'setup' ? 'Save & check setup' : 'Save changes'}</button>
+      </div>}
+    </dialog>
+    {layaWarning && <dialog ref={consent} className="split-card settings-dialog" role="alertdialog"
+      aria-labelledby="community-warning-title" aria-describedby="community-warning-copy"
+      onCancel={event => { event.preventDefault(); closeConsent(false); }}>
+      <h1 id="community-warning-title">Community endpoint warning</h1>
+      <p id="community-warning-copy">{providerPrivacy.laya} Use the community endpoint?</p>
+      <p>Recipient: {layaWarning}</p>
+      <div className="actions settings-actions">
+        <button ref={consentCancel} type="button" className="split-button" onClick={() => closeConsent(false)}>Not now</button>
+        <button type="button" className="split-button split-primary" disabled={blocked} onClick={() => closeConsent(true)}>Accept and use community</button>
+      </div>
+    </dialog>}
   </div>;
 }
 
@@ -687,6 +951,7 @@ function EvaluationApp() {
   const [startTask, setStartTask] = useState<SplitTask>('Evaluate');
   const [page, setPage] = useState<'evaluation' | 'history' | 'settings'>(() =>
     window.location.hash.startsWith('#/settings') ? 'settings' : window.location.hash.startsWith('#/history') ? 'history' : 'evaluation');
+  const [settingsPanel, setSettingsPanel] = useState<SettingsPanel | null>(null);
   const [qualificationSearch, setQualificationSearch] = useState('');
   const [savedConfig, setSavedConfig] = useState<Config | null>(null);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
@@ -800,9 +1065,14 @@ function EvaluationApp() {
     void loadSavedConfig();
   }
 
+  function openSettings(panel: SettingsPanel | null = null) {
+    setSettingsPanel(panel);
+    setPage('settings');
+  }
+
   function openQualifications(statement: string) {
     setQualificationSearch(statement.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim());
-    setPage('settings');
+    openSettings('qualifications');
   }
 
   const focusPage = page === 'evaluation' && evaluation?.acceptedReport ? 'report' : page;
@@ -983,15 +1253,16 @@ function EvaluationApp() {
   }
 
    const billingSwitch = diagnostics.find(item => ['gemini', 'jev', 'clef-flash', 'clef-omni', 'decision-engine'].includes(item.id) && item.status === 'unavailable' && /402|payment required|billing/i.test(item.message));
-   const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => setPage('settings')}>Go to Settings to switch provider</button></p>;
+   const billingNotice = billingSwitch && <p className="notice" role="status">{billingSwitch.message} <button type="button" onClick={() => openSettings('decision')}>Go to Settings to switch provider</button></p>;
    const canStart = !busy && !workBusy && desktop && engineReady && !!posting.trim() && !!paths?.length;
   const latestEvaluationRun = evaluation?.runs.filter(isEvaluationRun).at(-1);
   const reportRun = evaluation?.runs.find(run => run.id === evaluation.reportRunId && isEvaluationRun(run));
   const pdfPrototype = PrototypeGeneratedCv !== null && new URLSearchParams(window.location.search).get('prototype') === 'pdf';
   const tutorialPrototype = PrototypeTutorial !== null && new URLSearchParams(window.location.search).get('prototype') === 'tutorial';
 
-  const status = <><AddonStatus diagnostics={diagnostics} onSetup={() => setPage('settings')} />{authoring.buildNotice}</>;
-  if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} status={status} diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} />;
+  const status = <><AddonStatus diagnostics={diagnostics} onSetup={() => openSettings('checks')} />{authoring.buildNotice}</>;
+  if (page === 'settings') return <SettingsApp onBack={() => { setQualificationSearch(''); setPage('evaluation'); void refreshDiagnostics().catch(() => {}); }} onChanged={settingsChanged} workBusy={workBusy} buildNotice={authoring.buildNotice}
+    diagnostics={diagnostics} checkDiagnostics={refreshDiagnostics} qualificationSearch={qualificationSearch} initialPanel={settingsPanel} />;
   const selectedVersion = selectionVersion.current;
   if (page === 'history') return <HistoryApp onBack={() => setPage('evaluation')} workBusy={workBusy} selectedId={evaluation?.id ?? null} status={status} postgresReady={postgresReady} checkDiagnostics={refreshDiagnostics} historyRevision={historyRevision}
     onDeleteBusy={value => { historyDeletion.current = value; setHistoryDeleteBusy(value); }}
@@ -1025,9 +1296,9 @@ function EvaluationApp() {
         {tutorialPrototype && PrototypeTutorial && <Suspense fallback={<p>Loading tutorial prototype...</p>}><PrototypeTutorial /></Suspense>}
         <section className="glass evaluation" aria-labelledby="evaluation-title" aria-busy={evalBusy || busy}>
           <h2 id="evaluation-title">Evaluation workspace</h2>
-          {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => setPage('settings')}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
+          {evaluation?.acceptedReport && <div className="actions"><button type="button" onClick={() => openSettings()}>Settings</button><button type="button" onClick={() => setPage('history')}>Local History</button></div>}
           {!postgresReady && <p className="helper">{sessionNote}</p>}
-          {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => setPage('settings')}>Set up or check Jev</button></p>}
+          {!busy && !engineReady && <p className="helper">Evaluation requires a ready decision engine. <button type="button" onClick={() => openSettings('checks')}>Set up or check Jev</button></p>}
           {billingNotice}
           {!busy && !savedConfig && <p className="helper">Open Settings to configure the source boundary before starting an Evaluation.</p>}
            {evaluation?.acceptedReport && <><textarea aria-label="Job posting" value={posting} placeholder="Paste the job posting text here" disabled={workBusy}
@@ -1063,11 +1334,10 @@ function EvaluationApp() {
     const engine = diagnostics.find(item => item.id === savedConfig?.decisionProvider)
       ?? diagnostics.find(item => engineDiagnosticIds.includes(item.id));
     const provider = savedConfig?.decisionProvider || engine?.id;
-    const engineName = ({ gemini: 'Gemini Decision 1', jev: 'Jev', 'clef-flash': 'clef-flash', 'clef-omni': 'clef-omni', laya: 'Laya', local: 'Local sidecar' } as Record<string, string>)[provider ?? ''] ?? 'Decision engine';
-    const openSettings = () => setPage('settings');
+    const engineName = providerNames[provider ?? ''] ?? 'Decision engine';
     return <SplitWorkspace posting={posting} onPosting={setPosting} onPostingBlur={authoring.suggestCompany}
       onSubmit={() => void startEvaluation()} canStart={canStart} running={evaluationOperation === 'running'} onCancel={() => void cancelEvaluation()} canCancel={desktop}
-      task={startTask} onTask={setStartTask} onSettings={openSettings} onHistory={() => setPage('history')} onNew={() => navigate('start')}
+      task={startTask} onTask={setStartTask} onSettings={() => openSettings()} onManageSources={() => openSettings('career')} onHistory={() => setPage('history')} onNew={() => navigate('start')}
       sources={paths?.map(path => ({ path, primary: path === savedConfig?.englishPrimaryCvPath ? 'English' : path === savedConfig?.germanPrimaryCvPath ? 'German' : undefined })) ?? []}
       settings={<>
         <p className="split-help">{engineName}: {engine?.status ?? (desktop && busy ? 'checking' : 'not checked')} · {postgresReady ? 'Local history on' : diagnostics.length ? 'Local session only — history off' : 'History not checked'}</p>
@@ -1076,7 +1346,7 @@ function EvaluationApp() {
       </>}
       readiness={<>
         {desktop && !busy && !savedConfig && <p className="split-help">Open Settings to configure the source boundary before starting an Evaluation.</p>}
-        {desktop && !busy && !engineReady && <p className="split-help">Evaluation requires a ready decision engine. <button className="split-button split-secondary" type="button" onClick={openSettings}>{provider === 'jev' ? 'Set up or check Jev' : 'Check decision engine'}</button></p>}
+        {desktop && !busy && !engineReady && <p className="split-help">Evaluation requires a ready decision engine. <button className="split-button split-secondary" type="button" onClick={() => openSettings('checks')}>{provider === 'jev' ? 'Set up or check Jev' : 'Check decision engine'}</button></p>}
         {billingNotice}
       </>}
       documents={authoring.workspace} documentsBusy={authoring.busy} status={desktop ? status : authoring.buildNotice} notice={evalNotice} runInfo={runProgress}>
