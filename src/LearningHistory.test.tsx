@@ -20,6 +20,11 @@ const preference = { rule: 'omit_enclosure', language: 'english', reviewId: revi
 const history = { checkout: '', preferences: [preference], reviews: [review] };
 const feedback = vi.fn();
 
+Object.assign(HTMLDialogElement.prototype, {
+  showModal(this: HTMLDialogElement) { this.open = true; },
+  close(this: HTMLDialogElement) { this.open = false; },
+});
+
 beforeEach(() => {
   vi.mocked(isTauri).mockReturnValue(true);
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -31,32 +36,48 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.resetAllMocks(); window.location.hash = ''; });
 
-test('Learning History is desktop only and loads when expanded without requiring Postgres', async () => {
+test('Settings shows the real preference count without requiring Postgres and opens Learning History on demand', async () => {
   window.location.hash = '#/settings';
   vi.mocked(isTauri).mockReturnValue(false);
   const preview = render(<App />);
-  expect(screen.queryByRole('region', { name: 'Learning History' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /Learning history/ }));
+  expect(screen.queryByRole('heading', { name: 'Writing preferences' })).toBeNull();
+  expect(feedback).not.toHaveBeenCalled();
   preview.unmount();
   vi.mocked(isTauri).mockReturnValue(true);
   render(<App />);
-  await screen.findByText(/Saved settings loaded/);
-  const toggle = screen.getByRole('button', { name: /Learning History/ });
-  expect(toggle.getAttribute('aria-expanded')).toBe('false');
-  fireEvent(window, new Event('feedback-changed'));
-  expect(feedback).not.toHaveBeenCalled();
-  fireEvent.click(toggle);
+  const card = await screen.findByRole('button', { name: 'Learning history 1 preference' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.click(card);
   await screen.findByText(review.summary);
   expect(invoke).toHaveBeenCalledWith('feedback_history');
-  expect(toggle.getAttribute('aria-expanded')).toBe('true');
-  fireEvent.click(toggle);
-  fireEvent(window, new Event('feedback-changed'));
-  expect(feedback).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('dialog', { name: 'Learning history' })).toBeTruthy();
+  feedback.mockResolvedValueOnce({ ...history, preferences: [] });
+  fireEvent.click(screen.getByRole('button', { name: /Remove Omit the enclosure line/ }));
+  await screen.findByText('Writing Preference forgotten.');
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+  expect(screen.getByRole('button', { name: 'Learning history 0 preferences' })).toBeTruthy();
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+test('a saved review link opens Learning History and focuses the review after it loads', async () => {
+  window.location.hash = '#/settings/review-r2';
+  render(<App />);
+  const dialog = await screen.findByRole('dialog', { name: 'Learning history' });
+  const target = await within(dialog).findByRole('heading', { name: 'Review r2' });
+  expect(document.activeElement).toBe(target);
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Close dialog' }));
+  expect(window.location.hash).toBe('#/settings');
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
 
 test('preferences link to their source review and can change scope or be forgotten without deleting the review', async () => {
   const older = { ...review, id: 'r1', createdAt: '2026-12-18T10:00:00Z', summary: 'Earlier letter.', learned: [] };
   feedback.mockResolvedValueOnce({ ...history, reviews: [review, older] });
   render(<LearningHistory disabled={false} />);
+  fireEvent.click(await screen.findByText('Omit the enclosure line'));
+  fireEvent.click(screen.getByText('Document reviews'));
+  fireEvent.click(screen.getByText(review.summary));
   const link = await screen.findByRole('link', { name: 'View review r2' });
   const target = screen.getByRole('heading', { name: 'Review r2' });
   expect(link.getAttribute('href')).toBe(`#${target.id}`);
@@ -76,33 +97,36 @@ test('preferences link to their source review and can change scope or be forgott
   expect(invoke).toHaveBeenCalledWith('update_writing_preference', { ...preference, newLanguage: 'both' });
   expect(source.getByText(/Omit the enclosure line \(English\) — Active: English and German/)).toBeTruthy();
   feedback.mockResolvedValueOnce({ ...history, preferences: [] });
-  fireEvent.click(screen.getByRole('button', { name: /Forget Omit the enclosure line/ }));
-  await screen.findByText(/No Writing Preferences/);
+  fireEvent.click(screen.getByRole('button', { name: /Remove Omit the enclosure line/ }));
+  await screen.findByText('Nothing saved');
   expect(invoke).toHaveBeenCalledWith('update_writing_preference', { ...updated, newLanguage: null });
   expect(source.getByText(/No longer active/)).toBeTruthy();
-  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Writing Preferences' }));
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Writing preferences' }));
 });
 
 test('the harness saves a trusted checkout separately, preserves a rejected edit and disables with an empty checkout', async () => {
   const checkout = 'C:\\src\\jobFinder';
   const message = 'Choose a clean checkout.';
   render(<LearningHistory disabled={false} />);
+  fireEvent.click(await screen.findByText('Development harness'));
+  fireEvent.change(screen.getByLabelText('Harness'), { target: { value: 'On' } });
   const input = await screen.findByRole<HTMLInputElement>('textbox', { name: 'jobFinder checkout path' });
   expect(screen.getByText(/trusted, clean jobFinder Git checkout.*does not commit or push/)).toBeTruthy();
   fireEvent.change(input, { target: { value: checkout } });
   feedback.mockRejectedValueOnce(message);
-  const enable = screen.getByRole('button', { name: 'Enable Development Harness' });
+  const enable = screen.getByRole('button', { name: 'Save changes' });
   fireEvent.click(enable);
   await screen.findByText(message);
   expect(input.value).toBe(checkout);
   feedback.mockResolvedValueOnce({ ...history, checkout });
   fireEvent.click(enable);
-  const disable = await screen.findByRole('button', { name: 'Disable Development Harness' });
+  await screen.findByText('Development Harness enabled.');
   expect(invoke).toHaveBeenCalledWith('configure_development_harness', { checkout });
-  fireEvent.click(disable);
+  fireEvent.change(screen.getByLabelText('Harness'), { target: { value: 'Off' } });
+  fireEvent.click(enable);
   await screen.findByText('Development Harness disabled.');
   expect(invoke).toHaveBeenCalledWith('configure_development_harness', { checkout: '' });
-  expect(input.value).toBe('');
+  expect(screen.queryByRole('textbox')).toBeNull();
 });
 
 test('a late history refresh cannot restore a forgotten preference', async () => {
@@ -110,9 +134,9 @@ test('a late history refresh cannot restore a forgotten preference', async () =>
   feedback.mockRejectedValueOnce(message);
   render(<LearningHistory disabled={false} />);
   expect((await screen.findByRole('alert')).textContent).toContain(message);
-  expect(screen.queryByText(/No Writing Preferences/)).toBeNull();
+  expect(screen.queryByText('Nothing saved')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Refresh Learning History' }));
-  const forget = await screen.findByRole('button', { name: /Forget Omit the enclosure line/ });
+  const forget = await screen.findByRole('button', { name: /Remove Omit the enclosure line/ });
   let resolve!: (value: typeof history) => void;
   const stale = new Promise<typeof history>(done => { resolve = done; });
   feedback.mockReturnValueOnce(stale).mockResolvedValueOnce({ ...history, preferences: [] });
@@ -120,7 +144,7 @@ test('a late history refresh cannot restore a forgotten preference', async () =>
   fireEvent.click(forget);
   await screen.findByText('Writing Preference forgotten.');
   await act(async () => { resolve(history); });
-  expect(screen.getByText(/No Writing Preferences/)).toBeTruthy();
+  expect(screen.getByText('Nothing saved')).toBeTruthy();
 });
 
 test('feedback changes start polling only for pending rebuilds, preserve drafts and stop at restart instructions or unmount', async () => {
@@ -128,13 +152,15 @@ test('feedback changes start polling only for pending rebuilds, preserve drafts 
   const rebuilding = { ...history, reviews: [{ ...review, status: 'pending' }] };
   const status = 'Verified. Restart jobFinder to use the rebuilt generator.';
   const view = await act(async () => render(<LearningHistory disabled={false} />));
+  fireEvent.click(screen.getByText('Development harness'));
+  fireEvent.change(screen.getByLabelText('Harness'), { target: { value: 'On' } });
   const input = screen.getByRole<HTMLInputElement>('textbox');
   fireEvent.change(input, { target: { value: 'editing' } });
   await act(() => vi.advanceTimersByTimeAsync(10000));
   expect(feedback).toHaveBeenCalledTimes(1);
   feedback.mockResolvedValueOnce(rebuilding).mockResolvedValueOnce(rebuilding).mockResolvedValueOnce({ ...history, reviews: [{ ...review, status }] });
   await act(async () => { window.dispatchEvent(new Event('feedback-changed')); });
-  const enable = screen.getByRole<HTMLButtonElement>('button', { name: 'Enable Development Harness' });
+  const enable = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
   expect(enable.disabled).toBe(true);
   await act(() => vi.advanceTimersByTimeAsync(3000));
   expect(screen.getByText(/rebuilding the app/)).toBeTruthy();

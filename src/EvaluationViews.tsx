@@ -50,14 +50,14 @@ export type SplitTask = typeof splitTasks[number];
 
 export function SplitWorkspace({
   posting, onPosting, onPostingBlur, onSubmit, canStart, running, onCancel, canCancel,
-  task, onTask, sources, settings, readiness, onSettings, onHistory, onNew,
+  task, onTask, sources, settings, readiness, onSettings, onManageSources, onHistory, onNew,
   documents, documentsBusy, status, notice, runInfo, children,
 }: {
   posting: string; onPosting: (posting: string) => void; onPostingBlur: () => void;
   onSubmit: () => void; canStart: boolean; running: boolean; onCancel: () => void; canCancel: boolean;
   task: SplitTask; onTask: (task: SplitTask) => void;
   sources: { path: string; primary?: 'English' | 'German' }[];
-  settings: ReactNode; readiness: ReactNode; onSettings: () => void; onHistory: () => void; onNew: () => void;
+  settings: ReactNode; readiness: ReactNode; onSettings: () => void; onManageSources: () => void; onHistory: () => void; onNew: () => void;
   documents: ReactNode; documentsBusy: boolean; status: ReactNode; notice: string; runInfo: ReactNode; children?: ReactNode;
 }) {
   const id = useId();
@@ -123,7 +123,7 @@ export function SplitWorkspace({
           <details className="split-settings">
             <summary>Evaluation settings</summary>
             {settings}
-            <button type="button" className="split-button split-secondary" onClick={onSettings}>Manage sources</button>
+             <button type="button" className="split-button split-secondary" onClick={onManageSources}>Manage sources</button>
           </details>
           {readiness}
           <button ref={startButton} type="submit" className="split-button split-primary" form={`${id}-form`} disabled={!canStart}>
