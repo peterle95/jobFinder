@@ -22,8 +22,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
       - run: npm ci
       - run: npm test
+      - run: npm run desktop:icons
       # Avoid the runner's 8.3 short %TEMP% path; see ci.yml.
-      - run: cargo test --manifest-path src-tauri/Cargo.toml -j 2
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -j 2
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
@@ -36,7 +37,6 @@ jobs:
             (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
           )
           if (($versions | Select-Object -Unique).Count -ne 1 -or $env:GITHUB_REF_NAME -ne "v$($versions[0])") { throw 'Tag and package versions must match.' }
-      - run: npm run desktop:icons
       - run: npm run tauri -- build --bundles nsis --ci
       - name: Verify signed installer
         shell: pwsh

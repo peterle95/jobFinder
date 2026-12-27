@@ -2510,6 +2510,8 @@ test('shares one startup readiness check between Settings and the document contr
 
 test.each(['focus', 'visibility', 'settings'])('recovers document generation after a transient OpenCode outage through %s without restarting', async recovery => {
   let opencode: Diagnostic['status'] = 'ready';
+  let finishActivity!: () => void;
+  const activity = new Promise<void>(resolve => { finishActivity = resolve; });
   const report = { score: 90, recommendation: 'Strong match', criteria: [], strengths: [], gaps: [], uncertainty: [], conflicts: [], actions: [], sources: [] };
   const savedCv = { id: '11', kind: 'cv', content: '# Saved CV', generatedContent: '# Saved CV', updatedAt: 'now' };
   const evaluation = { id: '1', posting: 'Rust engineer', lifecycle: 'accepted', acceptedReport: report, reportRunId: '2', createdAt: 'now',
@@ -2517,7 +2519,10 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'load_config') return { config: { ...config, documentGenerator: 'opencode' }, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: check.id === 'opencode' ? opencode : 'ready' }));
-    if (command === 'load_evaluation') return evaluation;
+    if (command === 'load_evaluation') {
+      if (opencode === 'unavailable') await activity;
+      return evaluation;
+    }
     if (command === 'generate_documents') {
       if (opencode !== 'ready') throw { code: 'opencode_unavailable', message: 'SECRET provider details' };
       return [{ ...savedCv, id: '12', kind: 'cover_letter', content: '# Recovered letter' }];
@@ -2536,6 +2541,8 @@ test.each(['focus', 'visibility', 'settings'])('recovers document generation aft
   expect(screen.queryByText(/Install it and retry/)).toBeNull();
   expect(document.body.textContent).not.toContain('SECRET');
 
+  // Recovery listeners attach only once the failed generation's activity refresh finishes.
+  await act(async () => { finishActivity(); });
   opencode = 'ready';
   if (recovery === 'focus') fireEvent.focus(window);
   else if (recovery === 'visibility') {
