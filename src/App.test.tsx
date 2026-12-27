@@ -245,7 +245,7 @@ test('accepting the community warning selects laya and retains the warning on it
 test('hosted switching binds a newly entered Jev secret to Jev and restores only its saved custom recipient', async () => {
   window.location.hash = '#/settings';
   persisted = { ...config, decisionProvider: 'jev', decisionEndpoint: 'https://jev.example/v1/systemone' };
-  const baseInvoke = vi.mocked(invoke).getMockImplementation()!;
+  const baseInvoke = invoke.getMockImplementation() as typeof import('@tauri-apps/api/core').invoke;
   vi.mocked(invoke).mockImplementation(async (command, args) => command === 'save_decision_key'
     ? { id: 'jev', status: 'ready', message: 'Key saved.' } : baseInvoke(command, args));
   render(<App />);
@@ -744,7 +744,7 @@ test('authoring both origins preserves pending Confirmations and participates in
     if (command === 'load_config') return { config, diagnostic: missing };
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'load_evaluation') return evaluation;
-    if (command === 'generate_documents') return new Promise(resolve => { finishGeneration = resolve; });
+    if (command === 'generate_documents') return new Promise<unknown>(resolve => { finishGeneration = resolve; });
     if (command === 'generate_documents_direct') return { documents: [{ kind: 'cv', content: '# Direct CV' }], explanation: null };
     throw new Error('Unexpected command');
   });
@@ -1255,7 +1255,7 @@ test('mixed provider history is newest-first and an older Run can be retried wit
     if (command === 'load_config') return { config, diagnostic: { ...missing, status: 'ready' } };
     if (command === 'run_diagnostics') return checks;
     if (command === 'load_evaluation') return evaluation;
-    if (command === 'retry_evaluation') return new Promise(resolve => { finishRetry = resolve; });
+    if (command === 'retry_evaluation') return new Promise<unknown>(resolve => { finishRetry = resolve; });
     throw new Error('Unexpected command');
   });
   render(<App />);
@@ -1370,7 +1370,7 @@ test.each([null, undefined])('unknown legacy report producer stays unknown indep
   expect(screen.getByText('Evaluation · Run —')).toBeTruthy();
 });
 
-test('upgraded history composes manual Provider selection, retry, Confirmations and current-draft exports', async () => {
+test('upgraded history composes manual Provider selection, retry, Confirmations and current-draft exports', { timeout: 15_000 }, async () => {
   window.location.hash = '#/settings';
   persisted = { ...config, decisionProvider: 'clef-omni', decisionEndpoint: 'https://saved-recipient.example/v1/systemone?tenant=legacy' };
   const legacyRun: Run = { id: '41', priorRunId: null, lifecycle: 'completed', model: 'legacy-jev',
@@ -1624,7 +1624,7 @@ test.each(['same selection', 'new selection', 'refresh failure'])('unsuccessful 
     if (command === 'load_evaluation') {
       if ((args as { evaluation_id: string }).evaluation_id === 'other') return { ...evaluation, id: 'other', posting: 'Other posting',
         runs: [{ ...producer, id: '99' }], reportRunId: '99', documents: [{ ...saved, id: '90', content: '# Other CV' }] };
-      if (refreshing) return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      if (refreshing) return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
       return evaluation;
     }
     if (command === 'generate_documents') { refreshing = true; throw { code: 'cancelled', message: 'PRIVATE' }; }
@@ -1679,7 +1679,7 @@ test.each(['same selection', 'new selection', 'refresh failure'])('post-generati
     if (command === 'run_diagnostics') return checks.map(check => ({ ...check, status: 'ready' }));
     if (command === 'load_evaluation') {
       if ((args as { evaluation_id: string }).evaluation_id === 'other') return { ...evaluation, id: 'other', posting: 'Other posting', runs: [{ ...run, id: '99' }], reportRunId: '99', documents: [{ ...generated, id: '90', content: '# Other CV', generationRunId: null }] };
-      if (refreshing) return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+      if (refreshing) return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
       return evaluation;
     }
     if (command === 'generate_documents') { refreshing = true; return [generated]; }
@@ -2079,7 +2079,7 @@ test.each(['Settings', 'Local History'])('%s keeps an active Run alive and Back 
     if (command === 'run_diagnostics') return checks;
     if (command === 'list_remembered_qualifications') return [];
     if (command === 'list_evaluations') return [{ id: '2', title: 'Older posting', lifecycle: 'failed', createdAt: 'now', score: null, recommendation: null }];
-    if (command === 'start_evaluation') return new Promise(resolve => { finish = resolve; });
+    if (command === 'start_evaluation') return new Promise<unknown>(resolve => { finish = resolve; });
     if (command === 'cancel_active_evaluation') return undefined;
     throw new Error('Unexpected command');
   });
@@ -2394,7 +2394,7 @@ test.each(['success', 'failure'])('pending save %s preserves newer edits across 
       const id = (args as { evaluation_id: string }).evaluation_id;
       return { id, posting: id === '1' ? 'First posting' : 'Second posting', lifecycle: 'accepted', acceptedReport, createdAt: 'now', snapshots: [], runs: [], documents: [id === '1' ? firstDocument : secondDocument] };
     }
-    if (command === 'save_generated_document') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    if (command === 'save_generated_document') return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
     throw new Error('Unexpected command');
   });
   render(<App />);

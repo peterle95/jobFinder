@@ -4,6 +4,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +14,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Validate GitHub Actions workflows
+        run: |
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o actionlint.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037
+        with:
+          tool: cargo-audit@0.23.0
+      - run: npm audit --audit-level=high
+      - name: Audit Rust dependencies
+        if: ${{ !cancelled() }}
+        run: |
+          cargo audit -f src-tauri/Cargo.lock --json > audit.json || test "$?" = 1
+          node scripts/check-rust-audit.mjs
+
   frontend:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -22,14 +53,26 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
+      - run: npm ci --no-audit
+      - run: npm run build:web
       - run: npm run lint
       - run: npm test
+      - run: npx playwright install chromium --only-shell
+      - run: npm run ui:check
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: failure()
+        with:
+          name: ui-differences
+          path: test-results/ui/
+          if-no-files-found: ignore
+          retention-days: 7
 
   rust:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -40,23 +83,29 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-      - run: npm ci
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri
+          save-if: ${{ github.event_name == 'push' }}
+      - run: npm ci --no-audit
       # The icons directory is gitignored; tauri-build needs icons/icon.ico on Windows.
       - run: npm run desktop:icons
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      # PostgreSQL-backed tests print SKIP here: CI has no JOBFINDER_TEST_DATABASE_URL.
       # The runner's default %TEMP% is the 8.3 short path C:\Users\RUNNER~1\...,
       # which config validation canonicalizes to C:\Users\runneradmin\..., so
       # tempdir-based tests compare unequal paths. RUNNER_TEMP has no short form.
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -j 2
+      - name: Rust tests with disposable PostgreSQL
+        run: ./scripts/test-postgres.ps1
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
+      - name: Windows desktop startup
+        run: ./scripts/desktop-smoke.ps1 -StartupOnly
 
   # Keep a single required check even when one suite fails or is skipped.
   test:
-    needs: [frontend, rust]
+    needs: [frontend, rust, workflows, security]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.frontend.result }}" = success && test "${{ needs.rust.result }}" = success
+      - run: test "${{ join(needs.*.result, ',') }}" = success,success,success,success

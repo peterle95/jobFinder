@@ -498,7 +498,7 @@ function SettingsApp({ onBack, onChanged, workBusy, status, diagnostics, checkDi
             <div className="setup-kicker"><p className="eyebrow">01 / Foundation</p><span className="badge setup-device">
               <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="3" width="16" height="12" rx="2" /><path d="M12 15v5M8 20h8" /></svg>On this device
             </span></div>
-            <h2 id="setup-title">Make yourself at home</h2>
+            <h1 id="setup-title">Make yourself at home</h1>
             <p className="setup-intro">Choose your read-only sources and the engine used for Evaluations.</p>
           </div>
           <form className="setup-form" onSubmit={save}>

@@ -18,7 +18,8 @@
     "release:smoke": "pwsh -NoProfile -File scripts/release-smoke.ps1",
     "prototype": "python -m http.server 4173 --bind 127.0.0.1",
     "prototype:check": "node prototypes/glass/prototype-glass-check.cjs",
-    "design:check": "node scripts/check-new-design.mjs"
+    "design:check": "node scripts/check-new-design.mjs",
+    "ui:check": "node scripts/check-ui.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
@@ -28,17 +29,18 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@tauri-apps/cli": "^2.0.0",
     "@testing-library/react": "^16.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.0.0",
-    "jsdom": "^26.0.0",
+    "jsdom": "^29.1.1",
     "oxlint": "^1.98.0",
     "pixelmatch": "^7.2.0",
     "playwright": "^1.63.0",
     "pngjs": "^7.0.0",
     "typescript": "~5.9.0",
-    "vite": "^7.0.0",
-    "vitest": "^3.2.0"
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
   }
 }

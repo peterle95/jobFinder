@@ -336,6 +336,23 @@ Diagnostics cannot reliably tell whether an unreachable PostgreSQL service is un
 
 ## Checks
 
+CI runs the Windows frontend and Rust checks alongside workflow linting and dependency audits. To reproduce the additional checks on Windows after `npm ci`:
+
+```powershell
+npm run desktop:icons
+npm run build:web
+npx playwright install chromium --only-shell
+npm run ui:check
+pwsh -NoProfile -File scripts/test-postgres.ps1
+pwsh -NoProfile -File scripts/desktop-smoke.ps1 -StartupOnly
+```
+
+`ui:check` scans the built application and Settings with axe and compares Chromium screenshots at 1180 and 390 pixels wide. Inspect failures in `test-results/ui/`. For intentional changes, rebuild, run `npm run ui:check -- --update` on Windows and review `tests/visual/` before committing.
+
+`test-postgres.ps1` needs the Windows PostgreSQL server binaries. It creates a password-protected temporary cluster on loopback, runs the Rust suite and removes the cluster. The startup smoke needs an interactive Windows session with WebView2.
+
+CI checks the npm lockfile including development dependencies (high or critical findings fail), and runs `cargo audit` on `src-tauri/Cargo.lock`. The two version-specific exceptions in `scripts/check-rust-audit.mjs` emit warnings. Remove each when its dependency is upgraded.
+
 ```powershell
 npm run typecheck
 npm run build

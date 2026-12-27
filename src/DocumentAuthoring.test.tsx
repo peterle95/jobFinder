@@ -776,7 +776,7 @@ test('a pending save acknowledges only submitted content while newer edits stay 
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } });
   const print = vi.spyOn(window, 'print').mockImplementation(() => {});
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'save_generated_document') return new Promise(resolve => { finish = resolve; });
+    if (command === 'save_generated_document') return new Promise<unknown>(resolve => { finish = resolve; });
     throw new Error('Unexpected command');
   });
   render(<AuthoringDesk saved documents={[savedCv]} />);
@@ -805,7 +805,7 @@ test.each(['success', 'failure'])('a late save %s stays with its document after 
   let finish!: (document: GeneratedDocument) => void;
   let fail!: (error: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'save_generated_document') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    if (command === 'save_generated_document') return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
     throw new Error('Unexpected command');
   });
   const secondCv = { ...savedCv, id: '52', content: '# Second Evaluation CV' };
@@ -842,7 +842,7 @@ test.each(['saved', 'direct'] as const)('successful %s generation retains edits 
         if (origin === 'saved') throw { code: 'document_exists' };
         return directResult([savedCv, savedLetter]);
       }
-      return new Promise(resolve => { finish = resolve; });
+      return new Promise<unknown>(resolve => { finish = resolve; });
     }
     throw new Error('Unexpected command');
   });
@@ -871,7 +871,7 @@ test.each(['success', 'document_exists', 'provider_error'])('late generation %s 
   let fail!: (error: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
     if (command === 'run_diagnostics') return [];
-    if (command === 'generate_documents') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    if (command === 'generate_documents') return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
     throw new Error('Unexpected command');
   });
   const view = render(<AuthoringDesk generator="opencode" saved documents={[savedCv]} />);
@@ -900,7 +900,7 @@ test.each(['success', 'document_exists', 'provider_error'])('late generation %s 
 test.each(['saved', 'direct'] as const)('resetting %s authoring invalidates pending generation without releasing active work early', async origin => {
   let finish!: (result: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'generate_documents' || command === 'generate_documents_direct') return new Promise(resolve => { finish = resolve; });
+    if (command === 'generate_documents' || command === 'generate_documents_direct') return new Promise<unknown>(resolve => { finish = resolve; });
     throw new Error('Unexpected command');
   });
   render(<AuthoringDesk saved={origin === 'saved'} documents={[savedCv]} resettable />);
@@ -920,7 +920,7 @@ test.each(['success', 'failure'])('a save %s from before reset cannot acknowledg
   let finish!: (document: GeneratedDocument) => void;
   let fail!: (error: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'save_generated_document') return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+    if (command === 'save_generated_document') return new Promise<unknown>((resolve, reject) => { finish = resolve; fail = reject; });
     throw new Error('Unexpected command');
   });
   render(<AuthoringDesk saved documents={[savedCv]} resettable />);
@@ -942,7 +942,7 @@ test('a late cancellation error cannot replace the notice for a newer generation
   let finishGeneration!: (documents: GeneratedDocument[]) => void;
   let failCancellation!: (error: unknown) => void;
   vi.mocked(invoke).mockImplementation(async command => {
-    if (command === 'generate_documents') return new Promise((resolve, reject) => { finishGeneration = resolve; failGeneration = reject; });
+    if (command === 'generate_documents') return new Promise<unknown>((resolve, reject) => { finishGeneration = resolve; failGeneration = reject; });
     if (command === 'cancel_active_evaluation') return new Promise((_, reject) => { failCancellation = reject; });
     throw new Error('Unexpected command');
   });

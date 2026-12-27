@@ -1,4 +1,4 @@
-# Run after: npm run tauri -- build --debug --no-bundle
+param([switch]$StartupOnly)
 # Build with a disposable identifier: Windows Known Folders ignore APPDATA env overrides.
 # Restore the normal build afterward; never load the user's jobFinder configuration.
 $ErrorActionPreference = 'Stop'
@@ -8,7 +8,6 @@ if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $exe = Join-Path $PSScriptRoot '../src-tauri/target/debug/jobfinder.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw 'Build the no-bundle debug app first.' }
 $tempParent = [IO.Path]::GetTempPath()
 if (-not (Test-Path -LiteralPath $tempParent)) { throw 'Temporary parent directory is missing.' }
 $root = Join-Path $tempParent ('jobfinder-smoke-' + [guid]::NewGuid())
@@ -27,7 +26,8 @@ $process = $null
 $restoreBuild = $false
 try {
     [IO.Directory]::CreateDirectory($root) | Out-Null
-    $restoreBuild = $true
+    # A disposable runner discards the entire build directory after this job.
+    $restoreBuild = $env:GITHUB_ACTIONS -ne 'true'
     $overlay = @{ identifier = $identifier } | ConvertTo-Json -Compress
     & npm run tauri -- build --debug --no-bundle --config $overlay
     if ($LASTEXITCODE -ne 0) { throw 'Building the disposable desktop smoke app failed.' }
@@ -58,6 +58,10 @@ try {
             if (-not $openedSettings) {
                 $settings = $elements | Where-Object { $_.Current.Name -eq 'Settings' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button } | Select-Object -First 1
                 if ($settings) {
+                    if ($StartupOnly) {
+                        'PASS: isolated desktop app rendered the Settings button.'
+                        return
+                    }
                     ([System.Windows.Automation.InvokePattern]$settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
                     $openedSettings = $true
                 }
@@ -66,7 +70,8 @@ try {
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $deadline)
-    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'General information repository', 'Decision-engine key', 'Career-material files', 'Advanced local settings')) {
+    if ($StartupOnly) { throw 'Desktop did not render the Settings button within 30 seconds.' }
+    foreach ($expected in @('Make yourself at home', 'Save & check setup', 'General information repository', 'Decision-engine key', 'English Primary CV', 'Advanced local settings')) {
         if ($names -notcontains $expected) { throw "Production shell control missing: $expected" }
     }
     foreach ($expected in @('No saved configuration', 'OpenCode was not found', 'Save the repository and career materials first', 'Save valid local settings before verifying Evaluation storage')) {
