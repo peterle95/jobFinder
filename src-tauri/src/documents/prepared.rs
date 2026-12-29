@@ -1,98 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selects_language_and_slot_by_distinct_topics_then_file_order() {
-        let input = "## German\nlang: de | slot: motivation | topics: internship, frontend\n\nNicht Englisch.\n\n\
-                     ## Invalid\nlang: en | slot: motivation\n\nHello {Company}.\n\n\
-                     ## First\nlang: en | slot: motivation | topics: frontend\n\nFirst prose.\n\n\
-                     ## Best\nlang: en | slot: motivation | topics: frontend, internship\n\nBest  prose.\n\n\
-                     ## Tie\nlang: en | slot: motivation | topics: frontend, internship\n\nLater prose.\n\n\
-                     ## Closing\nlang: en | slot: closing\n\nAvailable in May.";
-        let (selected, warnings) = select(
-            PreparedInput::Captured(input.as_bytes()),
-            super::super::DocumentLanguage::English,
-            "Praktikum in the front end",
-            &[],
-            None,
-        );
-        assert_eq!(selected.motivation.unwrap().text, "Best  prose.");
-        assert_eq!(selected.closing.unwrap().text, "Available in May.");
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("Invalid (line 6)"));
-    }
-
-    #[test]
-    fn rejects_nonprose_blocks_and_keeps_valid_sibling() {
-        let input = concat!(
-            "## Ordered\nlang: en | slot: motivation\n\n1. List item\n",
-            "## Indented\nlang: en | slot: motivation\n\n    code()\n",
-            "## Rule\nlang: en | slot: motivation\n\n---\n",
-            "## HTML\nlang: en | slot: motivation\n\n<div>Not prose</div>\n",
-            "## Valid\nlang: en | slot: motivation\n\nMy own prose."
-        );
-        let (selected, warnings) = select(
-            PreparedInput::Captured(input.as_bytes()),
-            DocumentLanguage::English,
-            "",
-            &[],
-            None,
-        );
-        assert_eq!(selected.motivation.unwrap().text, "My own prose.");
-        assert_eq!(warnings.len(), 4);
-        for label in [
-            "Ordered (line 1)",
-            "Indented (line 5)",
-            "Rule (line 9)",
-            "HTML (line 13)",
-        ] {
-            assert!(
-                warnings.iter().any(|warning| warning.contains(label)),
-                "{warnings:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn readme_prepared_paragraphs_example_parses_verbatim() {
-        let readme = include_str!("../../../README.md");
-        let start = readme
-            .find("```prepared-paragraphs")
-            .expect("README documents a Prepared Paragraphs example");
-        let rest = readme[start..]
-            .split_once('\n')
-            .expect("README Prepared Paragraphs example starts on its own line")
-            .1;
-        let example = rest
-            .split("\n```")
-            .next()
-            .expect("README Prepared Paragraphs example is closed");
-        for (language, motivation, closing) in [
-            (
-                DocumentLanguage::English,
-                "I enjoy building accessible interfaces that stay fast and easy to use.",
-                "I would be glad to talk about how my experience could help your team.",
-            ),
-            (
-                DocumentLanguage::German,
-                "Ich baue gerne zugängliche Oberflächen, die schnell und einfach zu nutzen sind.",
-                "Ich freue mich auf ein Gespräch darüber, wie meine Erfahrung Ihrem Team helfen kann.",
-            ),
-        ] {
-            let (selected, warnings) = select(
-                PreparedInput::Captured(example.as_bytes()),
-                language,
-                "Praktikum in the front end",
-                &[],
-                None,
-            );
-            assert!(warnings.is_empty(), "{warnings:?}");
-            assert_eq!(selected.motivation.unwrap().text, motivation);
-            assert_eq!(selected.closing.unwrap().text, closing);
-        }
-    }
-}
 use super::{matching, DocumentLanguage, PreparedInput, Requirement};
 use std::collections::BTreeSet;
 
@@ -266,4 +171,100 @@ pub(super) fn select(
         });
     }
     (selection, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_language_and_slot_by_distinct_topics_then_file_order() {
+        let input = "## German\nlang: de | slot: motivation | topics: internship, frontend\n\nNicht Englisch.\n\n\
+                     ## Invalid\nlang: en | slot: motivation\n\nHello {Company}.\n\n\
+                     ## First\nlang: en | slot: motivation | topics: frontend\n\nFirst prose.\n\n\
+                     ## Best\nlang: en | slot: motivation | topics: frontend, internship\n\nBest  prose.\n\n\
+                     ## Tie\nlang: en | slot: motivation | topics: frontend, internship\n\nLater prose.\n\n\
+                     ## Closing\nlang: en | slot: closing\n\nAvailable in May.";
+        let (selected, warnings) = select(
+            PreparedInput::Captured(input.as_bytes()),
+            super::super::DocumentLanguage::English,
+            "Praktikum in the front end",
+            &[],
+            None,
+        );
+        assert_eq!(selected.motivation.unwrap().text, "Best  prose.");
+        assert_eq!(selected.closing.unwrap().text, "Available in May.");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Invalid (line 6)"));
+    }
+
+    #[test]
+    fn rejects_nonprose_blocks_and_keeps_valid_sibling() {
+        let input = concat!(
+            "## Ordered\nlang: en | slot: motivation\n\n1. List item\n",
+            "## Indented\nlang: en | slot: motivation\n\n    code()\n",
+            "## Rule\nlang: en | slot: motivation\n\n---\n",
+            "## HTML\nlang: en | slot: motivation\n\n<div>Not prose</div>\n",
+            "## Valid\nlang: en | slot: motivation\n\nMy own prose."
+        );
+        let (selected, warnings) = select(
+            PreparedInput::Captured(input.as_bytes()),
+            DocumentLanguage::English,
+            "",
+            &[],
+            None,
+        );
+        assert_eq!(selected.motivation.unwrap().text, "My own prose.");
+        assert_eq!(warnings.len(), 4);
+        for label in [
+            "Ordered (line 1)",
+            "Indented (line 5)",
+            "Rule (line 9)",
+            "HTML (line 13)",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(label)),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn readme_prepared_paragraphs_example_parses_verbatim() {
+        let readme = include_str!("../../../README.md");
+        let start = readme
+            .find("```prepared-paragraphs")
+            .expect("README documents a Prepared Paragraphs example");
+        let rest = readme[start..]
+            .split_once('\n')
+            .expect("README Prepared Paragraphs example starts on its own line")
+            .1;
+        let example = rest
+            .split("\n```")
+            .next()
+            .expect("README Prepared Paragraphs example is closed");
+        for (language, motivation, closing) in [
+            (
+                DocumentLanguage::English,
+                "I enjoy building accessible interfaces that stay fast and easy to use.",
+                "I would be glad to talk about how my experience could help your team.",
+            ),
+            (
+                DocumentLanguage::German,
+                "Ich baue gerne zugängliche Oberflächen, die schnell und einfach zu nutzen sind.",
+                "Ich freue mich auf ein Gespräch darüber, wie meine Erfahrung Ihrem Team helfen kann.",
+            ),
+        ] {
+            let (selected, warnings) = select(
+                PreparedInput::Captured(example.as_bytes()),
+                language,
+                "Praktikum in the front end",
+                &[],
+                None,
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(selected.motivation.unwrap().text, motivation);
+            assert_eq!(selected.closing.unwrap().text, closing);
+        }
+    }
 }
